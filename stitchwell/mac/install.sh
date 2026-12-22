@@ -146,9 +146,9 @@ explain_failure() {
         advice="paste the same line again, it continues where it stopped."
     else
         printf '\nThe last lines of %s:\n' "$LOG"
-        tail -n 12 "$LOG" 2>/dev/null | LC_ALL=C cut -b 1-300 | sed 's/^/   /' || true
+        [ ! -f "$LOG" ] || tail -n 12 "$LOG" 2>/dev/null | LC_ALL=C cut -b 1-300 | sed 's/^/   /' || true
         # die() may have been called in another process
-        [ -n "$reason" ] || reason="$(sed -n 's/^[0-9:]*  FAILED: //p' "$LOG" 2>/dev/null | tail -n 1 || true)"
+        [ -n "$reason" ] || [ ! -f "$LOG" ] || reason="$(sed -n 's/^[0-9:]*  FAILED: //p' "$LOG" 2>/dev/null | tail -n 1 || true)"
     fi
     printf '\nNOT INSTALLED: %s\n' "${reason:-Something unexpected went wrong, see above.}"
     [ -n "${changed:-}" ] || printf 'Nothing on this Mac was changed. If Stitchwell was there before, it still is.\n'
