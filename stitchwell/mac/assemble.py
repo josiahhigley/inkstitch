@@ -137,10 +137,12 @@ def source_commit(archive_path: Optional[Path]) -> str:
         return str((archive.pax_headers or {}).get("comment", ""))
 
 
-def write_info(contents: Path, version: str, commit: str) -> None:
+def write_info(contents: Path, version: str, commit: str, processor: str) -> None:
     info = plistlib.loads((HERE / "Info.plist").read_bytes())
     info["CFBundleShortVersionString"] = info["CFBundleVersion"] = version
+    # install.sh compares them, to find out whether there is something new
     info["StitchwellCommit"] = commit
+    info["StitchwellProcessor"] = processor
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     (contents / "PkgInfo").write_text("APPL????")
 
@@ -180,7 +182,7 @@ def main() -> None:
     match = re.search(r'__version__ = "([\d.]+)"', (options.source / "stitchwell/__init__.py").read_text())
     version = match[1] if match else "0"
     commit = source_commit(options.source_archive)
-    write_info(contents, version, commit)
+    write_info(contents, version, commit, options.list.stem.split("-", 1)[1])
     (app / "VERSION").write_text(f"Stitchwell {version} {commit[:12]}".strip() + "\n")
 
     # The app must never be changed after it has been signed, so everything is compiled now, and in a way which doesn't

@@ -13,6 +13,7 @@ This also runs on Linux to work on it.  What only a Mac has is in cocoa.py.
 """
 
 import argparse
+import errno
 import faulthandler
 import http.client
 import json
@@ -38,8 +39,12 @@ START_TIMEOUT = 60
 PAGE_TIMEOUT = 45
 # How long the last change may take to be saved when the app is closed
 SAVE_TIMEOUT = 3
+# How long the page may take until it asks what to do with changes which can't be saved
+ASK_TIMEOUT = 10
 # How long macOS gets to end the app when everything is saved
 END_TIMEOUT = 2
+
+DISK_IS_FULL = "Your disk is full. Make some room and open Stitchwell again."
 
 logger = logging.getLogger("stitchwell")
 
@@ -76,8 +81,11 @@ def main(arguments: Optional[List[str]] = None) -> int:
         return serve(options.serve)
     try:
         return App(options.files).run()
-    except Exception:
+    except Exception as error:
         logger.exception("The app has failed")
+        if is_disk_full(error):
+            tell("Stitchwell can’t start", DISK_IS_FULL)
+            return 1
         tell("Stitchwell has a problem", "Please open it again. Your projects are saved. If this happens again, send the file "
              f"“stitchwell.log” from the folder {log_folder()} to the person who helps you.")
         return 1
@@ -107,6 +115,14 @@ def start_logging(to_terminal: bool) -> None:
     logger.info("Stitchwell starts: Python %s on %s, %s", sys.version.split()[0], sys.platform, sys.executable)
 
 
+def is_disk_full(error: Optional[BaseException]) -> bool:
+    while error:
+        if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def tell(title: str, text: str) -> None:
     """A message for the time when there is no window."""
     logger.error("%s: %s", title, text)
@@ -129,7 +145,11 @@ class Server:
         from .server import create_app
         self.secret = secrets.token_urlsafe(24)
         self.app = create_app(data_folder())
+        # Changes which are written just now
         self.saving = 0
+        # How often a project was saved or not, and whether the last time failed
+        self.saves = 0
+        self.save_failed = False
         self._saving_lock = Lock()
         self._opened: List[str] = []
         # What went wrong in the page, the first thing first
@@ -154,16 +174,28 @@ class Server:
         self._server.shutdown()
 
     def _count_changes(self, environ: Dict[str, Any], start_response: Any) -> Iterable[bytes]:
-        """The app must not quit while something is saved."""
-        if environ["REQUEST_METHOD"] not in ("PUT", "DELETE"):
+        """The app must not quit while something is saved, and not without a question when a project could not be saved."""
+        method = environ["REQUEST_METHOD"]
+        if method not in ("PUT", "DELETE"):
             return self.app(environ, start_response)
+        is_project = method == "PUT" and environ.get("PATH_INFO", "").startswith("/api/projects/")
+        status = ""
+
+        def answer(line: str, *rest: Any) -> Any:
+            nonlocal status
+            status = line
+            return start_response(line, *rest)
+
         with self._saving_lock:
             self.saving += 1
         try:
-            return self.app(environ, start_response)
+            return self.app(environ, answer)
         finally:
             with self._saving_lock:
                 self.saving -= 1
+                if is_project:
+                    self.saves += 1
+                    self.save_failed = not status.startswith("2")
 
     # Pages can't read files, so they get those which are opened from the Finder over HTTP.  Nobody else knows the secret.
 
@@ -377,8 +409,18 @@ PAGE_SCRIPT = """
         target.dispatchEvent(new DragEvent(name, {dataTransfer, clientX, clientY, bubbles: true, cancelable: true}));
       }
     },
+    // true: there is something to save, and the request for it is on its way
     leave() {
+      const saved = window.stitchwell?.app.editor?.saved;
       window.dispatchEvent(new PageTransitionEvent('pagehide'));
+      return saved !== undefined && saved !== 'saved';
+    },
+    // Back to the projects.  If the last changes can't be saved, the page asks what to do.  false: she stays in her project
+    async goHome() {
+      const {app} = window.stitchwell;
+      await (await import('/js/flow.js')).goHome();
+      while (app.editor && (app.dialog || app.editor.saving)) await new Promise((resolve) => setTimeout(resolve, 100));
+      return !app.editor;
     },
   };
 })();
@@ -445,19 +487,23 @@ class App:
             self.server = Server()
             self.server.on_open = self.open_files
             self.server.start()
-            self.only_one.announce(self.server)
+            try:
+                self.only_one.announce(self.server)
+            except OSError:
+                # A full disk is no reason not to start: she can look at her projects and send them to the machine
+                logger.exception("A second Stitchwell will not find this one")
             self.window.events.loaded += self._page_is_loaded
             self.window.load_url(self.server.url)
             if not self._ready.wait(PAGE_TIMEOUT):
                 raise TimeoutError("The page shows nothing")
             # install.sh waits for these words, or for those below
             logger.info("Ready after %.1f seconds", time.monotonic() - started)
-        except Exception:
+        except Exception as error:
             logger.exception("The app can't start")
-            self.window.load_html(WELCOME % (
-                "<h1>Stitchwell can’t start</h1><p>Please quit and open it again. If that doesn’t help, install it again: your projects "
-                "are safe, they are not part of the app.</p>"
-                f"<small>For the person who helps you: {log_folder() / 'stitchwell.log'}</small>"))
+            advice = f"<p>{DISK_IS_FULL}</p>" if is_disk_full(error) else (
+                "<p>Please quit and open it again. If that doesn’t help, install it again: your projects are safe, they are not part of the "
+                f"app.</p><small>For the person who helps you: {log_folder() / 'stitchwell.log'}</small>")
+            self.window.load_html(WELCOME % f"<h1>Stitchwell can’t start</h1>{advice}")
             return
         self._send_files()
 
@@ -536,9 +582,10 @@ class App:
         import webview
         return list(self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True) or [])
 
-    def _run_script(self, script: str) -> Any:
+    def _run_script(self, script: str, callback: Optional[Callable[[Any], None]] = None) -> Any:
+        """callback: gets what a promise of the script leads to"""
         try:
-            return self.window.evaluate_js(script)
+            return self.window.evaluate_js(script, callback)
         except Exception:
             logger.exception("The page did not understand")
             return None
@@ -552,14 +599,31 @@ class App:
         Thread(target=self.close).start()
         return False
 
-    def close(self) -> None:
-        self.save()
+    def close(self, anyway: bool = False) -> None:
+        """Not for the main thread.  anyway: what can't be saved is lost, nobody is asked."""
+        if not self.save() and not anyway:
+            self.ask_about_changes()
+            return
         with self._leaving:
             if self._can_close:
                 return
             self._can_close = True
         self.window.destroy()
         self.end()
+
+    def ask_about_changes(self) -> None:
+        """They can't be saved.  The page asks whether to try again, to stay or to leave without them.  After that the app ends or goes on."""
+        logger.warning("The last changes are not saved, so the page asks what to do")
+        self.show()
+
+        def answered(answer: Any) -> None:
+            # Anything else than an answer means that the page can't ask
+            if answer is not False:
+                Thread(target=self.close, args=(True,)).start()
+
+        if not self._run_in_time("window.stitchwellApp.goHome()", ASK_TIMEOUT, answered):
+            logger.error("The page can't ask")
+            self.close(anyway=True)
 
     def end(self) -> None:
         """Everything is saved.  macOS may only notice that the app has ended when the next thing happens, for example a click."""
@@ -568,28 +632,37 @@ class App:
         self.finish()
         os._exit(0)
 
-    def save(self) -> None:
-        """Let the page save the last change.  Not for the main thread.  Whoever comes second waits for the first one."""
+    def save(self) -> bool:
+        """Let the page save the last change.  False: that is not possible, for example because the disk is full.  Not for the main thread.
+        Whoever comes second waits for the first one."""
         if not self._ready.is_set() or not self.server:
-            return
+            return True
         with self._leaving:
-            if not self._saved:
-                self._save_last_change(self.server)
-                self._saved = True
+            self._saved = self._saved or self._save_last_change(self.server)
+            return self._saved
 
-    def _save_last_change(self, server: Server) -> None:
-        done = Event()
-
-        def leave() -> None:
-            self._run_script("window.stitchwellApp?.leave(); true")
-            done.set()
-
-        Thread(target=leave, daemon=True).start()
-        done.wait(SAVE_TIMEOUT)
+    def _save_last_change(self, server: Server) -> bool:
+        before = server.saves
+        is_changed = self._run_in_time("window.stitchwellApp?.leave()", SAVE_TIMEOUT)
         deadline = time.monotonic() + SAVE_TIMEOUT
         time.sleep(0.15)
-        while server.saving and time.monotonic() < deadline:
+        while (server.saving or is_changed and server.saves == before) and time.monotonic() < deadline:
             time.sleep(0.05)
+        # None: the page is so busy that nobody knows whether there is something to save
+        is_missing = is_changed is None or is_changed and server.saves == before
+        return not server.save_failed and not is_missing
+
+    def _run_in_time(self, script: str, seconds: float, callback: Optional[Callable[[Any], None]] = None) -> Any:
+        """Like _run_script, but a page which hangs is given up: None"""
+        done = Event()
+        answers: List[Any] = []
+
+        def run() -> None:
+            answers.append(self._run_script(script, callback))
+            done.set()
+
+        Thread(target=run, daemon=True).start()
+        return answers[0] if done.wait(seconds) else None
 
     def finish(self) -> None:
         logger.info("Stitchwell ends")
@@ -611,7 +684,7 @@ class App:
         def wait() -> None:
             os.read(reader, 1)
             logger.info("Somebody asks the app to quit")
-            Thread(target=self.close, daemon=True).start()
+            Thread(target=self.close, args=(True,), daemon=True).start()
             time.sleep(3 * SAVE_TIMEOUT)
             logger.error("The app hangs, see output.log")
             faulthandler.dump_traceback()

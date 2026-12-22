@@ -33,7 +33,9 @@ logger = logging.getLogger(__name__)
 BrowserView: Any = cocoa.BrowserView
 
 # NSApplicationTerminateReply
-TERMINATE_NOW, TERMINATE_LATER = 1, 2
+TERMINATE_LATER = 2
+# kAEQuitReason: macOS writes it into the event when it restarts, shuts down or logs out, but not for Quit in the menu or in the Dock
+QUIT_REASON = int.from_bytes(b"why?", "big")
 PRINT_MARGIN = 36
 
 
@@ -85,10 +87,16 @@ def _app_delegate(app: "App") -> None:
 
         def applicationShouldTerminate_(self, application: Any) -> int:
             """Quit, or the Mac shuts down.  The page needs a moment to save the last change."""
+            event = Foundation.NSAppleEventManager.sharedAppleEventManager().currentAppleEvent()
+            is_shutdown = event is not None and event.attributeDescriptorForKeyword_(QUIT_REASON) is not None
+
             def save() -> None:
-                app.save()
-                AppHelper.callAfter(application.replyToApplicationShouldTerminate_, True)
-                app.end()
+                can_end = app.save() or is_shutdown
+                AppHelper.callAfter(application.replyToApplicationShouldTerminate_, can_end)
+                if can_end:
+                    app.end()
+                else:
+                    app.ask_about_changes()
 
             Thread(target=save).start()
             return TERMINATE_LATER

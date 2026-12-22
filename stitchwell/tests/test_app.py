@@ -5,6 +5,8 @@
 
 """The app without its window.  mac/check_on_mac.sh tries the window on a real Mac."""
 
+import errno
+import json
 import logging
 import os
 import re
@@ -20,8 +22,9 @@ from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 
-from stitchwell import app
+from stitchwell import app, library
 from stitchwell.app import App, OnlyOne, Server
+from stitchwell.model import Project
 
 
 @pytest.fixture
@@ -92,6 +95,34 @@ def test_saving_is_counted(server: Server) -> None:
     assert server.saving == 0
 
 
+def put(server: Server, path: str, body: Any) -> int:
+    token = re.search(rb'name="token" content="([^"]+)"', ask(server, "/")[1])
+    assert token
+    return ask(server, f"{path}?token={token[1].decode()}", "PUT", json.dumps(body).encode())[0]
+
+
+def test_the_server_remembers_that_a_project_was_not_saved(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = Project(name="Emma").to_dict()
+    path = f"/api/projects/{project['id']}"
+
+    def full(*_: Any) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    assert put(server, path, project) == 200
+    assert (server.saves, server.save_failed) == (1, False)
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "write_atomically", full)
+        project["name"] = "Rosé"
+        assert put(server, path, project) == 500
+        assert (server.saves, server.save_failed) == (2, True)
+        # Nobody would miss the settings
+        assert put(server, "/api/settings", {}) == 500
+    assert put(server, "/api/settings", {}) == 200
+    assert (server.saves, server.save_failed) == (2, True)
+    assert put(server, path, project) == 200
+    assert (server.saves, server.save_failed) == (3, False)
+
+
 def test_the_page_knows_every_command_of_the_menus() -> None:
     script = (Path(app.__file__).parent / "web/js/app.js").read_text()
     commands = script[script.index("const COMMANDS = {"):]
@@ -122,7 +153,10 @@ class FakeWindow:
         self.html = ""
         self.left = 0
         self.closed = 0
-        self.leave: Callable[[], None] = lambda: None
+        # What the page does when it shall save the last change, and whether there is one.  None: it is too busy to answer
+        self.leave: Callable[[], Optional[bool]] = lambda: False
+        # What she answers when it can't be saved.  None: the page does not ask
+        self.answers: List[Optional[bool]] = []
         self.events = SimpleNamespace(loaded=self)
 
     def __iadd__(self, handler: Callable[[], None]) -> "FakeWindow":
@@ -135,13 +169,21 @@ class FakeWindow:
     def load_html(self, html: str) -> None:
         self.html = html
 
-    def evaluate_js(self, script: str) -> Any:
+    def evaluate_js(self, script: str, callback: Optional[Callable[[Any], None]] = None) -> Any:
         if script.endswith("app.screen"):
             return self.screen
-        if "leave()" in script and script != app.PAGE_SCRIPT:
+        if script.endswith("leave()"):
             self.left += 1
-            self.leave()
+            return self.leave()
+        if callback and script.endswith("goHome()"):
+            answer = self.answers.pop(0)
+            if answer is not None:
+                callback(answer)
+                return True
         return None
+
+    def restore(self) -> None:
+        pass
 
     def destroy(self) -> None:
         self.closed += 1
@@ -187,11 +229,15 @@ def test_a_page_which_does_not_start(make_app: Callable[[Optional[str]], App], c
 def test_a_second_click_on_the_red_button_waits_for_the_last_change(make_app: Callable[[Optional[str]], App]) -> None:
     closed = make_app("hoop")
     closed._begin()
+    server = closed.server
+    assert server
     saved: List[float] = []
 
-    def save() -> None:
+    def save() -> bool:
         time.sleep(0.5)
         saved.append(time.monotonic())
+        server.saves += 1
+        return True
 
     closed.window.leave = save
     assert not closed._closing()
@@ -206,6 +252,118 @@ def test_a_second_click_on_the_red_button_waits_for_the_last_change(make_app: Ca
     time.sleep(0.1)
     assert closed.window.left == 1 and closed.window.closed == 1
     assert closed._closing()
+
+
+@pytest.fixture
+def full_disk(make_app: Callable[[Optional[str]], App]) -> App:
+    """An app whose page can't save"""
+    full = make_app("hoop")
+    full._begin()
+    server = full.server
+    assert server
+
+    def fail() -> bool:
+        server.saves += 1
+        server.save_failed = True
+        return True
+
+    full.window.leave = fail
+    return full
+
+
+def wait_until(condition: Callable[[], Any]) -> None:
+    deadline = time.monotonic() + 5
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert condition()
+
+
+def test_changes_which_are_not_saved_are_never_lost_without_a_question(full_disk: App) -> None:
+    window = full_disk.window
+    window.answers = [False, False, True]
+    for times in (1, 2):
+        assert not full_disk._closing()
+        wait_until(lambda: len(window.answers) == 3 - times)
+        # Each time it is tried again
+        assert window.left == times and not window.closed and not full_disk._can_close
+    assert not full_disk._closing()
+    wait_until(lambda: window.closed)
+    assert window.closed == 1 and full_disk._closing()
+
+
+def test_a_signal_ends_the_app_without_a_question(full_disk: App) -> None:
+    full_disk.close(anyway=True)
+    assert full_disk.window.closed == 1
+
+
+def test_a_page_which_can_not_ask_does_not_keep_the_window_open(full_disk: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "ASK_TIMEOUT", 0.1)
+    full_disk.window.answers = [None]
+    full_disk.close()
+    assert full_disk.window.closed == 1
+
+
+def test_a_page_which_is_busy_gets_the_time_to_save(full_disk: App) -> None:
+    # It answers later that everything is saved, or that she wants to leave
+    full_disk.window.leave = lambda: None
+    full_disk.window.answers = [True]
+    full_disk.close()
+    wait_until(lambda: full_disk.window.closed)
+    assert not full_disk.window.answers
+
+
+def test_a_change_which_does_not_arrive_is_not_saved(make_app: Callable[[Optional[str]], App], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "SAVE_TIMEOUT", 0.3)
+    slow = make_app("hoop")
+    slow._begin()
+    slow.window.leave = lambda: True
+    assert not slow.save()
+    slow.window.leave = lambda: None
+    assert not slow.save()
+    slow.window.leave = lambda: False
+    assert slow.save()
+
+
+def test_the_page_has_what_the_window_asks_for() -> None:
+    """PAGE_SCRIPT uses them"""
+    scripts = Path(app.__file__).parent / "web/js"
+    assert "export async function goHome()" in (scripts / "flow.js").read_text()
+    session = (scripts / "session.js").read_text()
+    assert "this.saving ??= " in session and "this.saved = 'saved'" in session
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
+def test_start_with_a_full_disk(make_app: Callable[[Optional[str]], App], monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    def full(*_: Any) -> None:
+        raise OSError(code, "full")
+
+    # The other Stitchwell would not find this one, but that is all
+    monkeypatch.setattr(OnlyOne, "announce", full)
+    started = make_app("start")
+    started._begin()
+    assert started._ready.is_set() and not started.window.html
+
+    monkeypatch.setattr(app, "Server", full)
+    broken = make_app("start")
+    broken._begin()
+    assert app.DISK_IS_FULL in broken.window.html and "install it again" not in broken.window.html
+
+
+def test_a_full_disk_before_there_is_a_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    told: List[Tuple[str, str]] = []
+
+    def full(_folder: Path) -> None:
+        try:
+            raise OSError(errno.ENOSPC, "full")
+        except OSError as error:
+            raise ValueError("something else because of that") from error
+
+    monkeypatch.setenv("STITCHWELL_HOME", str(tmp_path))
+    monkeypatch.setattr(app, "start_logging", lambda to_terminal: None)
+    monkeypatch.setattr(app, "tell", lambda *message: told.append(message))
+    monkeypatch.setattr(app, "OnlyOne", full)
+    assert app.main(["Emma.pes"]) == 1
+    assert told == [("Stitchwell can’t start", app.DISK_IS_FULL)]
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="needs signals")

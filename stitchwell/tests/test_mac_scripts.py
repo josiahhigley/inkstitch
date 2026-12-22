@@ -5,14 +5,19 @@
 
 """Functions of install.sh and check_on_mac.sh.  What only macOS has is replaced, so they don't show that the scripts work on a Mac."""
 
+import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Dict, List, Tuple
 
 import pytest
 
 from stitchwell import app
+from stitchwell.mac import check_on_mac
 
 MAC = Path(app.__file__).parent / "mac"
 BUNDLE_ID = "io.github.josiahhigley.stitchwell"
@@ -81,6 +86,7 @@ def test_the_old_app_comes_back_if_the_new_one_can_not_be_copied(tmp_path: Path)
     assert result.returncode == 1
     assert installed(tmp_path) == "old"
     assert not (tmp_path / "apps/Stitchwell.app/half").exists()
+    assert "NOT INSTALLED: The app could not be copied" in result.stderr
     assert "Nothing on this Mac was changed" in result.stderr
 
 
@@ -106,6 +112,95 @@ def test_an_app_which_fails_is_kept_for_the_check(tmp_path: Path) -> None:
     assert run("check_on_mac.sh", "find_app", tmp_path).stdout == str(failed)
 
 
+@pytest.mark.parametrize("commands, reason", [
+    # die() in another process
+    ('job_="$(die "This Mac can not reach GitHub.")"', "This Mac can not reach GitHub."),
+    # Before there is a log, or when nothing can be written into it
+    ('LOG=/dev/full; die "There is another program."', "There is another program."),
+    ('df() { printf "Filesystem\\n/dev/disk3s1 900 900 0 100%% /\\n"; }; die "Python could not be unpacked."',
+     "The disk of this Mac is full. Please empty the Trash or delete something big."),
+    ("false", "Something unexpected went wrong, see above."),
+    ("kill -INT $$; sleep 1", "It was stopped.")])
+def test_the_last_lines_say_what_happened_and_what_to_do(tmp_path: Path, commands: str, reason: str) -> None:
+    result = run("install.sh", INSTALLING + "rm -rf \"$WORK/new\"\n" + commands, tmp_path)
+    assert result.returncode not in (0, 3)
+    last = result.stderr[result.stderr.rindex("NOT INSTALLED"):].splitlines()
+    assert last[0] == f"NOT INSTALLED: {reason}"
+    assert last[1].startswith("Nothing on this Mac was changed")
+    assert last[2].startswith("What to do next: ") and "paste the same line again" in last[2]
+    assert last[-2].strip() in (str(tmp_path / "Library/Logs/Stitchwell/install.log"), "/dev/full")
+
+
+# GitHub, with one branch which has the app
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+BRANCHES = "\\n".join(["001e# service=git-upload-pack", f"00000100{'f' * 40} HEAD\\0side-band-64k", f"0040{'e' * 40} refs/heads/claude/level-up-2",
+                       f"003e{COMMIT} refs/heads/claude/level-up", "0000"])
+GITHUB = f"""
+check_mac() {{ architecture=arm64; }}
+codesign() {{ [ -z "$DAMAGED" ]; }}
+xattr() {{ :; }}
+pgrep() {{ return 1; }}
+curl() {{
+    local last file="" previous=""
+    for last in "$@"; do [ "$previous" != --output ] || file="$last"; previous="$last"; done
+    echo "$last" >>"$HOME/requests.txt"
+    case "$last" in
+        */main/*) return 22 ;;
+        */claude/level-up/stitchwell/mac/Info.plist) ;;
+        */info/refs*) printf '{BRANCHES}' >"$file" ;;
+        *) return 22 ;;
+    esac
+}}
+open() {{ echo "Ready after 1 seconds" >>"$LOG_FOLDER/stitchwell.log"; }}
+"""
+
+
+def install_again(home: Path, commit: str = COMMIT, processor: str = "arm64", damaged: str = "",
+                  options: str = "") -> "subprocess.CompletedProcess[str]":
+    contents = home / "Applications/Stitchwell.app/Contents"
+    contents.mkdir(parents=True)
+    info = {"CFBundleIdentifier": BUNDLE_ID, "StitchwellCommit": commit, "StitchwellProcessor": processor}
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    return run("install.sh", f'DAMAGED={damaged}\n{GITHUB}\nmain --to "$HOME/Applications" {options}', home)
+
+
+def everything_in(folder: Path) -> List[Tuple[str, int, bytes]]:
+    return [(str(path), path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else b"") for path in sorted(folder.rglob("*"))]
+
+
+def test_the_newest_version_is_not_installed_again(tmp_path: Path) -> None:
+    projects = tmp_path / "Library/Application Support/Stitchwell/projects"
+    projects.mkdir(parents=True)
+    (projects / "emma.json").write_text("{}")
+    before = everything_in(projects.parent)
+    result = install_again(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "DONE: The newest version is already in" in result.stdout and "Its window is open." in result.stdout
+    requests = (tmp_path / "requests.txt").read_text().splitlines()
+    assert len(requests) == 3 and not [request for request in requests if "codeload" in request]
+    assert everything_in(projects.parent) == before
+    assert not list(work_folder(tmp_path).iterdir())
+
+
+@pytest.mark.parametrize("version", [{"commit": "e" * 40}, {"commit": ""}, {"processor": "x86_64"}, {"damaged": "yes"}, {"options": "--again"}])
+def test_everything_else_is_installed(tmp_path: Path, version: Dict[str, str]) -> None:
+    result = install_again(tmp_path, **version)
+    assert (tmp_path / "requests.txt").read_text().splitlines()[-1] == f"https://codeload.github.com/josiahhigley/inkstitch/tar.gz/{COMMIT}"
+    # which the GitHub of this test doesn't have
+    assert result.returncode == 1 and "NOT INSTALLED: codeload.github.com did not have a file" in result.stderr
+
+
+def test_an_app_which_does_not_open_is_no_success(tmp_path: Path) -> None:
+    (tmp_path / "Library/Logs/Stitchwell").mkdir(parents=True)
+    result = run("install.sh", """
+        trap finish EXIT
+        open() { echo "ERROR stitchwell: The app can't start" >>"$LOG_FOLDER/stitchwell.log"; }
+        conclude /Apps/Stitchwell.app "Stitchwell is in /Apps." yes""", tmp_path)
+    assert result.returncode == 3
+    assert "INSTALLED, BUT ITS WINDOW DOES NOT OPEN" in result.stdout and "NOT INSTALLED" not in result.stderr
+    assert result.stdout.strip().endswith('bash "/Apps/Stitchwell.app/Contents/Resources/check/check_on_mac.sh"')
+
+
 @pytest.mark.parametrize("lock, running", [
     ('echo $$ >"$WORK/lock/pid"; start_time $$ >"$WORK/lock/started"', True),
     # Another program has got the number after a restart
@@ -129,17 +224,17 @@ START_SECONDS=1
 
 
 def test_the_installer_notices_whether_the_app_starts(tmp_path: Path) -> None:
-    def start(line: str) -> str:
+    def start(line: str) -> bool:
         open_app = f'open() {{ echo "{line}" >>"$LOG_FOLDER/stitchwell.log"; }}\n'
-        result = run("install.sh", START + open_app + "start_app /Apps/Stitchwell.app", tmp_path)
+        result = run("install.sh", START + open_app + "if start_app /Apps/Stitchwell.app; then echo started; else echo failed; fi", tmp_path)
         assert result.returncode == 0, result.stderr
-        return result.stdout
+        return result.stdout.endswith("started\n")
 
     log = tmp_path / "Library/Logs/Stitchwell/install.log"
-    assert "does not start properly" not in start("INFO stitchwell: Ready after 3.1 seconds")
-    assert "/Apps/Stitchwell.app/Contents/Resources/check/check_on_mac.sh" in start("ERROR stitchwell: The app can't start")
+    assert start("INFO stitchwell: Ready after 3.1 seconds")
+    assert not start("ERROR stitchwell: The app can't start")
     assert "hangs" not in log.read_text()
-    assert "does not start properly" in start("INFO stitchwell: Stitchwell starts")
+    assert not start("INFO stitchwell: Stitchwell starts")
     assert "Process 99999999 hangs" in log.read_text() and "main thread" in log.read_text()
 
 
@@ -149,6 +244,12 @@ def test_the_words_which_the_installer_looks_for() -> None:
     for words in ("Ready after", "The app can't start"):
         assert f'times_logged "{words}"' in script
         assert f'("{words}' in source
+
+
+def test_the_names_of_variables_end_before_other_letters() -> None:
+    """bash 3.2, which every Mac has, takes quotation marks like ” for a part of the name in front of them."""
+    for script in MAC.glob("*.sh"):
+        assert not re.findall(r"\$\w+[^\x00-\x7f]", script.read_text(), re.ASCII), script.name
 
 
 # ---- check_on_mac.sh ----
@@ -179,6 +280,45 @@ def test_the_report_has_no_name_of_the_user(tmp_path: Path) -> None:
     result = run("check_on_mac.sh", f"WORK=/tmp/work HOME=/Users/emma\nid() {{ echo emma.s; }}\nprintf '%s' '{text}' | anonymous", tmp_path)
     assert result.stdout == ("drwxr-xr-x@ 3 (user) (user)  96 /Applications/Stitchwell.app\n~/Library (msdos, mounted by (user))\n"
                              "emma.sew Emma-test.pes\n")
+
+
+def test_a_question_which_nobody_answers_does_not_stop_the_check(tmp_path: Path) -> None:
+    (tmp_path / "Desktop").mkdir()
+    # Like macOS while it asks about the Desktop: whoever opens this file waits
+    os.mkfifo(tmp_path / "Desktop/stitchwell-report.txt")
+    result = run("check_on_mac.sh", 'QUESTION_SECONDS=1\nchoose_folder ""', tmp_path)
+    assert result.stdout == str(tmp_path)
+
+
+def test_the_questions_of_macos_are_explained_before_they_come(tmp_path: Path) -> None:
+    result = run("check_on_mac.sh", """
+        uname() { echo Darwin; }
+        find_app() { :; }
+        find_checks() { :; }
+        choose_folder() { echo "the question about the Desktop" >&2; echo "$HOME"; }
+        exec 2>&1
+        TERM_PROGRAM=Apple_Terminal main --only mac""", tmp_path)
+    introduction, rest = result.stdout.split("the question about the Desktop")
+    for question in ("“Terminal” would like to access files in your Desktop folder.\n      Click Allow.",
+                     "“Terminal” would like to access files on a removable volume.\n      Click Allow.",
+                     "“Terminal” would like to record this computer’s screen and audio.\n      Click Deny."):
+        assert question in introduction
+    last = rest[rest.rindex("DONE"):].splitlines()
+    assert last[0].startswith("DONE: ") and "roblems were found" in last[0]
+    assert last[1].startswith("What to do next: send this report")
+    assert last[2].strip() == str(tmp_path / "stitchwell-report.txt")
+
+
+@pytest.mark.parametrize("hidden, kind", [("the screen is locked", "note"), ("", "PROBLEM")])
+def test_a_locked_screen_is_not_a_problem_of_the_app(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                                     hidden: str, kind: str) -> None:
+    monkeypatch.setattr(check_on_mac, "why_nothing_is_visible", lambda: hidden)
+    checked = check_on_mac.CheckedApp.__new__(check_on_mac.CheckedApp)
+    checked._seen(False, "0 frames per second")
+    checked._seen(True, "60 frames per second")
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.split()[:2] == ["RESULT", kind] and hidden in first
+    assert second.split()[:2] == ["RESULT", "ok"]
 
 
 def test_the_check_works_without_an_app(tmp_path: Path) -> None:

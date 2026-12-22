@@ -7,7 +7,11 @@
 #   /Applications/Stitchwell.app          (or ~/Applications, if you may not write there)
 #   ~/Library/Caches/Stitchwell-install   downloads, kept so that an update only loads what is new
 #   ~/Library/Logs/Stitchwell             install.log
-# The old version stays until the new one has passed its self-test.  Projects are never touched.
+# The old version stays until the new one has passed its self-test.  Projects are never touched.  If the newest version is already
+# there, nothing is downloaded and the app is only started again.
+#
+# The last lines say whether it worked and what to do next.  The exit code is 0 if it did, 3 if the app was installed but its window
+# does not open, and something else if nothing was installed.
 #
 # To remove the app:  ... | bash -s -- --uninstall
 #
@@ -49,6 +53,7 @@ bash install.sh [options]
   --source FOLDER  install from this copy of the repository
   --to FOLDER      put Stitchwell.app there, not into Applications
   --no-open        don't start the app at the end
+  --again          install it although the newest version is already there
 TEXT
 }
 
@@ -65,7 +70,33 @@ note() {
 }
 
 log() {
-    [ ! -d "$LOG_FOLDER" ] || printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*" >>"$LOG"
+    # A full disk must not stop the script here, where nobody would know why
+    [ ! -d "$LOG_FOLDER" ] || { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*" >>"$LOG"; } 2>/dev/null || true
+}
+
+# In a terminal always the same line, otherwise a new line every ten seconds, so that everybody sees that it goes on
+progress() {
+    if [ -t 1 ]; then
+        printf '\r   %s ' "$2"
+    elif [ $(($1 % 10)) -eq 0 ]; then
+        printf '   %s\n' "$2"
+    fi
+}
+
+seconds_until_now() {
+    printf '%s s' "$1"
+}
+
+# follow <seconds it may take> <function which tells how far it is>: waits for the process $job.  Fails if it takes longer
+follow() {
+    local seconds=0
+    while kill -0 "$job" 2>/dev/null; do
+        seconds=$((seconds + 1))
+        [ "$seconds" -le "$1" ] || return 1
+        progress "$seconds" "$("$2" "$seconds")"
+        sleep 1
+    done
+    [ ! -t 1 ] || printf '\r%50s\r' ""
 }
 
 # Run something whose output is only for the log
@@ -75,36 +106,58 @@ quietly() {
 }
 
 die() {
-    printf '\n\nSorry, that did not work: %s\n' "$*" >&2
-    log "FAILED: $*"
+    problem="$*"
+    printf '\n\nSorry, that did not work: %s\n' "$problem" >&2
+    log "FAILED: $problem"
     exit 1
+}
+
+stop_job() {
+    [ -n "${job:-}" ] || return 0
+    # What it has started first, for example curl, which doesn't notice Ctrl+C
+    pkill -P "$job" 2>/dev/null || true
+    kill "$job" 2>/dev/null || true
+    job=
 }
 
 finish() {
     local status=$?
-    trap - EXIT
-    if [ -n "${download_pid:-}" ]; then
-        # The curl inside first, it doesn't notice Ctrl+C
-        pkill -P "$download_pid" 2>/dev/null || true
-        kill "$download_pid" 2>/dev/null || true
+    trap - EXIT ERR
+    stop_job
+    # Then this is the reason for everything else, and the log may not have it.  Afterwards there is room again
+    if [ "$status" -ne 0 ] && [ "$(free_megabytes)" -lt 10 ] 2>/dev/null; then
+        problem="The disk of this Mac is full. Please empty the Trash or delete something big."
     fi
     if [ "${locked:-}" = yes ]; then
         if [ "$status" -ne 0 ] && [ -f "$WORK/new/Stitchwell.app/Contents/Resources/check/check_on_mac.sh" ]; then
             mv "$WORK/new/Stitchwell.app" "$FAILED" || true
         fi
-        rm -rf "$WORK/new" "$WORK/lock"
+        rm -rf "$WORK/new" "$WORK/lock" || true
     fi
-    if [ "$status" -ne 0 ] && [ -f "$LOG" ]; then
-        printf '\n' >&2
-        [ -n "${changed:-}" ] || printf 'Nothing on this Mac was changed. ' >&2
-        printf 'You can run the same line again, it continues where it stopped.\n' >&2
-        printf 'If it keeps failing, send this file to the person who helps you:\n   %s\n' "$LOG" >&2
-        [ ! -d "$FAILED" ] || printf 'This line finds out more:\n   bash "%s"\n' "$FAILED/Contents/Resources/check/check_on_mac.sh" >&2
-        printf '\nIts last lines are:\n' >&2
-        tail -n 12 "$LOG" | LC_ALL=C cut -b 1-300 | sed 's/^/   /' >&2
-        printf '\n' >&2
-    fi
+    [ "$status" -eq 0 ] || [ -n "${told:-}" ] || explain_failure "$status" >&2
     exit "$status"
+}
+
+# What has happened and what to do next.  These are the last lines, because that is where people look.
+explain_failure() {
+    local reason="${problem:-}" advice="solve what it says, then paste the same line again. It continues where it stopped."
+    if [ "$1" -eq 130 ] || [ "$1" -eq 143 ]; then
+        reason="It was stopped."
+        advice="paste the same line again, it continues where it stopped."
+    else
+        printf '\nThe last lines of %s:\n' "$LOG"
+        tail -n 12 "$LOG" 2>/dev/null | LC_ALL=C cut -b 1-300 | sed 's/^/   /' || true
+        # die() may have been called in another process
+        [ -n "$reason" ] || reason="$(sed -n 's/^[0-9:]*  FAILED: //p' "$LOG" 2>/dev/null | tail -n 1 || true)"
+    fi
+    printf '\nNOT INSTALLED: %s\n' "${reason:-Something unexpected went wrong, see above.}"
+    [ -n "${changed:-}" ] || printf 'Nothing on this Mac was changed. If Stitchwell was there before, it still is.\n'
+    printf 'What to do next: %s\n' "$advice"
+    if [ -d "$FAILED" ]; then
+        printf 'If it says the same again, this line finds out more:\n   bash "%s"\n\n' "$FAILED/Contents/Resources/check/check_on_mac.sh"
+    else
+        printf 'If it says the same again, send this file to the person who helps you:\n   %s\n\n' "$LOG"
+    fi
 }
 
 # ---- downloads ----
@@ -203,26 +256,25 @@ remove_old_parts() {
 }
 
 download_parts() {
-    local list="$1" fonts="$2" total loaded
+    local list="$1" fonts="$2" total
     mkdir -p "$WORK/downloads"
     remove_old_parts "$list" "$(basename "$fonts")"
     # 68 MB for the fonts
     total="$(awk '!/^#/ {sum += $2} END {print int(sum / 1000000) + 68}' "$list")"
-    if [ -t 1 ]; then
-        fetch_parts "$list" "$fonts" &
-        download_pid=$!
-        while kill -0 "$download_pid" 2>/dev/null; do
-            loaded="$(megabytes_in "$WORK/downloads")"
-            [ "$loaded" -le "$total" ] || loaded="$total"
-            printf '\r   %s of about %s MB ' "$loaded" "$total"
-            sleep 1
-        done
-        wait "$download_pid" || exit 1
-        download_pid=
-        printf '\r   All parts are here (%s MB).   \n' "$total"
-    else
-        fetch_parts "$list" "$fonts"
-    fi
+    loaded() {
+        local size
+        size="$(megabytes_in "$WORK/downloads")"
+        [ "$size" -le "$total" ] || size="$total"
+        printf '%s of about %s MB' "$size" "$total"
+    }
+    note "$(loaded) are already here."
+    fetch_parts "$list" "$fonts" &
+    job=$!
+    follow 86400 loaded || die "The downloads take too long."
+    # It has told what was wrong
+    wait "$job" || { job=; exit 1; }
+    job=
+    note "All parts are here."
 }
 
 find_branch() {
@@ -236,7 +288,17 @@ find_branch() {
     done
 }
 
+# The newest commit of a branch, or nothing.  GitHub tells it to every git, and this needs none
+newest_commit() {
+    fetch "https://github.com/$REPOSITORY/info/refs?service=git-upload-pack" "$WORK/new/branches" || return 0
+    LC_ALL=C tr -d '\000' <"$WORK/new/branches" | LC_ALL=C sed -n "s,^....\([0-9a-f]\{40\}\) refs/heads/$1\$,\1,p"
+}
+
 # ---- the Mac ----
+
+free_megabytes() {
+    df -Pk "$WORK" 2>/dev/null | awk 'NR == 2 {print int($4 / 1000)}'
+}
 
 check_mac() {
     [ "$(uname -s)" = Darwin ] || die "Stitchwell is an app for the Mac."
@@ -257,13 +319,25 @@ check_mac() {
     [ "$(id -u)" -ne 0 ] || die "Please run this without sudo, as the person who will use the app."
 
     local free
-    free="$(df -Pk "$WORK" | awk 'NR == 2 {print int($4 / 1000)}')"
+    free="$(free_megabytes)"
     log "$free MB free"
     [ "$free" -ge "$SPACE_MB" ] || die "There are only $free MB free on this Mac, and $SPACE_MB MB are needed for a moment. Please empty the Trash or delete something big, then run this again."
 }
 
 is_stitchwell() {
     grep -qF "$BUNDLE_ID" "$1/Contents/Info.plist" 2>/dev/null
+}
+
+# info_value <app> <key>
+info_value() {
+    sed -n "/<key>$2<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}" "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+# is_up_to_date <app> <commit>: it is this version, for the processor of this Mac, and nothing in it is damaged
+is_up_to_date() {
+    [ -n "$2" ] && is_stitchwell "$1" || return 1
+    [ "$(info_value "$1" StitchwellCommit) $(info_value "$1" StitchwellProcessor)" = "$2 $architecture" ] || return 1
+    quietly codesign --verify --deep --strict "$1" || { note "It is already here, but damaged."; return 1; }
 }
 
 choose_folder() {
@@ -286,7 +360,7 @@ quit_app() {
     local tries=0
     # Only the name of the program: the whole command line could also belong to a shell which starts Stitchwell
     pgrep -U "$(id -u)" -x Stitchwell >/dev/null 2>&1 || return 0
-    note "Closing Stitchwell. All changes are saved."
+    note "Closing Stitchwell. It saves the last change before."
     pkill -TERM -U "$(id -u)" -x Stitchwell || true
     while pgrep -U "$(id -u)" -x Stitchwell >/dev/null 2>&1; do
         tries=$((tries + 1))
@@ -309,26 +383,21 @@ sign() {
 }
 
 self_test() {
-    local pid seconds=0 status=0
+    local status=0
     log "Self-test"
     # shellcheck disable=SC2086
     STITCHWELL_QUIET=1 $native "$1/Contents/MacOS/Stitchwell" --self-test >>"$LOG" 2>&1 </dev/null &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        seconds=$((seconds + 1))
-        if [ "$seconds" -gt "$SELF_TEST_SECONDS" ]; then
-            describe_hang "$pid"
-            kill -KILL "$pid" 2>/dev/null || true
-            # Without this bash tells her about it in its own words
-            wait "$pid" 2>/dev/null || true
-            die "The new version does not react."
-        fi
-        [ ! -t 1 ] || printf '\r   %s seconds ' "$seconds"
-        sleep 1
-    done
-    [ ! -t 1 ] || printf '\r                 \r'
-    wait "$pid" 2>/dev/null || status=$?
-    log "The self-test took about $seconds seconds and ended with $status"
+    job=$!
+    if ! follow "$SELF_TEST_SECONDS" seconds_until_now; then
+        describe_hang "$job"
+        kill -KILL "$job" 2>/dev/null || true
+        # Without this bash tells her about it in its own words
+        wait "$job" 2>/dev/null || true
+        die "The new version does not react."
+    fi
+    wait "$job" 2>/dev/null || status=$?
+    job=
+    log "The self-test ended with $status"
     if [ "$status" -gt 128 ]; then
         log_crash
         die "The new version crashed (signal $((status - 128)))."
@@ -336,6 +405,7 @@ self_test() {
     [ "$status" -eq 0 ] || die "The new version did not pass its self-test."
     # Did the test change anything inside the app?  macOS would refuse to open it the next time.
     quietly codesign --verify --deep --strict "$1" || die "The app changed itself during the self-test."
+    note "$(grep -c '^ok  ' "$LOG" || true) tests passed."
 }
 
 # macOS needs a moment to write down why a program has crashed
@@ -369,28 +439,47 @@ times_logged() {
     { grep "$1" "$LOG_FOLDER/stitchwell.log" 2>/dev/null || true; } | wc -l
 }
 
-# Starts the app and waits until its page is there
+# Starts the app and waits until its page is there.  Fails if it isn't
 start_app() {
-    local app="$1" ready failed pid seconds=0
+    local ready failed pid seconds=0
     ready="$(times_logged "Ready after")"
     failed="$(times_logged "The app can't start")"
-    quietly open "$app" || { note "Please open it from there."; return; }
+    note "Opening it. The first time macOS looks at every part of it, which can take a minute."
+    if ! open "$1" 2>&1 | tee -a "$LOG"; then
+        note "macOS did not open it. Is somebody logged in on the screen of this Mac?"
+        return 1
+    fi
     while [ "$(times_logged "Ready after")" = "$ready" ]; do
         seconds=$((seconds + 1))
         # The app itself gives up after 45 seconds
         if [ "$seconds" -gt "$START_SECONDS" ] || [ "$(times_logged "The app can't start")" != "$failed" ]; then
-            note "But it does not start properly. This line finds out more:"
-            note "bash \"$app/Contents/Resources/check/check_on_mac.sh\""
             if [ "$seconds" -gt "$START_SECONDS" ]; then
                 for pid in $(pgrep -U "$(id -u)" -x Stitchwell || true); do describe_hang "$pid"; done
             fi
-            tail -n 40 "$LOG_FOLDER/stitchwell.log" >>"$LOG" 2>/dev/null || true
+            printf '\nThe last lines of its log:\n'
+            tail -n 40 "$LOG_FOLDER/stitchwell.log" 2>/dev/null | LC_ALL=C cut -b 1-300 | tee -a "$LOG" | tail -n 12 | sed 's/^/   /' || true
             tail -n 80 "$LOG_FOLDER/output.log" >>"$LOG" 2>/dev/null || true
-            return
+            return 1
         fi
+        progress "$seconds" "$(seconds_until_now "$seconds")"
         sleep 1
     done
+    [ ! -t 1 ] || printf '\r%50s\r' ""
     log "The window was ready after about $seconds seconds"
+}
+
+# The last lines of an installation which worked
+conclude() {
+    local app="$1" words="$2" check="$1/Contents/Resources/check/check_on_mac.sh"
+    if [ -n "$3" ] && ! start_app "$app"; then
+        told=yes
+        printf '\nINSTALLED, BUT ITS WINDOW DOES NOT OPEN: %s\n' "$app"
+        printf 'What to do next: this line finds out why, and writes a report for the person who helps you.\n   bash "%s"\n\n' "$check"
+        exit 3
+    fi
+    [ -z "$3" ] || words="$words Its window is open."
+    say "DONE: $words"
+    printf 'What to do next: use it. If something does not work, this line looks at everything and writes a report:\n   bash "%s"\n\n' "$check"
 }
 
 stop_on_signals() {
@@ -406,7 +495,7 @@ put_in_place() {
     if [ -e "$target" ]; then
         is_stitchwell "$target" || die "There is another program with the name $target."
         rm -rf "$old"
-        mv "$target" "$old" 2>>"$LOG" || die "macOS did not allow Terminal to replace the old version. Please drag Stitchwell from the Applications folder to the Trash (your projects are kept), then run this again."
+        mv "$target" "$old" 2>>"$LOG" || die "macOS did not allow this terminal to replace the old version. Allow it in System Settings > Privacy & Security > App Management. Or drag Stitchwell from the Applications folder to the Trash (your projects are kept), then run this again."
     fi
     if ! mv "$new" "$target" 2>>"$LOG"; then
         rm -rf "$target" 2>>"$LOG" || true
@@ -447,11 +536,12 @@ is_installing() {
 }
 
 main() {
-    local branch="" source="" folder="" open_app=yes action=install
+    local branch="" source="" folder="" open_app=yes action=install again="" commit=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --uninstall) action=uninstall ;;
             --no-open) open_app= ;;
+            --again) again=yes ;;
             --branch | --source | --to)
                 [ $# -gt 1 ] || { usage; exit 2; }
                 case "$1" in
@@ -466,17 +556,24 @@ main() {
         shift
     done
 
-    mkdir -p "$WORK" "$LOG_FOLDER"
+    trap finish EXIT
+    mkdir -p "$WORK" "$LOG_FOLDER" || die "Your home folder can't be written. Is the disk of this Mac full?"
     if ! mkdir "$WORK/lock" 2>/dev/null && is_installing; then
-        die "Stitchwell is already being installed in another window."
+        told=yes
+        printf '\nNOT INSTALLED: Stitchwell is already being installed in another window.\n' >&2
+        printf 'What to do next: look there and wait for its last lines.\n\n' >&2
+        exit 1
     fi
     locked=yes
-    echo $$ >"$WORK/lock/pid"
-    start_time $$ >"$WORK/lock/started"
-    trap finish EXIT
     stop_on_signals
+    { echo $$ >"$WORK/lock/pid" && start_time $$ >"$WORK/lock/started"; } || die "Nothing can be written. Is the disk of this Mac full?"
     [ ! -f "$LOG" ] || mv "$LOG" "$LOG_FOLDER/install.previous.log"
     printf 'Stitchwell, %s\n' "$(date)" >"$LOG"
+    # For what nobody has thought of
+    set -E
+    trap 'log "Line $LINENO, $BASH_COMMAND: $?"' ERR
+    # A Mac which falls asleep would not go on
+    ! command -v caffeinate >/dev/null || caffeinate -i -w $$ >/dev/null 2>&1 </dev/null &
 
     if [ "$action" = uninstall ]; then
         uninstall "$folder"
@@ -486,6 +583,7 @@ main() {
     printf '\nStitchwell for the Mac\n'
     rm -rf "$WORK/new" "$FAILED"
     check_mac
+    [ -n "$folder" ] || folder="$(choose_folder)"
 
     local archive=""
     mkdir -p "$WORK/new"
@@ -493,9 +591,15 @@ main() {
         say "1 of 5  Looking for the newest version"
         [ -n "$branch" ] || branch="$(find_branch)"
         [ -n "$branch" ] || die "This Mac can't reach GitHub. Please check the internet connection."
+        commit="$(newest_commit "$branch")"
+        note "Branch $branch, version ${commit:0:12}"
+        if [ -z "$again" ] && is_up_to_date "$folder/Stitchwell.app" "$commit"; then
+            [ -z "$open_app" ] || quit_app
+            conclude "$folder/Stitchwell.app" "The newest version is already in $folder, so nothing was downloaded or changed." "$open_app"
+            return
+        fi
         archive="$WORK/new/source.tar.gz"
-        log "Branch $branch"
-        fetch_archive "https://codeload.github.com/$REPOSITORY/tar.gz/refs/heads/$branch" "$archive"
+        fetch_archive "https://codeload.github.com/$REPOSITORY/tar.gz/${commit:-refs/heads/$branch}" "$archive"
         source="$WORK/new/source"
         mkdir "$source"
         tar -xzf "$archive" -C "$source" --strip-components 1 2>>"$LOG" || die "The source could not be unpacked."
@@ -505,30 +609,31 @@ main() {
     local mac="$source/stitchwell/mac" list="$source/stitchwell/mac/downloads-$architecture.txt"
     [ -f "$list" ] || die "This version of Stitchwell does not know this Mac ($architecture)."
 
-    say "2 of 5  Downloading. This can take a few minutes."
+    say "2 of 5  Downloading. The first time this can take a few minutes."
     local fonts="$WORK/downloads/fonts-$FONTS_COMMIT.tar.gz"
     download_parts "$list" "$fonts"
 
-    say "3 of 5  Putting the app together"
+    say "3 of 5  Putting the app together. This takes about a minute."
     local python="$WORK/new/python/bin/python3.12" app="$WORK/new/Stitchwell.app"
     tar -xzf "$WORK/downloads/$(awk '!/^#/ {print $3; exit}' "$list" | sed 's,.*/,,')" -C "$WORK/new" 2>>"$LOG" || die "Python could not be unpacked."
     quietly xattr -cr "$WORK/new/python" || true
     # STITCHWELL_TEST_PYTHON: for tests on other systems, where the Python for the Mac can't run
     quietly "${STITCHWELL_TEST_PYTHON:-$python}" -I "$mac/assemble.py" --app "$app" --source "$source" ${archive:+--source-archive "$archive"} \
-        --python "$WORK/new/python" --list "$list" --downloads "$WORK/downloads" --fonts "$fonts" || die "The app could not be put together."
+        --python "$WORK/new/python" --list "$list" --downloads "$WORK/downloads" --fonts "$fonts" &
+    job=$!
+    follow 1800 seconds_until_now || die "Putting the app together takes too long."
+    wait "$job" || die "The app could not be put together."
+    job=
     sign "$app"
 
-    say "4 of 5  Testing it: a picture and a name become a file for the machine"
+    say "4 of 5  Testing it: a picture and a name become a file for the machine. The first time this can take some minutes."
     if [ -z "${STITCHWELL_TEST_PYTHON:-}" ]; then self_test "$app"; else note "Not possible on this system."; fi
 
     say "5 of 5  Installing"
-    [ -n "$folder" ] || folder="$(choose_folder)"
     quit_app
     put_in_place "$app" "$folder/Stitchwell.app"
-
-    say "Done. $(cat "$folder/Stitchwell.app/Contents/Resources/app/VERSION") is in $folder."
     note "To keep it in the Dock: right-click its icon there, then Options > Keep in Dock."
-    [ -z "$open_app" ] || start_app "$folder/Stitchwell.app"
+    conclude "$folder/Stitchwell.app" "$(cat "$folder/Stitchwell.app/Contents/Resources/app/VERSION") is in $folder." "$open_app"
 }
 
 # At the very end, so that nothing runs if only half of this file arrived

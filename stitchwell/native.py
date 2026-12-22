@@ -235,13 +235,16 @@ def clean_and_eject(drive: Drive, written: List[str]) -> bool:
     if hasattr(os, "sync"):
         os.sync()
     for attempt in range(3):
+        # Spotlight looks at new files for a moment
+        time.sleep(attempt)
+        if not os.path.ismount(drive.id):
+            logger.warning("The stick is gone")
+            return False
         try:
             if _eject(drive.id):
                 return True
         except (OSError, subprocess.SubprocessError):
             logger.exception("Can't eject the stick")
-        # Spotlight looks at new files for a moment
-        time.sleep(attempt + 1)
     return False
 
 

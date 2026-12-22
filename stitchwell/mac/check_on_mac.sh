@@ -12,6 +12,9 @@
 # Projects and settings are neither read nor changed.  A disk image is used in place of a USB stick.  If the last installation has
 # failed, it looks at the app which could not be installed.
 #
+# Nobody has to click anything, except for the questions of macOS which are listed in introduce().  It also works when the screen is
+# locked or may not be recorded, then the report has fewer pictures.  The exit code is 0 if there are no problems.
+#
 # For macOS: bash 3.2, BSD tools.  Nothing in here may read from standard input, that is this script.  Never use git, python3,
 # lipo or otool: on Macs without Xcode they are only a question whether it should be installed.
 #
@@ -26,6 +29,8 @@ MINIMUM_MACOS=14
 # Of the report.  Each part has its own limit.
 MAX_BYTES=70000
 STICK="STITCHTEST"
+# How long somebody may take to answer the first question of macOS
+QUESTION_SECONDS=120
 # install.sh keeps an app here which it could not install
 FAILED="$HOME/Library/Caches/Stitchwell-install/failed.app"
 
@@ -131,7 +136,7 @@ limited() {
             describe_hang $(pgrep -g "$job" -x Stitchwell) $(cat "$SECOND_APP" 2>/dev/null) >>"$output" 2>&1
             stop_job
             printf '\n' >>"$output"
-            result PROBLEM "This took more than $limit seconds and was stopped: $3" >>"$output"
+            result PROBLEM "This took more than $limit seconds and was stopped: $3. Did nobody answer a question of macOS?" >>"$output"
             return 1
         fi
         sleep 0.5
@@ -208,11 +213,28 @@ find_checks() {
     printf '%s' "$APP/Contents/Resources/check/check_on_mac.py"
 }
 
+# macOS may ask about this folder, and then everything waits for the answer
+can_write() {
+    local tries=0 writer
+    { : >"$1/stitchwell-report.txt"; } >/dev/null 2>&1 </dev/null &
+    writer=$!
+    while kill -0 "$writer" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt $((QUESTION_SECONDS * 5)) ]; then
+            kill -KILL "$writer"
+            wait "$writer" 2>/dev/null
+            return 1
+        fi
+        sleep 0.2
+    done
+    wait "$writer" 2>/dev/null
+}
+
 # Asks now for the permission to write on the Desktop, not after some minutes
 choose_folder() {
     local folder
     for folder in "$1" "$HOME/Desktop" "$HOME"; do
-        if [ -n "$folder" ] && { : >"$folder/stitchwell-report.txt"; } 2>/dev/null; then
+        if [ -n "$folder" ] && can_write "$folder"; then
             printf '%s' "$folder"
             return
         fi
@@ -224,6 +246,43 @@ in_app() {
     # shellcheck disable=SC2086
     STITCHWELL_HOME="$WORK/home" STITCHWELL_QUIET=1 $native "$PROGRAM" \
         -c 'import runpy, sys; del sys.argv[0]; runpy.run_path(sys.argv[0], run_name="__main__")' "$CHECKS" "$@" </dev/null
+}
+
+introduce() {
+    local terminal
+    case "${TERM_PROGRAM:-}" in
+        Apple_Terminal) terminal="Terminal" ;;
+        iTerm.app) terminal="iTerm" ;;
+        *) terminal="the program with this terminal" ;;
+    esac
+    # Without the braces bash 3.2 would take the quotation mark for a part of the name
+    cat <<TEXT
+
+Checking Stitchwell on this Mac. This takes two to five minutes and needs no password.
+A window of Stitchwell opens twice and closes by itself, please don't use it.
+
+Nobody has to click anything, except if macOS asks one of these questions:
+
+  “${terminal}” would like to access files in your Desktop folder.
+      Click Allow. The report is saved there. After two minutes without an answer it is saved in the home folder.
+  “${terminal}” would like to access files on a removable volume.
+      Click Allow. This is a disk image in place of a USB stick.
+  “${terminal}” is requesting to bypass the system private window picker and directly access your screen and audio.
+      Click Allow. It can only come if this terminal may record the screen already.
+  “${terminal}” would like to record this computer’s screen and audio.
+      Click Deny. This check doesn't need it.
+  “Stitchwell” Not Opened. Apple could not verify “Stitchwell” is free of malware ...
+      Click Done, not Move to Trash. The report says what is wrong.
+  “Stitchwell” quit unexpectedly.
+      Click Ignore. The report has the reason.
+
+The words can be a little different in other versions of macOS. If something asks for a password, it isn't this check: click Cancel.
+
+TEXT
+    # macOS writes it there for everybody who has logged in
+    if ioreg -n Root -d1 2>/dev/null | grep -q '"CGSSessionScreenIsLocked"=Yes'; then
+        printf 'The screen of this Mac is locked. The check works anyway, but unlock it if you can: then the report has more pictures.\n\n'
+    fi
 }
 
 # ---- the parts ----
@@ -354,6 +413,8 @@ check_photo() {
 check_window() {
     # If it doesn't close by itself, it is stopped after a while
     if in_app window "$PICTURES"; then result ok "The window has closed"; else result PROBLEM "The app ended with an error"; fi
+    # It is the last thing before the end
+    grep -qi '^RESULT .*with a full disk' "$WORK/window.txt" || result PROBLEM "The app ended before it was asked to"
 }
 
 # After Cmd+Q the app may need some seconds to save
@@ -373,7 +434,7 @@ check_finder() {
     in_app design "$WORK/Rose test.pes" || { result PROBLEM "There is no design to open"; return; }
     older=" $(pgrep -x Stitchwell | tr '\n' ' ') "
     echo "already open:$older"
-    show open -n -a "$APP" --env STITCHWELL_HOME="$home" "$WORK/Rose test.pes" || { result PROBLEM "macOS did not open the app"; return; }
+    show open -n -a "$APP" --env STITCHWELL_HOME="$home" --env STITCHWELL_QUIET=1 "$WORK/Rose test.pes" || { result PROBLEM "macOS did not open the app"; return; }
     while [ "$tries" -lt 80 ] && ! grep -q 'Opening' "$log" 2>/dev/null; do
         tries=$((tries + 1))
         sleep 0.5
@@ -391,14 +452,9 @@ check_finder() {
     sleep 5
     in_app opened "$home"
 
-    # Without the permission this is only the background, or nothing
-    screencapture -x "$WORK/screen.png" 2>&1
-    sips -s format jpeg -s formatOptions 70 -Z 1600 "$WORK/screen.png" --out "$PICTURES/stitchwell-screen.jpg" >/dev/null 2>&1
-    if [ -s "$PICTURES/stitchwell-screen.jpg" ]; then
-        result ok "stitchwell-screen.jpg shows the screen, if this terminal may record it"
-    else
-        result note "No picture of the screen: allow this terminal in System Settings > Privacy & Security > Screen & System Audio Recording"
-    fi
+    in_app screen "$WORK/screen.png"
+    [ ! -f "$WORK/screen.png" ] ||
+        sips -s format jpeg -s formatOptions 70 -Z 1600 "$WORK/screen.png" --out "$PICTURES/stitchwell-screen.jpg" >/dev/null 2>&1
 
     [ -n "$pid" ] || { result PROBLEM "The app is not running any more"; return; }
     started=$SECONDS
@@ -453,18 +509,24 @@ Not tried here. Please do this by hand, on a Mac with a mouse or trackpad and a 
   - Change something and click the red button at once. Open the app again: the change is there.
   - Double-click a design in the Finder while the app is open, and while it is closed.
   - Let the Mac sleep with the app open, wake it and go on working.
+macOS may ask then whether “Stitchwell” may access files in the Downloads folder or on a removable volume: click Allow.
 
 TEXT
+}
+
+# What needs attention comes first
+summary() {
+    local kind
+    for kind in PROBLEM note ok; do
+        grep "^RESULT $kind" "$WORK/results.txt" | cut -d ' ' -f 2-
+    done
 }
 
 write_report() {
     {
         echo "Stitchwell on this Mac, $(date '+%Y-%m-%d %H:%M'), $SECONDS seconds"
         echo
-        # What needs attention comes first
-        grep '^RESULT PROBLEM' "$WORK/results.txt" | cut -d ' ' -f 2-
-        grep '^RESULT note' "$WORK/results.txt" | cut -d ' ' -f 2-
-        grep '^RESULT ok' "$WORK/results.txt" | cut -d ' ' -f 2-
+        summary
         echo
         by_hand
         echo "Pictures: $(cd "$PICTURES" && find . -name '*.jpg' | tr '\n' ' ')"
@@ -505,6 +567,7 @@ main() {
     SECOND_APP="$WORK/second-app"
     mkdir "$PICTURES" "$WORK/home"
     touch "$WORK/details.txt" "$WORK/results.txt"
+    introduce
     target="$(choose_folder "$folder")"
     [ -n "$target" ] || die "The report can't be written into the home folder."
     trap finish EXIT
@@ -512,18 +575,17 @@ main() {
     trap 'exit 143' TERM HUP
     CHECKS="$(find_checks)"
 
-    cat <<'TEXT'
+    # Switches the display on, and keeps it on until this script ends
+    if command -v caffeinate >/dev/null; then
+        caffeinate -u -t 5 >/dev/null 2>&1 </dev/null &
+        caffeinate -dis -w $$ >/dev/null 2>&1 </dev/null &
+    fi
 
-Checking Stitchwell on this Mac. This takes two to five minutes.
-A window of Stitchwell opens twice and closes by itself, please don't use it.
-If macOS asks whether this terminal may use the Desktop or a removable volume, click Allow.
-
-TEXT
     part mac 30 4000 "This Mac" check_mac
     if [ -x "$PROGRAM" ]; then
         part app 60 5000 "The app" check_app
         part test 240 4000 "Photo, clip art, name and file (self-test)" check_self_test
-        part stick 100 14000 "A disk image as a USB stick" check_stick
+        part stick 200 14000 "A disk image as a USB stick" check_stick
         part photo 60 5000 "Finding the subject of a photo" check_photo
         part window 110 6000 "The window" check_window
         # Otherwise macOS remembers the wrong one as the app for designs
@@ -538,9 +600,16 @@ TEXT
     write_report
     count="$(grep -c '^RESULT PROBLEM' "$WORK/results.txt")"
     printf '\n'
-    grep '^RESULT PROBLEM' "$WORK/results.txt" | cut -d ' ' -f 2-
-    printf 'Done, %s problems. The report is %s\nPlease send it, together with the pictures next to it.\n\n' "$count" "$target/stitchwell-report.txt"
+    summary
+    printf '\n'
     by_hand
+    if [ "$count" -eq 0 ]; then
+        printf 'DONE: Stitchwell works on this Mac, no problems were found.\n'
+    else
+        printf 'DONE: Problems were found (%s), see the list above.\n' "$count"
+    fi
+    printf 'What to do next: send this report and the pictures next to it to the person who makes Stitchwell.\n   %s\n\n' \
+        "$target/stitchwell-report.txt"
     [ "$count" -eq 0 ]
 }
 

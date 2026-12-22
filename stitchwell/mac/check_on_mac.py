@@ -10,17 +10,20 @@ check_on_mac.py photo <photo> <folder>  the subject of a photo
 check_on_mac.py window <folder>         start the app, describe its window and take pictures of it
 check_on_mac.py design <file>           write a design
 check_on_mac.py opened <folder>         ask the app which works in this folder what it has opened
+check_on_mac.py screen <file>           take a picture of the screen, if that is allowed
 check_on_mac.py quit <process>          let macOS ask this app to quit, like Cmd+Q
 
 Lines which start with RESULT are for the summary.  Whatever fails is printed, and the rest goes on.
 """
 
+import errno
 import faulthandler
 import json
 import logging
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 import traceback
@@ -29,7 +32,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Callable, Dict, List
 
-from stitchwell import app, native
+from stitchwell import app, library, native
 from stitchwell.library import Library, export
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
@@ -56,6 +59,14 @@ COUNT_FRAMES = """(() => {
   requestAnimationFrame(count);
   return true;
 })()"""
+CHANGE_SOMETHING = """!!window.stitchwell?.app.editor?.change('Rename', (project) => { project.name = 'Not saved'; })"""
+# The Esc key does the same as this button, and it also works while nothing is drawn because the screen is locked
+STAY_HERE = """(() => {
+  const {app} = window.stitchwell;
+  const isAsked = !!app.dialog;
+  if (isAsked) window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', cancelable: true}));
+  return isAsked && !app.dialog;
+})()"""
 AFTER_WORK = """JSON.stringify({
   ...window.stitchwellCheck, screen: window.stitchwell?.app.screen, items: window.stitchwell?.app.session?.project?.items?.length})"""
 
@@ -76,6 +87,19 @@ def tried(what: str, function: Callable[[], Any]) -> Any:
 
 def name_as_design() -> Project:
     return Project(name="Emma test", items=[Item(type="text", settings={"text": "Emma", "height": 20})])
+
+
+def why_nothing_is_visible() -> str:
+    """macOS doesn't draw windows which nobody can see, so some things can't be checked then."""
+    if not app.MAC:
+        return ""
+    import Quartz  # type: ignore[import-not-found]
+    session = Quartz.CGSessionCopyCurrentDictionary()
+    if not session:
+        return "nobody is logged in on the screen"
+    if session.get("CGSSessionScreenIsLocked"):
+        return "the screen is locked"
+    return "the display is asleep" if Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()) else ""
 
 
 # ---- files ----
@@ -149,10 +173,34 @@ class CheckedApp(app.App):
         # The rest also tells why it was not ready
         for what, look in (("The page", self._page), ("Errors in the page", self._errors), ("The menus", self._menu_bar),
                            ("The frame of the window", self._frame), ("The picture of the page", self._picture_of_page),
-                           ("The picture of the window", self._picture_of_window)):
+                           ("The picture of the window", self._picture_of_window), ("Quitting with a full disk", self._quit_with_full_disk)):
             tried(what, look)
         # Like the installer.  On a Mac nothing after this is certain to run.
         os.kill(os.getpid(), signal.SIGTERM)
+
+    def _quit_with_full_disk(self) -> None:
+        """Cmd+Q must not throw away what can't be saved: the page has to ask, and "Stay here" has to keep the window open."""
+        def full(*_: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device (this is only a test)")
+
+        print("From here on nothing can be saved, on purpose. These errors are not a problem:", flush=True)
+        setattr(library, "write_atomically", full)
+        if not self._ready.is_set() or not self.window.evaluate_js(CHANGE_SOMETHING):
+            result("PROBLEM", "Quitting with a full disk was not tried, because there is no project which can be changed")
+            return
+        if app.MAC:
+            import AppKit  # type: ignore[import-not-found]
+            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+            AppHelper.callAfter(AppKit.NSApplication.sharedApplication().terminate_, None)
+        else:
+            self._closing()
+        deadline = time.monotonic() + WAIT
+        while not self.window.evaluate_js(STAY_HERE) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        is_asked = time.monotonic() < deadline
+        # Long enough to end, if the answer was not understood
+        time.sleep(2)
+        result("ok" if is_asked else "PROBLEM", f"With a full disk Cmd+Q {'asks' if is_asked else 'does NOT ask'} what to do with the last change")
 
     def _errors(self) -> None:
         """Also those from before it was ready.  They were printed when they came."""
@@ -175,12 +223,27 @@ class CheckedApp(app.App):
                 time.sleep(1.5)
                 after = json.loads(self.window.evaluate_js(AFTER_WORK))
                 print(after)
-        result("PROBLEM" if after["frames"] < 25 else "ok", f"{after['frames']} frames per second, page \"{after.get('screen')}\"")
+        self._seen(after["frames"] >= 25, f"{after['frames']} frames per second, page \"{after.get('screen')}\"")
+
+    def _seen(self, works: bool, text: str) -> None:
+        """The result of something which only works while the window can be seen"""
+        hidden = "" if works else why_nothing_is_visible() or self._what_covers_it()
+        if hidden:
+            result("note", f"{text}. That says nothing, because {hidden}")
+        else:
+            result("ok" if works else "PROBLEM", text)
+
+    def _what_covers_it(self) -> str:
+        if not app.MAC:
+            return ""
+        import AppKit
+        is_visible = native.on_main_thread(lambda: self.window.native.occlusionState() & AppKit.NSWindowOcclusionStateVisible)
+        return "" if is_visible else "the window can't be seen, maybe others cover it"
 
     def _menu_bar(self) -> None:
         if not app.MAC:
             return
-        import AppKit  # type: ignore[import-not-found]
+        import AppKit
 
         def read() -> List[str]:
             menus = [entry.submenu() for entry in AppKit.NSApplication.sharedApplication().mainMenu().itemArray()]
@@ -199,9 +262,11 @@ class CheckedApp(app.App):
             window = self.window.native
             frame, screen = window.frame(), window.screen()
             name = AppKit.NSRunningApplication.currentApplication().localizedName()
+            # A Mac mini may have no display
+            on = (f"screen {screen.frame().size.width:.0f} x {screen.frame().size.height:.0f} at {screen.backingScaleFactor():.0f}x"
+                  if screen else "on no screen")
             return (f"{name}: window \"{window.title()}\", {frame.size.width:.0f} x {frame.size.height:.0f} "
-                    f"at {frame.origin.x:.0f}, {frame.origin.y:.0f}, screen {screen.frame().size.width:.0f} x {screen.frame().size.height:.0f} "
-                    f"at {screen.backingScaleFactor():.0f}x")
+                    f"at {frame.origin.x:.0f}, {frame.origin.y:.0f}, {on}")
         print(native.on_main_thread(read))
 
     def _picture_of_page(self) -> None:
@@ -209,7 +274,7 @@ class CheckedApp(app.App):
         if not app.MAC:
             return
         import AppKit
-        from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+        from PyObjCTools import AppHelper
         from stitchwell.cocoa import BrowserView
         done = Event()
         answers: List[Any] = []
@@ -221,7 +286,8 @@ class CheckedApp(app.App):
         view = BrowserView.instances[self.window.uid].webview
         AppHelper.callAfter(view.takeSnapshotWithConfiguration_completionHandler_, None, finished)
         if not done.wait(WAIT):
-            raise TimeoutError("WebKit did not answer")
+            self._seen(False, "WebKit did not draw stitchwell-page.jpg")
+            return
         if answers[0] is None:
             raise ValueError(answers[1])
         self._save_picture(AppKit.NSBitmapImageRep.imageRepWithData_(answers[0]), "stitchwell-page.jpg")
@@ -231,7 +297,7 @@ class CheckedApp(app.App):
         if not app.MAC:
             return
         import AppKit
-        import Quartz  # type: ignore[import-not-found]
+        import Quartz
         print("This terminal may record the screen:", bool(Quartz.CGPreflightScreenCaptureAccess()))
 
         def take() -> Any:
@@ -255,8 +321,8 @@ class CheckedApp(app.App):
         size = image.size
         image.thumbnail((MAX_PICTURE, MAX_PICTURE))
         image.save(self.pictures / name, quality=75)
-        empty = max(ImageStat.Stat(image).stddev) < 2
-        result("PROBLEM" if empty else "ok", f"{name} was taken, {size[0]} x {size[1]} pixels{', but it is empty' if empty else ''}")
+        is_empty = max(ImageStat.Stat(image).stddev) < 2
+        self._seen(not is_empty, f"{name} was taken, {size[0]} x {size[1]} pixels{', but it is empty' if is_empty else ''}")
 
 
 def shortcut(entry: Any) -> str:
@@ -296,6 +362,23 @@ def opened(folder: str) -> None:
         result("PROBLEM", "The app has no project with the design from the Finder")
 
 
+def screen(path: str) -> None:
+    """Asking for this permission would open a window of macOS, and the pictures of the app itself don't need it."""
+    hidden = why_nothing_is_visible()
+    allowed = True
+    if app.MAC:
+        import Quartz
+        allowed = bool(Quartz.CGPreflightScreenCaptureAccess())
+    if hidden or not allowed:
+        result("note", f"No picture of the whole screen, because {hidden or 'this terminal may not record it'}. That doesn't matter")
+        return
+    answer = subprocess.run(["screencapture", "-x", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=WAIT)
+    if os.path.exists(path):
+        result("ok", "stitchwell-screen.jpg shows the whole screen")
+    else:
+        result("note", f"No picture of the whole screen: {(answer.stderr or answer.stdout).strip()}")
+
+
 def quit_app(process: str) -> None:
     """The only way to press Cmd+Q in another app for which nobody has to give a permission."""
     import AppKit
@@ -309,7 +392,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
     parts: Dict[str, Callable[..., None]] = {"stick": stick, "photo": photo, "window": window, "design": design, "opened": opened,
-                                             "quit": quit_app}
+                                             "screen": screen, "quit": quit_app}
     app.data_folder().mkdir(parents=True, exist_ok=True)
     tried(f"The check \"{sys.argv[1]}\"", lambda: parts[sys.argv[1]](*sys.argv[2:]))
     sys.stdout.flush()

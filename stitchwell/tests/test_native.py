@@ -84,6 +84,8 @@ class FakeMac:
         self.free: Dict[str, int] = {}
         self.commands: List[List[str]] = []
         self.eject_fails = 0
+        self.slept = 0.0
+        self.unplugged = False
 
     def plug_in(self, name: str = "BROTHER", device: str = "disk4s1", mounted: bool = True, free: int = 10 * GB, partitions: bool = True,
                 extra_partitions: Optional[List[Dict[str, Any]]] = None, **info: Any) -> str:
@@ -97,6 +99,9 @@ class FakeMac:
                      "Partitions": [*(extra_partitions or []), entry]}
         self.disks.append(entry)
         return str(path)
+
+    def sleep(self, seconds: float) -> None:
+        self.slept += seconds
 
     def run(self, command: List[str], **_options: Any) -> "subprocess.CompletedProcess[bytes]":
         self.commands.append(command)
@@ -119,7 +124,8 @@ def mac(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeMac:
     monkeypatch.setattr(native, "MAC", True)
     monkeypatch.setattr(native.subprocess, "run", fake.run)
     monkeypatch.setattr(native.shutil, "disk_usage", lambda path: Usage(16 * GB, 0, fake.free[path]))
-    monkeypatch.setattr(native.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(native.time, "sleep", fake.sleep)
+    monkeypatch.setattr(native.os.path, "ismount", lambda _path: not fake.unplugged)
     return fake
 
 
@@ -279,6 +285,17 @@ def test_stick_in_use(mac: FakeMac) -> None:
     mac.plug_in()
     mac.eject_fails = 100
     assert not native.clean_and_eject(only_drive(), [])
+    assert mac.eject_fails == 97 and mac.slept == 3
+
+
+def test_stick_is_gone(mac: FakeMac) -> None:
+    folder = Path(mac.plug_in())
+    drive = only_drive()
+    mac.unplugged = True
+    folder.rmdir()
+    mac.commands.clear()
+    assert not native.clean_and_eject(drive, [str(folder / "Emma.pes")])
+    assert not mac.commands and not mac.slept
 
 
 def test_linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
