@@ -168,6 +168,21 @@ class ProjectsTest(LibraryTest):
         shown = Library(self.library.folder).list_projects()[0]
         self.assertEqual((shown["width"], shown["height"]), (60, 80))
 
+    def test_size_is_known_while_the_picture_is_drawn(self) -> None:
+        project = Project(id="p1", items=[self.rose()])
+        self.library.stitched("p1", self.service.result(project))
+        self.library.save("p1", project.to_dict())
+        widths = []
+
+        def draw(*_: Any) -> bytes:
+            widths.append(self.library.list_projects()[0]["width"])
+            return b""
+
+        with patch.object(library_module, "picture_of", draw):
+            self.library.draw_pictures()
+        widths.append(self.library.list_projects()[0]["width"])
+        self.assertEqual(widths, [60, 60])
+
 
 class CleaningTest(LibraryTest):
     def setUp(self) -> None:

@@ -247,7 +247,7 @@ class Library:
                 if not (self.projects / f"{project_id}.json").exists():
                     # it may be saved in a moment
                     return
-                result = self._new_pictures.pop(project_id, None)
+                result = self._new_pictures.get(project_id)
             if result is None:
                 return
             size = _to_json({"width": round(result.stats.width, 1), "height": round(result.stats.height, 1)})
@@ -256,6 +256,9 @@ class Library:
                 if (self.projects / f"{project_id}.json").exists():
                     write_atomically(self.projects / f"{project_id}.size", size)
                     write_atomically(self.projects / f"{project_id}.png", picture)
+                # Until now the list of projects took the size from here
+                if self._new_pictures.get(project_id) is result:
+                    del self._new_pictures[project_id]
 
     def picture(self, project_id: str) -> Path:
         self._draw_picture(_checked(project_id))
