@@ -29,8 +29,8 @@ class InkstitchExtension(inkex.EffectExtension):
 
     @classmethod
     def name(cls):
-        # Convert CamelCase to snake_case
-        return cls.__name__[0].lower() + ''.join([x if x.islower() else f'_{x.lower()}'
+        # Convert CamelCase to snake_case. Digits stay with the word before them: PreparePe900 is prepare_pe900.
+        return cls.__name__[0].lower() + ''.join([f'_{x.lower()}' if x.isupper() else x
                                                   for x in cls.__name__[1:]])
 
     def hide_all_layers(self):
