@@ -5,13 +5,12 @@
 
 """Find what is behind the subject.  Things inside of the subject stay, even if they have the color of the background."""
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
-from .. import native
-from .masks import closed, components, distance_inside, grow, opened, parts_of
+from .masks import Slices, components, distance_inside, grow, opened, parts_of, shrink
 from .picture import Picture
 
 # this much of the edge of the picture has to look the same to be a plain background
@@ -38,32 +37,143 @@ def _most_common(colors: np.ndarray) -> np.ndarray:
 def outside_of(same: np.ndarray, pixels_per_mm: float) -> np.ndarray:
     """The part of the background color which can be reached from the edge.
 
-    Outlines of drawings have gaps.  A bay is inside of the subject, if it is clearly wider than its entrance.
+    Outlines of drawings have gaps.  What lies behind a gap is inside of the subject, if it is clearly wider than the gap or has
+    something around it in nearly all directions.
     """
     outside = _reachable(same)
     if not outside.any():
         return outside
+    inside = _rooms(outside, pixels_per_mm) | _bays(outside)
+    if not inside.any():
+        return outside
+    inside = _with_straight_gaps(inside, outside, pixels_per_mm)
+    # corners of a room can only be reached through the room
+    return _reachable(outside & ~inside)
+
+
+def _rooms(outside: np.ndarray, pixels_per_mm: float) -> np.ndarray:
+    """What is wider than its entrance."""
     # What is outside of the picture is background too
-    margin = round(0.07 * max(same.shape))
+    margin = round(0.07 * max(outside.shape))
     distance = distance_inside(np.pad(outside, margin, constant_values=True))
     distance[:margin] = distance[-margin:] = distance[:, :margin] = distance[:, -margin:] = margin
     inside = np.zeros(distance.shape, dtype=bool)
     radius = 0.4 * pixels_per_mm
-    while radius < 0.06 * max(same.shape):
+    while radius < 0.06 * max(outside.shape):
         _count, rooms, _stats = components(distance > radius)
-        for box, part, _area in parts_of((rooms > 0) & (rooms != rooms[0, 0])):
+        for box, part, _area in parts_of((rooms > 0) & (rooms != rooms[0, 0]), margin=int(1.05 * radius) + 2):
             widest = float((distance[box] * part).max())
             if widest < max(1.2 * radius, 1.2 * pixels_per_mm):
                 continue
-            room = np.zeros(distance.shape, dtype=bool)
-            room[box] = part
-            room = grow(room, radius * 1.05)
+            room = grow(part, radius * 1.05)
             if widest > 1.9 * radius or 2 * radius < 0.12 * _length_around(room):
-                inside |= room
+                inside[box] |= room
         radius *= 1.25
-    inside = inside[margin:-margin, margin:-margin]
-    # corners of a room can only be reached through the room
-    return _reachable(outside & ~inside)
+    return inside[margin:-margin, margin:-margin]
+
+
+def _bays(outside: np.ndarray) -> np.ndarray:
+    """What has the subject on nearly all sides, like a neck between a line and the hair."""
+    size = max(outside.shape)
+    share = _surrounded(~outside)
+    radius = 0.012 * size
+    bays = opened(outside & (share >= 0.78), radius)
+    result = np.zeros(outside.shape, dtype=bool)
+    for box, part, area in parts_of(bays, margin=round(3 * radius)):
+        # where it is open, without the corners which have become round
+        rest = opened(outside[box] & ~part, 0.7 * radius)
+        open_length = float((grow(part, 1.5) & ~part & grow(rest, 2.5)).sum())
+        if share[box][part].max() >= 0.9 and area > max(1.4 * open_length ** 2, 0.0005 * size ** 2):
+            result[box] |= part
+    # back into the corners which the opening has made round
+    return result | (grow(result, radius) & outside & (share >= 0.82))
+
+
+def _surrounded(blocked: np.ndarray) -> np.ndarray:
+    """For each pixel the part of all directions (0 to 1) in which something is not far away."""
+    height, width = blocked.shape
+    factor = min(1.0, 260 / max(height, width))
+    # thin lines have to stay closed
+    small = cv2.resize(blocked.astype(np.float32), None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    small = cv2.dilate((small > 0.2).astype(np.uint8), np.ones((2, 2), np.uint8))
+    side = int(np.ceil(np.hypot(*small.shape))) + 2
+    columns = np.broadcast_to(np.arange(side, dtype=np.float32), (side, side))
+    total = np.zeros(small.shape, dtype=np.float32)
+    count = 24
+    for number in range(count):
+        turn = cv2.getRotationMatrix2D((small.shape[1] / 2, small.shape[0] / 2), 180.0 * number / count, 1.0)
+        turn[:, 2] += (side / 2 - small.shape[1] / 2, side / 2 - small.shape[0] / 2)
+        turned = cv2.warpAffine(small, turn, (side, side), flags=cv2.INTER_NEAREST) > 0
+        last = np.maximum.accumulate(np.where(turned, columns, -np.inf), axis=1)
+        following = np.minimum.accumulate(np.where(turned, columns, np.inf)[:, ::-1], axis=1)[:, ::-1]
+        hits = (columns - last < 0.42 * max(small.shape)).astype(np.float32) + (following - columns < 0.42 * max(small.shape))
+        total += np.asarray(cv2.warpAffine(hits, turn, small.shape[::-1], flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP), dtype=np.float32)
+    return cv2.resize(cv2.GaussianBlur(total / (2 * count), (0, 0), 3.0), (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def _with_straight_gaps(inside: np.ndarray, outside: np.ndarray, pixels_per_mm: float) -> np.ndarray:
+    """Where the outline has a gap, the area ends with a straight edge from one side to the other."""
+    result = np.zeros(inside.shape, dtype=bool)
+    near = outside & grow(inside, 3 * pixels_per_mm)
+    for box, part, area in parts_of(inside, margin=round(3 * pixels_per_mm)):
+        for look_for_shorter in (True, False):
+            walls = _walls(part, outside & ~(inside & ~_placed(part, box, inside.shape)), box, look_for_shorter)
+            closed_part = near & ~_reachable(outside & ~walls)
+            closed_part = opened(closed_part[box], 0.4 * pixels_per_mm)
+            if (closed_part & part).sum() > 0.88 * area:
+                break
+        else:
+            closed_part = part
+        result[box] |= closed_part
+    return result
+
+
+def _placed(part: np.ndarray, box: Slices, size: Tuple[int, ...]) -> np.ndarray:
+    whole = np.zeros(size, dtype=bool)
+    whole[box] = part
+    return whole
+
+
+def _walls(part: np.ndarray, outside: np.ndarray, box: Slices, look_for_shorter: bool) -> np.ndarray:
+    """Lines across the gaps of an area."""
+    walls = np.zeros(outside.shape, dtype=np.uint8)
+    free = outside[box]
+    for gap_box, gap, _area in parts_of(grow(part, 1.5) & free & ~part, margin=3):
+        next_to_subject = gap & grow(~free[gap_box], 2.5)
+        points = np.argwhere(next_to_subject if next_to_subject.sum() > 1 else gap)[:, ::-1]
+        hull = cv2.convexHull(points.astype(np.float32))[:, 0]
+        distances = np.hypot(*(hull[:, None] - hull[None]).transpose(2, 0, 1))
+        first, second = np.unravel_index(int(distances.argmax()), distances.shape)
+        offset = (box[1].start + gap_box[1].start, box[0].start + gap_box[0].start)
+        start, end = hull[first] + offset, hull[second] + offset
+        if look_for_shorter:
+            start, end = _narrowest(~outside, start, end)
+        # a little too long, so that there is no hole next to the subject
+        ahead = 3 * (end - start) / max(float(np.hypot(*(end - start))), 1.0)
+        start, end = start - ahead, end + ahead
+        cv2.line(walls, start.round().astype(int).tolist(), end.round().astype(int).tolist(), 1, 3)
+    return walls > 0
+
+
+def _narrowest(subject: np.ndarray, start: np.ndarray, end: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """A much shorter way between the two sides of a gap, if there is one close to it."""
+    reach = float(np.hypot(*(end - start)))
+    left, top = np.maximum(np.minimum(start, end) - reach, 0).astype(int)
+    right, bottom = (np.maximum(start, end) + reach + 1).astype(int)
+    window = subject[top:bottom, left:right]
+    edge = np.argwhere(window & ~shrink(window, 1))
+    edge = edge[::max(1, len(edge) // 800)]
+    part = components(window)[1][edge[:, 0], edge[:, 1]]
+    points = edge[:, ::-1] + np.array([left, top], dtype=np.float32)
+    near = [np.hypot(*(points - point).T) < 1.1 * reach for point in (start, end)]
+    if not near[0].any() or not near[1].any():
+        return start, end
+    distances = np.hypot(*(points[near[0]][:, None] - points[near[1]][None]).transpose(2, 0, 1))
+    distances[part[near[0]][:, None] == part[near[1]][None]] = np.inf
+    first, second = np.unravel_index(int(distances.argmin()), distances.shape)
+    if not 2 < distances[first, second] < 0.5 * reach:
+        return start, end
+    return points[near[0]][first], points[near[1]][second]
 
 
 def _reachable(mask: np.ndarray) -> np.ndarray:
@@ -79,137 +189,3 @@ def _length_around(mask: np.ndarray) -> float:
 def _touching_edge(parts: np.ndarray) -> np.ndarray:
     found = np.unique(np.concatenate([parts[0], parts[-1], parts[:, 0], parts[:, -1]]))
     return found[found > 0]
-
-
-def photo_subject(picture: Picture, path: str, crop: Optional[list], wanted: bool) -> Optional[np.ndarray]:
-    """The mask of the subject of a photo.  None: there is no clear subject."""
-    mask = _subject_of_system(picture, path, crop)
-    if mask is None:
-        mask = _grab_cut(picture, wanted)
-    return mask
-
-
-def _subject_of_system(picture: Picture, path: str, crop: Optional[list]) -> Optional[np.ndarray]:
-    mask = native.subject_mask(path)
-    if mask is None:
-        return None
-    if crop and len(crop) == 4:
-        height, width = mask.shape[:2]
-        mask = mask[round(crop[1] * height):round(crop[3] * height), round(crop[0] * width):round(crop[2] * width)]
-    if not mask.size:
-        return None
-    height, width = picture.size
-    result = cv2.resize(mask.astype(np.float32), (width, height), interpolation=cv2.INTER_AREA) > 127
-    return result if 0.03 < result.mean() < 0.97 else None
-
-
-def _grab_cut(picture: Picture, wanted: bool) -> Optional[np.ndarray]:
-    scale = 320 / max(picture.size)
-    rgb = cv2.resize(picture.rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    lab = cv2.resize(picture.lab, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    height, width = lab.shape[:2]
-    likely = _saliency(lab)
-    mask = np.where(likely > 0.5, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
-    # The subject may touch the lower edge of the picture, like a portrait does
-    side = max(2, round(0.02 * width))
-    calm = likely < 0.5
-    for border in (np.s_[:side, :], np.s_[:, :side], np.s_[:, -side:], np.s_[-side:, :]):
-        mask[border][calm[border]] = cv2.GC_BGD
-    mask[likely > 0.92] = cv2.GC_FGD
-    if not (mask == cv2.GC_BGD).any() or not np.isin(mask, (cv2.GC_FGD, cv2.GC_PR_FGD)).any():
-        return None
-    cv2.setRNGSeed(1)
-    models = np.zeros((1, 65)), np.zeros((1, 65))
-    cv2.grabCut(cv2.bilateralFilter(rgb, 7, 30, 5)[:, :, ::-1].copy(), mask, None, *models, 6, cv2.GC_INIT_WITH_MASK)
-    subject = np.isin(mask, (cv2.GC_FGD, cv2.GC_PR_FGD))
-    subject = _main_parts(closed(opened(subject, 0.008 * width), 0.012 * width))
-    if not _is_convincing(lab, subject, wanted):
-        return None
-    subject = _main_parts(_joined(subject))
-    full = cv2.resize(cv2.GaussianBlur(subject.astype(np.float32), (0, 0), 1.2), (picture.size[1], picture.size[0]), interpolation=cv2.INTER_CUBIC)
-    return full > 0.5
-
-
-def _saliency(lab: np.ndarray) -> np.ndarray:
-    """What differs from the edge of the picture and is close to its center, 0...1."""
-    height, width = lab.shape[:2]
-    smooth = cv2.bilateralFilter(lab, 9, 12, 7)
-    depth = max(3, round(0.05 * min(height, width)))
-    # the lower edge often belongs to the subject
-    edge = np.concatenate([smooth[:depth].reshape(-1, 3), smooth[:, :depth].reshape(-1, 3), smooth[:, -depth:].reshape(-1, 3)])
-    cv2.setRNGSeed(1)
-    _error, index, centers = cv2.kmeans(edge.astype(np.float32), 5, np.empty(0, dtype=np.int32),
-                                        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5), 2, cv2.KMEANS_PP_CENTERS)
-    shares = np.bincount(index.ravel(), minlength=len(centers)) / len(index)
-    distance = np.full((height, width), 1e3, dtype=np.float32)
-    for center, share in zip(centers, shares):
-        # A color which is rare at the edge says less about the background
-        distance = np.minimum(distance, np.linalg.norm(smooth - center, axis=2) + 25 * max(0.0, 0.1 - share) / 0.1)
-    y, x = np.mgrid[0:height, 0:width]
-    middle = np.exp(-(((x / width - 0.5) / 0.38) ** 2 + ((y / height - 0.52) / 0.42) ** 2) ** 1.5)
-    score = np.clip(distance / 35, 0, 1) * 0.6 + 0.4 * middle
-    score = cv2.GaussianBlur(score.astype(np.float32), (0, 0), 0.015 * width)
-    low, high = np.percentile(score, (5, 95))
-    return np.clip((score - low) / max(high - low, 1e-6), 0, 1)
-
-
-def _main_parts(mask: np.ndarray) -> np.ndarray:
-    result = np.zeros(mask.shape, dtype=bool)
-    parts = sorted(parts_of(mask), key=lambda part: -part[2])
-    for box, part, area in parts:
-        if area >= 0.12 * parts[0][2]:
-            result[box] |= part
-    # holes in the subject are a mistake most of the time
-    _count, holes, stats = components(~result)
-    for index in range(1, len(stats)):
-        if stats[index, cv2.CC_STAT_AREA] < 0.05 * mask.size and index not in _touching_edge(holes):
-            result[holes == index] = True
-    return result
-
-
-def _joined(subject: np.ndarray) -> np.ndarray:
-    """A dark collar can look like the background, but a head doesn't float above its body."""
-    result = subject.copy()
-    height = subject.shape[0]
-    pieces = [(box, part) for box, part, area in parts_of(subject) if area > 0.01 * subject.size]
-    for upper_box, upper in pieces:
-        for lower_box, lower in pieces:
-            left, right = max(upper_box[1].start, lower_box[1].start), min(upper_box[1].stop, lower_box[1].stop)
-            if upper_box[0].start >= lower_box[0].start or right - left < 0.5 * min(upper.shape[1], lower.shape[1]):
-                continue
-            bottom = upper_box[0].start + upper.shape[0]
-            for column in range(left, right):
-                rows_above = np.flatnonzero(upper[:, column - upper_box[1].start])
-                # below the chin, but not below the hair
-                if len(rows_above) and upper_box[0].start + rows_above[-1] < bottom - 0.03 * height:
-                    continue
-                rows_below = np.flatnonzero(lower[:, column - lower_box[1].start])
-                if len(rows_above) and len(rows_below):
-                    start, end = upper_box[0].start + rows_above[-1], lower_box[0].start + rows_below[0]
-                    if 0 < end - start < 0.25 * height:
-                        result[start:end, column] = True
-    return result
-
-
-def _is_convincing(lab: np.ndarray, subject: np.ndarray, wanted: bool) -> bool:
-    """The colors on both sides of the outline have to differ nearly everywhere."""
-    if not 0.05 < subject.mean() < 0.93:
-        return False
-    if wanted:
-        return True
-    if np.concatenate([subject[0], subject[:, 0], subject[:, -1]]).mean() > 0.45:
-        return False
-    height, width = subject.shape
-    contours, _hierarchy = cv2.findContours(subject.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    points = np.concatenate(contours)[:, 0]
-    margin = 6
-    points = points[(points > margin).all(axis=1) & (points < (width - margin, height - margin)).all(axis=1)]
-    if len(points) < 20:
-        return False
-    soft = cv2.GaussianBlur(subject.astype(np.float32), (0, 0), 3)
-    inward = np.stack([cv2.Sobel(soft, cv2.CV_32F, axis, 1 - axis)[points[:, 1], points[:, 0]] for axis in (1, 0)], axis=1)
-    inward *= (margin - 1) / np.maximum(np.hypot(inward[:, 0], inward[:, 1]), 1e-9)[:, None]
-    smooth = cv2.GaussianBlur(lab, (0, 0), 1.5)
-    inner, outer = (points + inward).round().astype(int), (points - inward).round().astype(int)
-    step = np.linalg.norm(smooth[inner[:, 1], inner[:, 0]] - smooth[outer[:, 1], outer[:, 0]], axis=1)
-    return bool((step > 20).mean() > 0.88)

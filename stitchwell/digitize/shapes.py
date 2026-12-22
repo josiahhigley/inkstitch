@@ -8,6 +8,7 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 from shapely import make_valid
 from shapely.geometry import LineString, Polygon
@@ -34,6 +35,20 @@ class Maker:
         size = np.array([self.picture.width_mm, self.picture.height_mm])
         return (np.asarray(points, dtype=float) + 0.5) / self.picture.pixels_per_mm - size / 2
 
+    def covered(self, shapes: Sequence[ArtShape]) -> np.ndarray:
+        """The pixels which these shapes cover."""
+        height, width = self.picture.size
+        mask = np.zeros((height, width), dtype=np.uint8)
+        middle = np.array([self.picture.width_mm, self.picture.height_mm]) / 2
+        for shape in shapes:
+            for part in getattr(shape.geometry, "geoms", [shape.geometry]):
+                if part.geom_type == "Polygon" and not part.is_empty:
+                    rings = [(np.array(ring.coords) + middle) * self.picture.pixels_per_mm - 0.5 for ring in (part.exterior, *part.interiors)]
+                    piece = np.zeros(mask.shape, dtype=np.uint8)
+                    cv2.fillPoly(piece, [ring.round().astype(np.int32) for ring in rings], 1)
+                    mask |= piece
+        return mask > 0
+
     def fill(self, color: str, polygon: Polygon, angle: float) -> Optional[ArtShape]:
         rings = [self.to_mm(np.array(ring.coords)) for ring in (polygon.exterior, *polygon.interiors)]
         area = Polygon(rings[0], rings[1:])
@@ -51,10 +66,15 @@ class Maker:
             params["bean_stitch_repeats"] = str(repeats)
         return ArtShape(color, path_data(line), "run", LineString(line).buffer(THREAD_MM / 2, quad_segs=2), THREAD_MM, params)
 
-    def satin(self, color: str, points: np.ndarray, widths: np.ndarray, own_underlay: bool = True) -> Optional[ArtShape]:
-        """A stripe along a line.  own_underlay: False if there is a line of stitches below already."""
+    def satin(self, color: str, points: np.ndarray, widths: np.ndarray, shifts: Optional[np.ndarray] = None,
+              own_underlay: bool = True) -> Optional[ArtShape]:
+        """A stripe along a line.
+
+        shifts: how far the middle of the stripe is on the right of the line.  own_underlay: False if there is a line of stitches below already.
+        """
         ppm = self.picture.pixels_per_mm
-        rails = make_rails(self.to_mm(points), np.asarray(widths, dtype=float) / ppm)
+        shifts = np.zeros(len(points)) if shifts is None else shifts
+        rails = make_rails(self.to_mm(points), np.asarray(widths, dtype=float) / ppm, np.asarray(shifts, dtype=float) / ppm)
         return self.satin_from_rails(color, *rails, own_underlay=own_underlay) if rails else None
 
     def satin_from_rails(self, color: str, left: np.ndarray, right: np.ndarray, own_underlay: bool = True) -> Optional[ArtShape]:
@@ -71,16 +91,16 @@ class Maker:
         return ArtShape(color, data, "satin", area, 0.3, params)
 
 
-def path_data(points: Sequence[Sequence[float]], closed: bool = False) -> str:
+def path_data(points: np.ndarray, closed: bool = False) -> str:
     return "M " + " L ".join(f"{x:.3f},{y:.3f}" for x, y in points) + (" Z" if closed else "")
 
 
-def make_rails(center: np.ndarray, widths: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+def make_rails(center: np.ndarray, widths: np.ndarray, shifts: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Both sides of a stripe (mm).  On the inner side of tight curves they stop instead of going back."""
     if lengths(center)[-1] < 0.4:
         return None
     step = 0.25
-    center, widths = resample(center, step, (widths,))
+    center, widths, shifts = resample(center, step, (widths, shifts))
     count = len(center)
     half = widths / 2
     directions = np.gradient(center, axis=0)
@@ -93,7 +113,7 @@ def make_rails(center: np.ndarray, widths: np.ndarray) -> Optional[Tuple[np.ndar
     for side in (1, -1):
         # where the curve is tighter than the stripe is wide there is no room for the whole width
         room = np.where(bend * side < 0, 0.9 / np.maximum(np.abs(bend), 1e-6), np.inf)
-        rails.append(_forward_only(center + side * normals * np.minimum(half, room)[:, None], directions))
+        rails.append(_forward_only(center + side * normals * np.minimum(half + side * shifts, room)[:, None], directions))
     return rails[0], rails[1]
 
 

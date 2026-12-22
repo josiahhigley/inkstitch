@@ -3,14 +3,26 @@
 # Copyright (c) 2026 Authors
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
-"""Only lines, like a page of a coloring book."""
+"""Lines which are not in the picture: only outlines like in a coloring book, and the satin border of a patch."""
 
-from typing import Dict
+from typing import Dict, List, Sequence
 
 import cv2
 import numpy as np
 
-from .masks import NOTHING, closed, distance_to, grow, parts_of
+from ..artwork import ArtShape
+from ..fabrics import Fabric
+from .color import to_lab
+from .curves import resample, smooth_closed_line
+from .masks import NOTHING, closed, components, distance_inside, distance_to, grow, parts_of
+from .shapes import Maker
+
+# How far a border reaches over the edge of the picture, on both sides of the edge (mm)
+BORDER_OUTSIDE, BORDER_INSIDE = 2.2, 1.0
+# How far a border around letters is away from them (mm)
+BESIDE = 1.5
+# Parts which are further away from each other than this get their own border (mm)
+FAR_APART = 12.0
 
 
 def add_edges(labels: np.ndarray, colors: np.ndarray, line_masks: Dict[int, np.ndarray], width_mm: float, ppm: float) -> int:
@@ -53,3 +65,44 @@ def _ridge(mask: np.ndarray) -> np.ndarray:
     distance = cv2.distanceTransform(np.pad(mask, 1).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5)[1:-1, 1:-1]
     top = distance >= cv2.dilate(distance, np.ones((3, 3), dtype=np.uint8)) - 1e-3
     return distance[top & (distance > 1)] if (top & (distance > 1)).any() else np.array([1.0])
+
+
+def border_of(shapes: Sequence[ArtShape], maker: Maker, fabric: Fabric) -> List[ArtShape]:
+    """A satin border around everything, like the one of a patch."""
+    ppm = maker.picture.pixels_per_mm
+    margin = round((FAR_APART / 2 + BORDER_OUTSIDE + BESIDE + 2) * ppm)
+    mask = np.pad(maker.covered(shapes), margin)
+    if not mask.any():
+        return []
+    width = min(BORDER_OUTSIDE + BORDER_INSIDE, fabric.max_satin_width - 0.5)
+    # Small gaps are no reason for a curve
+    whole = closed(mask, 1.25 * ppm)
+    middle = BORDER_OUTSIDE - width / 2
+    if components(whole)[0] > 2:
+        # Letters and other single parts: one border for all of them if they are close enough, and it doesn't touch them
+        whole = closed(mask, FAR_APART / 2 * ppm)
+        middle = BESIDE + width / 2
+    away = cv2.GaussianBlur(np.where(whole, -distance_inside(whole), distance_to(whole)).astype(np.float32), (0, 0), 0.8 * ppm)
+    contours, _hierarchy = cv2.findContours((away < middle * ppm).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    color = _border_color(shapes)
+    borders = []
+    for contour in contours:
+        ring = contour[:, 0].astype(float) - margin
+        if len(ring) < 15 * ppm:
+            continue
+        step = 0.25 * ppm
+        ring = smooth_closed_line(resample(np.vstack([ring, ring[:1]]), step)[0][:-1], 0.8 / 0.25)
+        # the end covers the start
+        overlap = int(1.5 / 0.25)
+        line = np.vstack([ring, ring[:overlap]])
+        borders.append(maker.satin(color, line, np.full(len(line), width * ppm)))
+    return [border for border in borders if border is not None]
+
+
+def _border_color(shapes: Sequence[ArtShape]) -> str:
+    """The color of the outlines, or the darkest one."""
+    areas: Dict[str, float] = {}
+    for shape in shapes:
+        areas[shape.color] = areas.get(shape.color, 0.0) + shape.geometry.area
+    colors = [color for color, area in areas.items() if area > 0.02 * sum(areas.values())]
+    return min(colors, key=lambda color: float(to_lab(np.array([[int(color[start:start + 2], 16) for start in (1, 3, 5)]]))[0, 0]))

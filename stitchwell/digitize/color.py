@@ -5,7 +5,7 @@
 
 """Colors as people see them."""
 
-from typing import Sequence
+from typing import Sequence, Union
 
 import cv2
 import numpy as np
@@ -17,7 +17,7 @@ def to_lab(rgb: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(colors.reshape(-1, 1, 3) if colors.ndim == 2 else colors, cv2.COLOR_RGB2Lab).reshape(colors.shape)
 
 
-def to_hex(lab: Sequence[float]) -> str:
+def to_hex(lab: Union[Sequence[float], np.ndarray]) -> str:
     rgb = cv2.cvtColor(np.asarray(lab, dtype=np.float32).reshape(1, 1, 3), cv2.COLOR_Lab2RGB).reshape(3)
     return "#%02x%02x%02x" % tuple(int(channel) for channel in np.clip(np.round(rgb * 255), 0, 255))
 

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Authors
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
-"""Draw a photo with thread: lines along the edges, and hatching which follows the shapes and is closer where it is dark."""
+"""Draw a photo with thread: lines like the ones of a pen, and hatching which follows the shapes and is closer where it is dark."""
 
 from dataclasses import dataclass
 from typing import List, Tuple
@@ -11,122 +11,198 @@ from typing import List, Tuple
 import cv2
 import numpy as np
 
-from .curves import lengths, smooth_open_line
-from .masks import components, distance_inside, grow
-from .photo import smoothed
+from ..artwork import Artwork
+from ..fabrics import Fabric
+from ..model import PictureSettings
+from . import areas, flow, strokes
+from .chains import Line, Step, connected, size_of, to_shape, worth_a_cut
+from .color import difference, to_hex
+from .curves import lengths, resample, smooth_open_line
+from .masks import NOTHING, distance_inside, grow, opened, parts_of
+from .photo import SMALLEST_INK, Study, find_palette, ink_color, ink_lines, ink_masks, look_at, study
 from .picture import Picture
+from .shapes import Maker
 
-# the drawing is made on a picture of this resolution
-PIXELS_PER_MM = 5.0
 # distance between the lines of the hatching where it is dark and where it is nearly white (mm)
-CLOSE, WIDE = 0.8, 2.6
-# lighter than this (0...1) stays empty
-EMPTY = 0.8
+CLOSE, WIDE = 0.6, 2.0
+# lighter than this (0...100) stays empty
+EMPTY = 82.0
 STEP = 1.5
+# dark areas which are bigger than this (mm²) get lines, so that the picture stays light
+WIDE_LINE = 14.0
+# but pupils and noses are filled
+SMALL_SPOT, LARGE_SPOT = 7.0, 45.0
+# lines of the hatching which are closer than this are connected (mm)
+CONNECT_MM = 2.4
+
+# isolated lines are only worth it if they are longer than this (mm)
+SHORTEST = 24.0
 
 
 @dataclass
-class Sheet:
-    """A small copy of the picture and what the drawing needs to know about it."""
-    lab: np.ndarray
-    seen: np.ndarray
-    ppm: float
-    # 0: dark ... 1: light, with clear local contrast
-    tone: np.ndarray
-    # direction along the edges
-    flow: np.ndarray
+class Layer:
+    """The hatching with one thread."""
+    # Lab
+    color: np.ndarray
+    lines: List[np.ndarray]
+    # which part of the picture has this tone
+    where: np.ndarray
 
 
-def prepare(picture: Picture, visible: np.ndarray) -> Sheet:
-    scale = min(1.0, PIXELS_PER_MM / picture.pixels_per_mm)
-    lab = smoothed(picture, visible, scale)
-    ppm = picture.pixels_per_mm * scale
-    seen = cv2.resize(visible.astype(np.uint8), (lab.shape[1], lab.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-    lightness = lab[..., 0]
-    # Faces have little contrast compared with hair and clothes
-    local = cv2.createCLAHE(2.0, (6, 6)).apply(np.clip(lightness * 2.55, 0, 255).astype(np.uint8)).astype(np.float32) / 2.55
-    tone = np.clip((0.55 * lightness + 0.45 * local) / 100, 0, 1)
-    return Sheet(lab, seen, ppm, tone, _flow(lightness, ppm))
+# Inkscape's library lets numpy raise errors for things which are harmless in outlines
+@np.errstate(invalid="ignore", divide="ignore")
+def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabric, result: Artwork, hatching: bool = True) -> None:
+    """Adds the shapes to the result.  hatching: with tones, not only with lines."""
+    found = look_at(picture, path, settings, result)
+    seen = study(picture, found)
+    dark, thin, dots = ink_masks(picture, seen, found.mask, round(24 + 48 * settings.detail))
+    maker = Maker(picture, fabric)
+    ink = ink_color(seen)
+    ppm = picture.pixels_per_mm
+    outline = [Line(maker.to_mm(line), bold=not hatching) for line in _outline(found.mask, thin | dark | dots, ppm)] if found.kind == "cut" else []
+    # Where the pen would go back and forth, there are rather many lines than wide ones
+    bold, filled = _wide_parts(thin | dark, ppm)
+    lines: List[Line] = []
+    # lines of the same color between dark areas don't disturb
+    hidden = dark | dots | (cv2.resize(seen.calm[..., 0], (dark.shape[1], dark.shape[0]), interpolation=cv2.INTER_LINEAR) < 45)
+    if hatching:
+        thin = (thin | dark) & ~bold
+        size = (seen.light.shape[1], seen.light.shape[0])
+        drawn = cv2.resize((thin | dots | filled).astype(np.uint8), size, interpolation=cv2.INTER_AREA) > 0
+        solid = cv2.resize((bold & ~filled).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+        layers = tones(seen, drawn, solid, settings, ink)
+        rim = _color_of_rim(seen, layers)
+        for layer in layers:
+            lines = [Line(maker.to_mm(line * ppm / seen.ppm)) for line in layer.lines] + (outline if layer is rim else [])
+            if layer is not layers[-1]:
+                where = cv2.resize(layer.where.astype(np.uint8), (thin.shape[1], thin.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+                _add(result, [chain for chain in connected(lines, CONNECT_MM, where, maker) if size_of(chain) > SHORTEST], layer.color, fabric)
+    else:
+        filled &= dark
+        thin = (thin | edge_of(dark, ppm)) & ~filled
+        if found.kind == "frame":
+            # the frame itself is no line
+            thin &= distance_inside(found.mask) > 1.2 * ppm
+        lines = outline
+    result.shapes += areas.shapes_of(np.where(filled, 0, NOTHING).astype(np.int16), {}, [to_hex(ink)], limits_for(fabric), maker)
+    # the lines are on top, with the same thread as the darkest tone
+    drawing = connected(lines + ink_lines(thin, dots, seen.flow, maker, 1.2), CONNECT_MM, hidden, maker)
+    _add(result, worth_a_cut(drawing, SMALLEST_INK), ink, fabric)
 
 
-def _flow(lightness: np.ndarray, ppm: float) -> np.ndarray:
-    """The direction along the edges.  Places without any edge get the direction of the edges around them."""
-    smooth = cv2.GaussianBlur(lightness, (0, 0), 0.3 * ppm)
-    dx, dy = cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1)
-    strength = np.hypot(dx, dy) + 1e-3
-    # strong edges must not decide everything around them
-    dx, dy = dx / np.sqrt(strength), dy / np.sqrt(strength)
-    tensor = np.stack([dx * dx, dy * dy, dx * dy], axis=2)
-    total = np.zeros_like(tensor)
-    for sigma, weight in ((0.8, 1.0), (2.0, 0.35), (6.0, 0.12)):
-        total += weight * cv2.GaussianBlur(tensor, (0, 0), sigma * ppm)
-    angle = 0.5 * np.arctan2(2 * total[..., 2], total[..., 0] - total[..., 1]) + np.pi / 2
-    return np.stack([np.cos(angle), np.sin(angle)], axis=2).astype(np.float32)
+def _add(result: Artwork, found: List[List[Step]], color: np.ndarray, fabric: Fabric) -> None:
+    shape = to_shape(found, to_hex(color), fabric)
+    if shape is not None:
+        result.shapes.append(shape)
 
 
-# ------------------------------------------------------------------------------------------------------- contour lines
-
-def contour_mask(sheet: Sheet, amount: float) -> np.ndarray:
-    """Dark lines and edges, long and calm ones only.  amount: 0.5 is normal, more finds weaker ones."""
-    height, width = sheet.tone.shape
-    x, y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
-    normal = np.stack([-sheet.flow[..., 1], sheet.flow[..., 0]], axis=2)
-    tone = sheet.tone.astype(np.float32) * 100
-
-    # difference of two blurs across the line...
-    fine, coarse = 0.28 * sheet.ppm, 0.28 * 1.6 * sheet.ppm
-    reach = int(np.ceil(2.5 * coarse))
-    response = np.zeros_like(tone)
-    offsets = np.arange(-reach, reach + 1)
-    first, second = (np.exp(-0.5 * (offsets / sigma) ** 2) for sigma in (fine, coarse))
-    for offset, a, b in zip(offsets, first / first.sum(), second / second.sum()):
-        sample = cv2.remap(tone, x + normal[..., 0] * offset, y + normal[..., 1] * offset, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        response += float(a - 0.985 * b) * sample
-    response -= 0.015 * tone
-
-    # ... and the average of it along the line
-    total, weights = response.copy(), 1.0
-    for direction in (1, -1):
-        px, py = x.copy(), y.copy()
-        previous = sheet.flow * direction
-        for number in range(1, round(1.6 * sheet.ppm) + 1):
-            px, py = px + previous[..., 0], py + previous[..., 1]
-            weight = float(np.exp(-0.5 * (number / (0.8 * sheet.ppm)) ** 2))
-            total += weight * cv2.remap(response, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            weights += weight / 2
-            step = cv2.remap(sheet.flow, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            previous = step * np.where((step * previous).sum(axis=2) < 0, -1, 1)[..., None]
-    line = -total / (2 * weights - 1)
-    inner = distance_inside(sheet.seen) > 0.8 * sheet.ppm if not sheet.seen.all() else sheet.seen
-    strong, weak = 2.4 - 1.6 * amount, 1.3 - 0.9 * amount
-    # weak lines count where they continue a strong one
-    count, parts, _stats = components((line > weak) & inner)
-    if count < 2:
-        return np.zeros(line.shape, dtype=bool)
-    best = np.zeros(count)
-    np.maximum.at(best, parts.ravel(), line.ravel())
-    best[0] = 0
-    return (best > strong)[parts]
+def limits_for(fabric: Fabric) -> areas.Limits:
+    return areas.Limits(speck=2.0, contrast_speck=1.5, narrow=0.8, satin_max=min(6.2, fabric.max_satin_width - 0.3), smooth=0.3)
 
 
-def frame_of(seen: np.ndarray, ppm: float) -> np.ndarray:
-    """The outline of the subject as a thin line."""
-    if seen.all():
-        return np.zeros(seen.shape, dtype=bool)
-    calm = cv2.GaussianBlur(seen.astype(np.float32), (0, 0), 0.8 * ppm) > 0.5
-    distance = distance_inside(np.pad(calm, 1, mode='edge'))[1:-1, 1:-1]
-    return calm & (distance < 0.5 * ppm + 1) & grow(~calm, 0.5 * ppm + 1)
+def _wide_parts(ink: np.ndarray, ppm: float) -> Tuple[np.ndarray, np.ndarray]:
+    """What is too wide for a line of a pen, and which part of it is filled because it is round like the pupil of a cat."""
+    wide = grow(opened(ink, 0.95 * ppm), 0.3 * ppm) & ink
+    bold, filled = np.zeros(ink.shape, dtype=bool), np.zeros(ink.shape, dtype=bool)
+    for box, part, area in parts_of(wide):
+        if area > SMALL_SPOT * ppm ** 2 and area < LARGE_SPOT * ppm ** 2 and strokes.is_dot(part, area):
+            filled[box] |= part
+            bold[box] |= part
+        elif area > WIDE_LINE * ppm ** 2:
+            bold[box] |= part
+    return bold, filled
+
+
+def _outline(mask: np.ndarray, ink: np.ndarray, ppm: float) -> List[np.ndarray]:
+    """Lines (pixels) along the edge of the subject where there isn't a dark line already."""
+    size = round(2 * ppm)
+    calm = cv2.GaussianBlur(np.pad(mask, size, mode="edge").astype(np.float32), (0, 0), 0.7 * ppm) > 0.55
+    contours, _hierarchy = cv2.findContours(calm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    near = grow(ink, 0.9 * ppm)
+    height, width = mask.shape
+    margin = 0.6 * ppm
+    result = []
+    for contour in contours:
+        points = resample(contour[:, 0].astype(float) - size, 0.3 * ppm)[0]
+        inside = ((points > margin) & (points < (width - margin, height - margin))).all(axis=1)
+        x, y = np.clip(points[:, 0].astype(int), 0, width - 1), np.clip(points[:, 1].astype(int), 0, height - 1)
+        # start where there is no line anyway
+        free = inside & ~near[y, x]
+        start = int(np.argmin(free))
+        points, free = np.roll(points, -start, axis=0), np.roll(free, -start)
+        changes = np.flatnonzero(np.diff(np.concatenate([[False], free, [False]]).astype(int)))
+        for first, last in zip(changes[::2], changes[1::2]):
+            if (last - first) * 0.3 > 3:
+                result.append(smooth_open_line(points[first:last], 1.5))
+    return result
+
+
+def _color_of_rim(seen: Study, layers: List[Layer]) -> Layer:
+    """The thread for the outline.  A tongue is red, but the outline of the dog isn't."""
+    rim = seen.seen & (distance_inside(np.pad(seen.seen, 1, mode="edge"))[1:-1, 1:-1] < 3 * seen.ppm)
+    wanted = _strong(seen.calm[rim].mean(axis=0)) if rim.any() else np.array([30.0, 0.0, 0.0])
+    wanted[0] = min(wanted[0], 45.0)
+    return min(layers, key=lambda layer: float(difference(layer.color, wanted)))
+
+
+def edge_of(dark: np.ndarray, ppm: float) -> np.ndarray:
+    """The outline of dark areas as a line."""
+    return dark & (distance_inside(dark) < 0.8 * ppm)
+
+
+def tones(seen: Study, lines: np.ndarray, solid: np.ndarray, settings: PictureSettings, black: np.ndarray) -> List[Layer]:
+    """For each thread, light ones first, the lines of its hatching."""
+    along = flow.directions(cv2.GaussianBlur(seen.calm, (0, 0), 0.4 * seen.ppm), 1.0 * seen.ppm, wide=8 * seen.ppm)
+    fade = _fading(seen)
+    light = cv2.GaussianBlur(seen.calm[..., 0], (0, 0), 0.5 * seen.ppm)
+    light = np.where(solid, np.minimum(light, 10), light) + 60 * (1 - fade)
+    where = seen.seen & ~grow(lines, 0.45 * seen.ppm)
+    pieces = hatch(light, along, where, seen.ppm, settings.detail)
+    count = min(settings.color_count, 4) - 1
+    if count < 1:
+        return [Layer(black, pieces, where | lines)]
+    colors = find_palette(seen, seen.seen & ~solid & (light < EMPTY + 5), count, 0.4)
+    costs = np.stack([cv2.GaussianBlur(difference(seen.calm, color[None, None]).astype(np.float32), (0, 0), seen.ppm) for color in colors], axis=2)
+    labels = np.argmin(costs, axis=2)
+    labels[solid] = -1
+    result = []
+    for index in np.argsort(-colors[:, 0]):
+        mine = [part for line in pieces for part in _parts_with(line, labels, int(index), 2.5 * seen.ppm)]
+        result.append(Layer(_strong(colors[index]), mine, labels == index))
+    mine = [part for line in pieces for part in _parts_with(line, labels, -1, 1.5 * seen.ppm)]
+    result.append(Layer(black, mine, solid))
+    return result
+
+
+def _strong(color: np.ndarray) -> np.ndarray:
+    """Single lines on fabric look paler than an area."""
+    return np.array([min(color[0], 62.0) * 0.9, color[1] * 1.15, color[2] * 1.15])
+
+
+def _fading(seen: Study) -> np.ndarray:
+    """0...1: a picture with a round frame ends softly."""
+    if seen.seen.all():
+        return np.ones(seen.seen.shape, dtype=np.float32)
+    distance = distance_inside(np.pad(seen.seen, 1, mode="edge"))[1:-1, 1:-1]
+    return np.clip(distance / (6 * seen.ppm), 0, 1) * np.clip(1.6 * seen.focus, 0, 1) if seen.framed else np.ones(seen.seen.shape, dtype=np.float32)
+
+
+def _parts_with(line: np.ndarray, labels: np.ndarray, index: int, shortest: float) -> List[np.ndarray]:
+    """The pieces of a line where the picture has this color."""
+    height, width = labels.shape
+    x, y = np.clip(line[:, 0].astype(int), 0, width - 1), np.clip(line[:, 1].astype(int), 0, height - 1)
+    mine = np.concatenate([[False], labels[y, x] == index, [False]])
+    changes = np.flatnonzero(np.diff(mine.astype(int)))
+    return [line[start:end] for start, end in zip(changes[::2], changes[1::2]) if end - start > 1 and lengths(line[start:end])[-1] > shortest]
 
 
 # ------------------------------------------------------------------------------------------------------------ hatching
 
-def hatch(sheet: Sheet, where: np.ndarray, amount: float) -> List[np.ndarray]:
-    """Lines (pixels of the sheet) along the flow.  The darker the picture, the closer they are."""
-    ppm = sheet.ppm
-    tone = cv2.GaussianBlur(sheet.tone, (0, 0), 0.5 * ppm)
-    share = np.clip((tone - 0.12) / (EMPTY - 0.12), 0, 1)
-    gap = (CLOSE + (WIDE - CLOSE) * share ** 1.3) * (1.35 - 0.7 * amount) * ppm
-    free = where & (tone < EMPTY)
+def hatch(light: np.ndarray, along: np.ndarray, where: np.ndarray, ppm: float, amount: float) -> List[np.ndarray]:
+    """Lines (pixels) along the flow.  The darker the picture, the closer they are."""
+    share = np.clip((light - 12) / (EMPTY - 12), 0, 1)
+    gap = (CLOSE + (WIDE - CLOSE) * share ** 1.2) * (1.35 - 0.7 * amount) * ppm
+    free = where & (light < EMPTY)
     height, width = free.shape
     # where no line can start, and where a line has to end
     no_start, no_line = np.zeros(free.shape, dtype=np.uint8), np.zeros(free.shape, dtype=np.uint8)
@@ -137,9 +213,7 @@ def hatch(sheet: Sheet, where: np.ndarray, amount: float) -> List[np.ndarray]:
     for row, column in zip(rows[order] * stride, columns[order] * stride):
         if no_start[row, column]:
             continue
-        halves = []
-        for direction in (1.0, -1.0):
-            halves.append(_follow(sheet.flow, free, no_line, float(column), float(row), direction, (width, height), 60 * ppm))
+        halves = [_follow(along, free, no_line, float(column), float(row), direction, (width, height), 60 * ppm) for direction in (1.0, -1.0)]
         line = np.array(halves[1][::-1] + [(float(column), float(row))] + halves[0])
         if len(line) * STEP < 3.5 * ppm:
             cv2.circle(no_start, (int(column), int(row)), max(1, int(0.4 * gap[row, column])), 1, -1)
@@ -152,16 +226,16 @@ def hatch(sheet: Sheet, where: np.ndarray, amount: float) -> List[np.ndarray]:
     return result
 
 
-def _follow(flow: np.ndarray, free: np.ndarray, taken: np.ndarray, x: float, y: float, direction: float, size: Tuple[int, int],
+def _follow(along: np.ndarray, free: np.ndarray, taken: np.ndarray, x: float, y: float, direction: float, size: Tuple[int, int],
             longest: float) -> List[Tuple[float, float]]:
     points: List[Tuple[float, float]] = []
-    dx, dy = flow[int(y), int(x)] * direction
+    dx, dy = along[int(y), int(x)] * direction
     while len(points) * STEP < longest:
         x, y = x + dx * STEP, y + dy * STEP
         if not (0 <= x < size[0] and 0 <= y < size[1]) or taken[int(y), int(x)] or not free[int(y), int(x)]:
             break
         points.append((x, y))
-        next_x, next_y = flow[int(y), int(x)]
+        next_x, next_y = along[int(y), int(x)]
         cosine = next_x * dx + next_y * dy
         if cosine < 0:
             next_x, next_y, cosine = -next_x, -next_y, -cosine
@@ -169,40 +243,3 @@ def _follow(flow: np.ndarray, free: np.ndarray, taken: np.ndarray, x: float, y: 
             break
         dx, dy = next_x, next_y
     return points
-
-
-def chain(pieces: List[np.ndarray], allowed: np.ndarray, longest_step: float) -> List[np.ndarray]:
-    """Connect the ends of lines which are close to each other, so that the thread doesn't have to be cut."""
-    left = list(pieces)
-    result: List[np.ndarray] = []
-    here = np.zeros(2)
-    current: List[np.ndarray] = []
-    while left:
-        starts, ends = np.array([line[0] for line in left]), np.array([line[-1] for line in left])
-        to_start, to_end = np.hypot(*(starts - here).T), np.hypot(*(ends - here).T)
-        index = int(np.argmin(np.minimum(to_start, to_end)))
-        line = left.pop(index)
-        if to_end[index] < to_start[index]:
-            line = line[::-1]
-        distance = min(to_start[index], to_end[index])
-        if current and distance <= longest_step and _is_inside(here, line[0], allowed):
-            current.append(line)
-        else:
-            if current:
-                result.append(np.vstack(current))
-            current = [line]
-        here = line[-1]
-    if current:
-        result.append(np.vstack(current))
-    return result
-
-
-def _is_inside(start: np.ndarray, end: np.ndarray, allowed: np.ndarray) -> bool:
-    points = np.linspace(start, end, 6).round().astype(int)
-    height, width = allowed.shape
-    points = np.clip(points, 0, (width - 1, height - 1))
-    return bool(allowed[points[:, 1], points[:, 0]].mean() > 0.7)
-
-
-def total_length(pieces: List[np.ndarray]) -> float:
-    return sum(float(lengths(line)[-1]) for line in pieces)

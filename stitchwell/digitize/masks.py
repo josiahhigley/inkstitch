@@ -60,6 +60,8 @@ def box_of(stats: np.ndarray, index: int, size: Tuple[int, ...], margin: int = 0
 
 def parts_of(mask: np.ndarray, margin: int = 0, diagonal: bool = True) -> Iterator[Tuple[Slices, np.ndarray, int]]:
     """Every connected part: where it is, its mask inside of this box, and its area in pixels."""
+    if not mask.any():
+        return
     count, parts, stats = components(mask, diagonal)
     for index in range(1, count):
         box = box_of(stats, index, mask.shape, margin)

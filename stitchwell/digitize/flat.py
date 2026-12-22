@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from .color import difference
-from .masks import NOTHING, distance_to, fill_from_neighbours, grow, opened, parts_of
+from .masks import NOTHING, distance_inside, distance_to, fill_from_neighbours, grow, opened, parts_of
 from .picture import Picture
 
 # Two threads which are more similar than this look like a mistake
@@ -25,12 +25,39 @@ def find_colors(picture: Picture, visible: np.ndarray, count: int, fixed: Option
     sure = visible & ~edges.any
     if not sure.any():
         sure = visible
-    colors, areas = groups(picture.lab[sure], picture.pixels_per_mm ** 2)
+    # the colors of vector files are meant like that
+    same = 0.7 * SAME_COLOR if picture.vector else SAME_COLOR
+    colors, areas = groups(picture.lab[sure], picture.pixels_per_mm ** 2, same)
     colors, areas = _drop_halos(picture, sure, colors, areas)
-    colors = merge_colors(colors, areas, count, fixed)
+    colors = merge_colors(colors, areas, count, fixed, same, mix=not picture.vector)
     labels = _assign(picture, visible, sure, colors, edges)
     labels = remove_stripes(labels, colors, picture.pixels(0.35))
     return colors, labels
+
+
+def thicken_hairlines(picture: Picture) -> np.ndarray:
+    """Lines which are thinner than thread would get lost between the colors on both sides.  Returns everything which is that thin."""
+    ppm = picture.pixels_per_mm
+    lightness = picture.lab[..., 0]
+    window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * round(0.17 * ppm) + 1,) * 2)
+    depth = cv2.morphologyEx(lightness, cv2.MORPH_CLOSE, window) - lightness
+    hairs = np.zeros(depth.shape, dtype=bool)
+    for box, part, area in parts_of(depth > 7):
+        length = np.hypot(*part.shape)
+        if depth[box][part].max() > 18 and distance_inside(part).max() < max(0.2 * ppm, 2.1) and length > 2.5 * ppm and area < 0.4 * ppm * 2 * length:
+            hairs[box] |= part
+    if not hairs.any():
+        return depth > 18
+    # the darkest places have the best color
+    around = np.ones((2 * round(2.0 * ppm) + 1,) * 2, dtype=np.uint8)
+    middle = hairs & (lightness <= cv2.erode(lightness, around) + 3)
+    _distance, nearest = cv2.distanceTransformWithLabels((~middle).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL)
+    colors = np.zeros((nearest.max() + 1, 3), dtype=np.float32)
+    colors[nearest[middle]] = picture.lab[middle]
+    half_width = float(np.percentile(distance_inside(hairs)[middle], 60))
+    wide = grow(hairs, max(0.24 * ppm - half_width, 1.5))
+    picture.lab[wide] = colors[nearest[wide]]
+    return depth > 18
 
 
 @dataclass
@@ -91,7 +118,7 @@ def _closest(lab: np.ndarray, colors: np.ndarray) -> Tuple[np.ndarray, np.ndarra
     return distances.argmin(axis=0).astype(np.int16), distances
 
 
-def groups(colors: np.ndarray, pixels_per_mm2: float) -> Tuple[np.ndarray, np.ndarray]:
+def groups(colors: np.ndarray, pixels_per_mm2: float, same: float = SAME_COLOR) -> Tuple[np.ndarray, np.ndarray]:
     """The most common color, then the most common one of the remaining ones, and so on.  Areas are in mm²."""
     # lightness is 0...100, a and b are -128...127
     cells = np.round(colors / 2.5).astype(np.int32) + (0, 52, 52)
@@ -108,7 +135,7 @@ def groups(colors: np.ndarray, pixels_per_mm2: float) -> Tuple[np.ndarray, np.nd
         best = int(left.argmax())
         near = (np.linalg.norm(means - means[best], axis=1) < 5) & (left > 0)
         center = np.average(means[near], axis=0, weights=left[near])
-        members = (difference(means, center) < SAME_COLOR) & (left > 0)
+        members = (difference(means, center) < same) & (left > 0)
         members[best] = True
         area = left[members].sum() / pixels_per_mm2
         if area < 0.4:
@@ -122,13 +149,13 @@ def groups(colors: np.ndarray, pixels_per_mm2: float) -> Tuple[np.ndarray, np.nd
 
 
 def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, fixed: Optional[np.ndarray] = None, same: float = SAME_COLOR,
-                 lightness: float = 1.0) -> np.ndarray:
+                 lightness: float = 1.0, mix: bool = True) -> np.ndarray:
     """Merge the pair which is missed least until there are few enough.  Small but striking colors survive.
 
-    lightness: how much differences between dark and bright count.
+    lightness: how much differences between dark and bright count.  mix: False if the colors which stay must not change.
     """
-    colors, areas = colors.astype(float).copy(), areas.astype(float).copy()
-    locked = np.zeros(len(colors), dtype=bool)
+    colors, areas = np.array(colors, dtype=float), np.array(areas, dtype=float)
+    locked: np.ndarray = np.zeros(len(colors), dtype=bool)
     if fixed is not None:
         colors, areas, locked = np.vstack([colors, fixed]), np.append(areas, areas.sum()), np.append(locked, True)
     while len(colors) > 1:
@@ -143,7 +170,7 @@ def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, fixed: Optio
             costs = np.where(too_similar, costs, np.inf)
         first, second = np.unravel_index(int(np.argmin(costs)), costs.shape)
         keep, drop = (first, second) if locked[first] or (areas[first] >= areas[second] and not locked[second]) else (second, first)
-        if not locked[keep] and areas[drop] > 0.25 * areas[keep]:
+        if mix and not locked[keep] and areas[drop] > 0.25 * areas[keep]:
             colors[keep] = np.average(colors[[keep, drop]], axis=0, weights=areas[[keep, drop]])
         areas[keep] += areas[drop]
         rest = np.arange(len(colors)) != drop
@@ -195,12 +222,13 @@ def remove_stripes(labels: np.ndarray, colors: np.ndarray, radius: float) -> np.
         for box, part, area in parts_of(thin, margin=4):
             around = grow(part, 2.5) & ~part & (result[box] != index) & (result[box] != NOTHING)
             shares = np.bincount(result[box][around].astype(int), minlength=len(colors))
-            first, second = np.argsort(-shares)[:2] if len(colors) > 1 else (0, 0)
+            first, second = (int(label) for label in np.argsort(-shares)[:2]) if len(colors) > 1 else (0, 0)
             if shares[first] == 0 or shares[second] < 0.15 * shares[first]:
                 continue
             span = colors[second] - colors[first]
-            along = float((color - colors[first]) @ span / max(span @ span, 1e-6))
-            off = float(np.linalg.norm(color - colors[first] - along * span) / max(np.linalg.norm(span), 1e-6))
+            size = max(float(np.linalg.norm(span)), 1e-3)
+            along = float((color - colors[first]) @ span) / size ** 2
+            off = float(np.linalg.norm(color - colors[first] - along * span)) / size
             if 0.08 < along < 0.92 and off < 0.3:
                 piece = result[box]
                 result[box] = fill_from_neighbours(piece, part, piece != index)

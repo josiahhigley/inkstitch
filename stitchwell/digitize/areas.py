@@ -22,6 +22,8 @@ UNKNOWN = -2
 # How far colors reach below what is on top of them.  Fabric pulls together and would show between them.
 OVERLAP_MM = 0.6
 BELOW_LINES_MM = 0.8
+# lightness, 0...100
+DARK = 35.0
 
 
 @dataclass
@@ -35,48 +37,70 @@ class Limits:
     smooth: float = 0.3
     # small details have to differ this much from what is around them
     contrast: float = 22.0
+    # Outlines this close to a circle, an ellipse or a straight line become perfect
+    tolerance: float = 0.12
 
 
 def absorb_specks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm: float, whiskers: bool = True) -> Tuple[np.ndarray, int]:
     """Small parts become a part of what is around them.  Returns the number of visible details which are lost."""
     labels = labels.copy()
-    lost = 0
     if whiskers:
-        for index in range(NOTHING, len(colors)):
-            mask = labels == index
-            rest = mask & ~opened(mask, 0.12 * ppm)
-            for box, part, area in parts_of(rest, margin=3):
-                if area < 0.6 * ppm ** 2:
-                    labels[box] = fill_from_neighbours(labels[box], part)
+        _shave(labels, len(colors), ppm)
+    lost = 0
     for _round in range(2):
         for index in range(NOTHING, len(colors)):
             for box, part, area in parts_of(labels == index, margin=3, diagonal=False):
                 size = area / ppm ** 2
-                if size >= limits.speck:
-                    continue
-                around = labels[box][grow(part, 1.5) & ~part]
+                around = labels[box][grow(part, 1.5) & ~part] if size < 2 * limits.speck else np.zeros(0, dtype=int)
                 if not len(around):
                     continue
                 neighbours, counts = np.unique(around, return_counts=True)
-                contrast = 100.0
-                if index != NOTHING and neighbours[counts.argmax()] != NOTHING:
-                    contrast = float(difference(colors[index], colors[neighbours[counts.argmax()]]))
-                if index == NOTHING:
-                    if size >= 0.5 * limits.speck:
-                        continue
-                elif size >= limits.contrast_speck and contrast > limits.contrast and 2 * distance_inside(part).max() > 0.7 * ppm:
+                outside = int(neighbours[counts.argmax()])
+                contrast = float(difference(colors[index], colors[outside])) if NOTHING not in (index, outside) else 100.0
+                # nobody sees a small dark gray window on black
+                dark = NOTHING not in (index, outside) and max(colors[index][0], colors[outside][0]) < DARK
+                if size >= limits.speck and not (dark and contrast < limits.contrast):
+                    continue
+                if _is_detail(part, size, contrast, limits, ppm) if index != NOTHING else size >= 0.5 * limits.speck:
                     continue
                 lost += index != NOTHING and size > 0.4 and contrast > 12
                 if len(neighbours) == 1:
-                    labels[box][part] = neighbours[0]
+                    labels[box][part] = outside
                 else:
                     labels[box] = fill_from_neighbours(labels[box], part)
     return labels, lost
 
 
+def _is_detail(part: np.ndarray, size: float, contrast: float, limits: Limits, ppm: float) -> bool:
+    return bool(size >= limits.contrast_speck and contrast > limits.contrast and 2 * distance_inside(part).max() > 0.7 * ppm)
+
+
+def _shave(labels: np.ndarray, count: int, ppm: float) -> None:
+    """Remove hairs which are thinner than any thread."""
+    for index in range(NOTHING, count):
+        mask = labels == index
+        for box, part, area in parts_of(mask & ~opened(mask, 0.12 * ppm), margin=3):
+            if area < 0.6 * ppm ** 2:
+                labels[box] = fill_from_neighbours(labels[box], part)
+
+
+def close_gaps(labels: np.ndarray, colors: np.ndarray, ppm: float) -> None:
+    """Fill narrow transparent rings between an outline and what is inside of it.  Nobody sees them on white paper, but on fabric."""
+    for box, part, _area in parts_of(labels == NOTHING, margin=2, diagonal=False):
+        rows, columns = np.nonzero(part)
+        at_border = (0 in rows or 0 in columns or part.shape[0] - 1 in rows or part.shape[1] - 1 in columns)
+        if at_border or 2 * distance_inside(part).max() > 3.5 * ppm:
+            continue
+        around = labels[box][grow(part, 1.5) & ~part]
+        neighbours, counts = np.unique(around, return_counts=True)
+        big = [int(label) for label, number in zip(neighbours, counts) if number > 0.2 * len(around)]
+        if len(big) > 1:
+            labels[box][part] = max(big, key=lambda label: colors[label][0])
+
+
 # --------------------------------------------------------------------------------------------------- lines or areas
 
-def find_line_masks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm: float) -> Dict[int, np.ndarray]:
+def find_line_masks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm: float, hand_drawn: bool = False) -> Dict[int, np.ndarray]:
     """For each color the pixels which belong to lines.  Colors with lines are sorted, the main color of outlines is the first one."""
     result: Dict[int, np.ndarray] = {}
     all_lines = np.zeros(labels.shape, dtype=bool)
@@ -84,7 +108,9 @@ def find_line_masks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm:
         mask = labels == index
         lines = np.zeros(labels.shape, dtype=bool)
         for box, part, _area in parts_of(mask, margin=2):
-            for piece in _thin_parts(part, limits, ppm):
+            for piece in _rays_of(part, ppm) if hand_drawn and np.hypot(*part.shape) < 9 * ppm else _thin_parts(part, limits, ppm):
+                if piece is not part and _is_in_between(piece, part, labels[box], colors, int(index)):
+                    continue
                 # Something thin between outlines is an area, the outlines lie on top of its edges
                 edge = grow(piece, 1.5) & ~piece & ~part
                 if edge.any() and all_lines[box][edge].mean() > 0.4:
@@ -101,27 +127,81 @@ def _thin_parts(part: np.ndarray, limits: Limits, ppm: float) -> List[np.ndarray
     widest = 2 * float(distance.max())
     limit = limits.line_max * ppm
     if widest <= limit:
-        return [part] if part.sum() > 3.0 * widest ** 2 else []
+        return [part] if part.sum() > 3.0 * widest ** 2 and _is_stripe(distance, part, ppm) else []
     core = grow(distance > limit / 2, limit / 2 + 1) & part
+    _drop_meeting_points(core, part, distance, ppm)
     result = []
-    for box, piece, area in parts_of(part & ~core, margin=3):
+    # without the thin crust around the area
+    for box, piece, area in parts_of(opened(part & ~core, 0.35 * ppm), margin=3):
         width = 4 * float(distance[box][piece].mean())
-        if area < 2.5 * width ** 2 or area / max(width, 1) < 3 * ppm:
+        if area < 2.5 * width ** 2 or area / max(width, 1) < 3 * ppm or not _is_stripe(distance[box], piece, ppm, 1.4):
             continue
         # a corner of an area is wide where it starts
         contact = grow(core[box], 1.5) & piece
-        _count, _parts, stats = components(contact)
+        count, _parts, stats = components(contact)
+        # a short bridge between two parts of an area
+        if count > 2 and area / max(width, 1) < 9 * ppm:
+            continue
         if len(stats) > 1 and stats[1:, cv2.CC_STAT_AREA].max() > 2.1 * width * 1.5:
             continue
         whole = np.zeros(part.shape, dtype=bool)
         whole[box] = piece
-        # it reaches a little into the area, so that they hold together
-        result.append(whole | (grow(whole, 0.9 * ppm) & core & grow(whole, 0.9 * ppm)))
+        result.append(whole)
     return result
 
 
-def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float) -> np.ndarray:
-    """The areas below the lines: every area reaches a little below the lines at its edge."""
+def _drop_meeting_points(core: np.ndarray, part: np.ndarray, distance: np.ndarray, ppm: float) -> None:
+    """Where bold lines meet at a sharp angle they are wide, but this is still not an area."""
+    thin = part & ~core
+    ridge = thin & (distance >= cv2.dilate(distance, np.ones((3, 3), dtype=np.uint8)) - 1e-3) & (distance > 0.4 * ppm)
+    if not ridge.any():
+        return
+    typical = float(np.median(distance[ridge]))
+    for box, piece, area in parts_of(core):
+        if distance[box][piece].max() < 1.8 * typical and area < 0.25 * thin.sum():
+            core[box] &= ~piece
+
+
+def _is_stripe(distance: np.ndarray, piece: np.ndarray, ppm: float, bold: float = 2.6) -> bool:
+    """Lines which are wider than bold (mm) have the same width everywhere, otherwise it is an area which happens to be narrow."""
+    ridge = piece & (distance >= cv2.dilate(distance, np.ones((3, 3), dtype=np.uint8)) - 1e-3)
+    widths = 2 * distance[ridge] / ppm
+    if not len(widths) or np.percentile(widths, 90) < bold:
+        return True
+    return bool(np.percentile(widths, 25) > 0.7 * np.percentile(widths, 90))
+
+
+def _is_in_between(piece: np.ndarray, part: np.ndarray, labels: np.ndarray, colors: np.ndarray, index: int) -> bool:
+    """Outlines are darker or brighter than both sides.  This is only the narrow part of an area between two others."""
+    around = labels[grow(piece, 1.5) & ~piece & ~part]
+    around = around[around != NOTHING]
+    if not len(around):
+        return False
+    steps = colors[around][:, 0] - colors[index][0]
+    return bool((steps > 5).mean() > 0.2 and (steps < -5).mean() > 0.2)
+
+
+def _rays_of(part: np.ndarray, ppm: float) -> List[np.ndarray]:
+    """A small thing with thin lines around a thick middle, like an eye with its lashes."""
+    distance = distance_inside(part)
+    widest = 2 * float(distance.max())
+    if widest < 1.2 * ppm:
+        return [part]
+    limit = max(1.0 * ppm, 0.62 * widest)
+    core = grow(distance > limit / 2, limit / 2 + 1) & part
+    result = []
+    for box, piece, area in parts_of(part & ~core, margin=3):
+        if area > 0.6 * ppm ** 2 and np.hypot(*(size.stop - size.start - 6 for size in box)) > 1.3 * ppm:
+            result.append(np.zeros(part.shape, dtype=bool))
+            result[-1][box] = piece
+    return result
+
+
+def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float, covered: Optional[np.ndarray] = None) -> np.ndarray:
+    """The areas below the lines: every area reaches a little below the lines at its edge.
+
+    covered: where the stitches of the lines are.  There must be no hole where they are narrower than in the picture.
+    """
     result = labels.copy()
     lines = np.zeros(labels.shape, dtype=bool)
     for mask in line_masks.values():
@@ -141,6 +221,9 @@ def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float) 
         filled[inside & (filled == UNKNOWN)] = index
     below = lines & (distance_to(known) <= BELOW_LINES_MM * ppm)
     filled[below] = nearest[below]
+    if covered is not None:
+        with_edge = fill_from_neighbours(result, result == UNKNOWN)
+        filled[lines & ~covered] = with_edge[lines & ~covered]
     filled[filled == UNKNOWN] = NOTHING
     return filled
 
@@ -177,7 +260,8 @@ class AreaMaker:
             for box, part, _area in parts_of(mask, margin=round(2 * ppm), diagonal=False):
                 below = grow(part, OVERLAP_MM * ppm) & (level_map[box] > position)
                 part = _fill_small_holes(part | below, details[box], ppm)
-                for polygon in polygons_of(part, ppm, self.limits.smooth, self.limits.contrast_speck * 0.7 * ppm ** 2):
+                for polygon in polygons_of(part, ppm, self.limits.smooth, self.limits.contrast_speck * 0.7 * ppm ** 2,
+                                           self.limits.tolerance):
                     self.areas.append(Area(label, _moved(polygon, box), position))
 
     def shapes(self) -> List[ArtShape]:
@@ -199,6 +283,19 @@ class AreaMaker:
             return None
         left, right = (self.maker.to_mm(rail) for rail in rails)
         return self.maker.satin_from_rails(self.names[area.label], left, right)
+
+
+def shapes_of(labels: np.ndarray, line_masks: Dict[int, np.ndarray], names: Sequence[str], limits: Limits, maker: Maker,
+              covered: Optional[np.ndarray] = None) -> List[ArtShape]:
+    """Everything which is not a line, in stitching order.  names: the color of each label."""
+    below = area_map(labels, line_masks, maker.picture.pixels_per_mm, covered)
+    found, counts = np.unique(below[below >= 0], return_counts=True)
+    order = [int(label) for label in found[np.argsort(-counts)]]
+    # the color of the outlines comes last, together with the lines
+    order = [label for label in order if label not in line_masks] + [label for label in reversed(line_masks) if label in order]
+    area_maker = AreaMaker(maker, limits, names)
+    area_maker.add_all(below, labels, order)
+    return area_maker.shapes()
 
 
 def _moved(polygon: Polygon, box: Tuple[slice, slice]) -> Polygon:
@@ -225,7 +322,7 @@ def slice_into_rails(polygon: Polygon, max_width: float, step: float) -> Optiona
     """Cut a simple shape across its long axis.  None if stitches from side to side would be too long or leave the shape."""
     if polygon.interiors or polygon.area > 6 * max_width ** 2:
         return None
-    box = np.array(polygon.minimum_rotated_rectangle.exterior.coords)[:4]
+    box = _corners(polygon)
     sides = box[1] - box[0], box[2] - box[1]
     sizes = [float(np.hypot(*side)) for side in sides]
     best = None
@@ -246,7 +343,9 @@ def _slices(polygon: Polygon, axis: np.ndarray, step: float) -> Optional[Tuple[n
     start, end = float(along.min()), float(along.max())
     count = max(4, round((end - start) / step))
     left, right = [], []
-    for position in np.linspace(start, end, count + 1)[1:-1]:
+    # two more close to the ends, which are often round
+    first_cut = 0.3 * (end - start) / count
+    for position in [start + first_cut, *np.linspace(start, end, count + 1)[1:-1], end - first_cut]:
         cut = polygon.intersection(LineString([axis * position - across * reach, axis * position + across * reach]))
         if cut.is_empty:
             continue
@@ -301,9 +400,15 @@ def _angle_between(first: float, second: float) -> float:
     return min(gap, 180 - gap)
 
 
+def _corners(polygon: Polygon) -> np.ndarray:
+    """The narrowest rectangle around a shape."""
+    rectangle = polygon.minimum_rotated_rectangle
+    return np.array(rectangle.exterior.coords if isinstance(rectangle, Polygon) else [polygon.bounds[:2]] * 4)[:4]
+
+
 def _long_axis(polygon: Polygon) -> Tuple[float, float]:
     """Direction in degrees, counted like the engine does it (counterclockwise), and how much longer than wide it is."""
-    box = np.array(polygon.minimum_rotated_rectangle.exterior.coords)[:4]
+    box = _corners(polygon)
     sides = [box[1] - box[0], box[2] - box[1]]
     sizes = [float(np.hypot(*side)) for side in sides]
     long = int(np.argmax(sizes))
