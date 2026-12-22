@@ -10,6 +10,9 @@ from inkex import Color, ColorError
 
 from pystitch.EmbThread import EmbThread
 
+# Colors which are lighter than this can hardly be seen on white paper.
+MAX_LIGHTNESS_ON_WHITE = 0.85
+
 
 class ThreadColor(object):
     rgb: Tuple[int, int, int]
@@ -143,6 +146,10 @@ class ThreadColor(object):
             return (254, 254, 254)
 
     @property
+    def is_hard_to_see_on_white(self) -> bool:
+        return colorsys.rgb_to_hls(*self.rgb_normalized)[1] > MAX_LIGHTNESS_ON_WHITE
+
+    @property
     def visible_on_white(self):
         """A ThreadColor similar to this one but visible on white.
 
@@ -156,8 +163,7 @@ class ThreadColor(object):
 
         # Capping lightness should make the color visible without changing it
         # too much.
-        if hls[1] > 0.85:
-            hls[1] = 0.85
+        hls[1] = min(hls[1], MAX_LIGHTNESS_ON_WHITE)
 
         color = colorsys.hls_to_rgb(*hls)
 

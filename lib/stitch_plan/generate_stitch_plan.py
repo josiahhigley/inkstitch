@@ -17,6 +17,9 @@ from ..svg.tags import INKSCAPE_LABEL
 from .stitch import Stitch
 from .stitch_plan import StitchPlan
 
+# The page color for designs with light threads
+FABRIC_COLOR = '#d9d5cc'
+
 
 def generate_stitch_plan(embroidery_file, import_commands="symbols"):  # noqa: C901
     validate_file_path(embroidery_file)
@@ -56,7 +59,9 @@ def generate_stitch_plan(embroidery_file, import_commands="symbols"):  # noqa: C
     })
 
     visual_commands = True if import_commands == "symbols" else False
-    render_stitch_plan(svg, stitch_plan, visual_commands=visual_commands)
+    # These paths will be stitched again, so white thread has to stay white.
+    render_stitch_plan(svg, stitch_plan, visual_commands=visual_commands, exact_colors=True)
+    _make_light_threads_visible(svg, stitch_plan)
 
     # rename the Stitch Plan layer so that it doesn't get overwritten by Embroider
     layer = svg.find(".//*[@id='__inkstitch_stitch_plan__']")
@@ -68,6 +73,12 @@ def generate_stitch_plan(embroidery_file, import_commands="symbols"):  # noqa: C
     layer.set('transform', 'translate(%s,%s)' % (extents[0], extents[1]))
 
     return svg
+
+
+def _make_light_threads_visible(svg, stitch_plan):
+    """White thread can't be seen on a white page: use a page in the color of light gray fabric instead."""
+    if any(color_block.color.is_hard_to_see_on_white for color_block in stitch_plan):
+        svg.namedview.set('pagecolor', FABRIC_COLOR)
 
 
 def validate_file_path(path):
