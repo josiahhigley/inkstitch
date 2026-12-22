@@ -231,6 +231,18 @@ def test_a_page_which_does_not_start(make_app: Callable[[Optional[str]], App], c
     assert "The app can't start" in caplog.text and "Ready after" not in caplog.text
 
 
+def test_a_project_which_crashes_the_page_is_not_opened_forever(make_app: Callable[[Optional[str]], App]) -> None:
+    started = make_app("start")
+    started._begin()
+    assert started.server
+    library = started.server.app.extensions["stitchwell"].library
+    library.save_settings({"last_project": "heavy", "unit": "mm"})
+    started.page_has_crashed()
+    assert library.settings()["last_project"] == "heavy"
+    started.page_has_crashed()
+    assert library.settings() == {"last_project": None, "unit": "mm"}
+
+
 def test_a_second_click_on_the_red_button_waits_for_the_last_change(make_app: Callable[[Optional[str]], App]) -> None:
     closed = make_app("hoop")
     closed._begin()

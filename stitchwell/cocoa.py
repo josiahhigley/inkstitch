@@ -57,7 +57,7 @@ def prepare(app: "App") -> None:
     with careful("ask before the app ends"):
         _app_delegate(app)
     with careful("prepare the page"):
-        _browser_delegate()
+        _browser_delegate(app)
     BrowserView._process_menu_items = _add_menu_items
     app.window.events.before_show += lambda: _place_window(app.window.native)
 
@@ -136,7 +136,7 @@ def _app_delegate(app: "App") -> None:
     BrowserView.AppDelegate = StitchwellAppDelegate
 
 
-def _browser_delegate() -> None:
+def _browser_delegate(app: "App") -> None:
 
     class StitchwellBrowserDelegate(BrowserView.BrowserDelegate):
         def webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler_(self, webview: Any, parameters: Any, frame: Any,
@@ -156,6 +156,8 @@ def _browser_delegate() -> None:
         def webViewWebContentProcessDidTerminate_(self, webview: Any) -> None:
             # macOS stops pages which need too much memory.  All work is saved, so it can go on.
             logger.warning("The page has crashed")
+            with careful("start with the list of projects"):
+                app.page_has_crashed()
             with careful("load the page again"):
                 webview.reload()
 

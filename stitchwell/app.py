@@ -19,6 +19,7 @@ import http.client
 import json
 import logging
 import logging.handlers
+import math
 import mimetypes
 import os
 import secrets
@@ -43,6 +44,8 @@ SAVE_TIMEOUT = 3
 ASK_TIMEOUT = 10
 # How long macOS gets to end the app when everything is saved
 END_TIMEOUT = 2
+# A page which crashes twice within these seconds probably crashes because of the project which it opens at the start
+CRASHES_AGAIN = 120
 
 DISK_IS_FULL = "Your disk is full. Make some room and open Stitchwell again."
 
@@ -470,6 +473,7 @@ class App:
         self._leaving = Lock()
         self._saved = False
         self._can_close = False
+        self._crashed_at = -math.inf
 
     def run(self) -> int:
         if not self.only_one.is_first():
@@ -548,6 +552,14 @@ class App:
             logger.info("Opening %s files", len(paths))
             files = [[self.server.url_of(path), os.path.basename(path)] for path in paths]
             self._run_script(f"window.stitchwellApp.open({json.dumps(files)}); true")
+
+    def page_has_crashed(self) -> None:
+        """Call this before the page is loaded again.  It opens the last project, but not forever if that is the reason."""
+        crashed_at, self._crashed_at = self._crashed_at, time.monotonic()
+        if self.server and self._crashed_at - crashed_at < CRASHES_AGAIN:
+            logger.warning("It has crashed again, so it starts with the list of projects")
+            library = self.server.app.extensions["stitchwell"].library
+            library.save_settings({**library.settings(), "last_project": None})
 
     def show(self) -> None:
         if MAC:
