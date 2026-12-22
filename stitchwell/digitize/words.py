@@ -63,10 +63,13 @@ def find_words(labels: np.ndarray, count: int, ppm: float) -> List[Words]:
     return found
 
 
-def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric) -> SmallWords:
-    """Removes small letters from the labels.  Those which can't be read stay there if there is nearly nothing else."""
+def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric, background: int = NOTHING) -> SmallWords:
+    """Removes small letters from the labels.  Those which can't be read stay there if there is nearly nothing else.
+
+    background: the label of what will not be stitched.
+    """
     result = SmallWords({})
-    content = labels != NOTHING
+    content = (labels != NOTHING) & (labels != background)
     # thick things in a row are windows or wheels
     small = [row for row in words if row.height < fabric.min_letter_height and _is_written(row.mask)]
     tiny = np.zeros(labels.shape, dtype=bool)

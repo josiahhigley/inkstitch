@@ -67,7 +67,8 @@ class DigitizeTest(FolderTest):
         path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {header}>{content}</svg>')
         return str(path)
 
-    def convert(self, path: str, width: float = 80, fabric: str = "cotton", **settings: object) -> Artwork:
+    def convert(self, path: str, width: float = 56, fabric: str = "cotton", **settings: object) -> Artwork:
+        """width: of what is in the picture.  The pictures here are 80 mm wide with their margins, 25 pixels for each mm."""
         return digitize(path, width, PictureSettings(**settings), get_fabric(fabric))  # type: ignore[arg-type]
 
 
@@ -80,22 +81,22 @@ def snowman(draw: ImageDraw.ImageDraw) -> None:
 
 class FlatPictureTest(DigitizeTest):
     def test_inner_white_stays(self) -> None:
-        artwork = self.convert(self.picture(snowman))
+        artwork = self.convert(self.picture(snowman), width=32)
         self.assertTrue(artwork.background_removed)
         white = closest(artwork, "#ffffff")
-        # 80 mm are 2000 pixels, the center is at 0, 0
-        self.assertTrue(covers(white, 0, 12))
-        self.assertTrue(covers(white, 0, -13))
-        self.assertFalse(any(covers(artwork.shapes, x, y) for x, y in ((-35, -35), (35, 35), (-30, 0), (0, 36))))
+        # the center of the snowman is at 0, 0
+        self.assertTrue(covers(white, 0, 13))
+        self.assertTrue(covers(white, 0, -12))
+        self.assertFalse(any(covers(artwork.shapes, x, y) for x, y in ((-14, -20), (14, 27), (-15, -3), (0, 31))))
 
     def test_background_can_be_kept(self) -> None:
-        artwork = self.convert(self.picture(snowman, background="#ffeecc"), background="keep")
+        artwork = self.convert(self.picture(snowman, background="#ffeecc"), width=80, background="keep")
         self.assertFalse(artwork.background_removed)
         self.assertTrue(covers(artwork.shapes, -35, -35))
-        self.assertFalse(covers(self.convert(self.picture(snowman, background="#ffeecc")).shapes, -35, -35))
+        self.assertFalse(covers(self.convert(self.picture(snowman, background="#ffeecc"), width=32).shapes, -14, -20))
 
     def test_white_inside_of_letters_is_fabric(self) -> None:
-        artwork = self.convert(self.picture(lambda draw: draw.ellipse((500, 500, 1500, 1500), outline="black", width=100)))
+        artwork = self.convert(self.picture(lambda draw: draw.ellipse((500, 500, 1500, 1500), outline="black", width=100)), width=40)
         self.assertEqual(len(colors(artwork)), 1)
         self.assertFalse(covers(artwork.shapes, 0, 0))
 
@@ -161,7 +162,7 @@ class FlatPictureTest(DigitizeTest):
             draw.line((200, 1000, 700, 1000), fill="black", width=60)
 
         path = self.picture(draw)
-        artwork = self.convert(path)
+        artwork = self.convert(path, width=64)
         maker = Maker(read_picture(path, 80, None), get_fabric("cotton"))
         # The small stitches below satin are its underlay
         layers = np.sum([maker.covered([shape]).astype(int) for shape in artwork.shapes if shape.role != "run"], axis=0)
@@ -172,7 +173,7 @@ class FlatPictureTest(DigitizeTest):
             draw.ellipse((30, 30, 270, 270), fill=BLUE)
             draw.polygon([(330, 510), (450, 300), (570, 510)], fill=RED)
 
-        artwork = self.convert(self.picture(draw, size=(150, 150), blur=0.7))
+        artwork = self.convert(self.picture(draw, size=(150, 150), blur=0.7), width=75)
         circle, triangle = closest(artwork, BLUE)[0].geometry, closest(artwork, RED)[0].geometry
         assert isinstance(circle, Polygon)
         distances = [circle.centroid.distance(Point(point)) for point in circle.exterior.coords]
@@ -188,7 +189,7 @@ class FlatPictureTest(DigitizeTest):
                     draw.rectangle((left + size * 0.15, 900 + size * 0.2, left + wide * size, 900 + size * 0.4), fill="white")
             return draw
 
-        self.assertIn("Add a name", " ".join(self.convert(self.picture(words(80))).notes))
+        self.assertIn("Add a name", " ".join(self.convert(self.picture(words(80)), width=16).notes))
         self.assertEqual(self.convert(self.picture(words(300))).notes, [])
 
 
@@ -216,7 +217,7 @@ class LineTest(DigitizeTest):
         draw = ImageDraw.Draw(image)
         draw.ellipse((100, 100, 700, 700), outline="black")
         image.save(path)
-        artwork = self.convert(path)
+        artwork = self.convert(path, width=60)
         lines = unary_union([shape.geometry for shape in artwork.shapes])
         self.assertGreater(lines.length, 0)
         ring = Point(0, 0).buffer(30, quad_segs=64).exterior
@@ -258,7 +259,7 @@ class StyleTest(DigitizeTest):
 
     def test_border(self) -> None:
         path = self.picture(lambda draw: draw.rectangle((0, 0, 2000, 2000), fill=RED), mode="RGBA", background=(0, 0, 0, 0))
-        artwork = self.convert(path, border=True, background="keep")
+        artwork = self.convert(path, width=80, border=True, background="keep")
         self.assertAlmostEqual(artwork.width, 80, delta=1)
         self.check_border(artwork)
 
@@ -273,7 +274,7 @@ class StyleTest(DigitizeTest):
         self.assertTrue(all(border.geometry.distance(shape.geometry) > 0.5 for shape in artwork.shapes[:-1]))
 
     def test_crop(self) -> None:
-        artwork = self.convert(self.picture(self.two_areas), crop=[0.2, 0.2, 0.48, 0.8], background="keep")
+        artwork = self.convert(self.picture(self.two_areas), width=80, crop=[0.2, 0.2, 0.48, 0.8], background="keep")
         self.assertEqual(len(colors(artwork)), 1)
         self.assertAlmostEqual(artwork.height / artwork.width, 0.6 / 0.28, delta=0.05)
 
@@ -300,21 +301,21 @@ class SvgTest(DigitizeTest):
         artwork = self.convert(self.svg('<rect width="50" height="90" fill="#ffac33"/><rect x="50" width="50" height="90" fill="#f4900c"/>'))
         self.assertEqual(colors(artwork), {"#ffac33", "#f4900c"})
 
-    def area(self, content: str) -> float:
-        shapes = self.convert(self.svg(content), width=100).shapes
+    def area(self, content: str, width: float) -> float:
+        shapes = self.convert(self.svg(content), width).shapes
         return float(unary_union([shape.geometry for shape in shapes]).area)
 
     def test_clip_path_use_and_strokes(self) -> None:
         clipped = self.area('<clipPath id="c"><rect x="20" y="20" width="40" height="40"/></clipPath>'
-                            '<rect width="99" height="99" clip-path="url(#c)"/>')
+                            '<rect width="99" height="99" clip-path="url(#c)"/>', 40)
         self.assertAlmostEqual(clipped, 1600, delta=40)
         used = self.area('<defs><rect id="r" width="30" height="30"/></defs><use xlink:href="#r" x="5" y="5"/>'
-                         '<use href="#r" transform="translate(50 50) scale(1.5)"/>')
+                         '<use href="#r" transform="translate(50 50) scale(1.5)"/>', 90)
         self.assertAlmostEqual(used, 900 + 45 ** 2, delta=60)
-        stroke = self.area('<path d="M10 50 H90" fill="none" stroke="black" stroke-width="12"/>')
+        stroke = self.area('<path d="M10 50 H90" fill="none" stroke="black" stroke-width="12"/>', 80)
         self.assertAlmostEqual(stroke, 80 * 12, delta=40)
         self.assertEqual(self.area('<g display="none"><rect width="50" height="50"/></g>'
-                                   '<rect x="60" width="30" height="30" visibility="hidden"/>'), 0)
+                                   '<rect x="60" width="30" height="30" visibility="hidden"/>', 50), 0)
 
     def test_gradient_becomes_threads(self) -> None:
         def gradient(end: str) -> Artwork:
@@ -363,7 +364,7 @@ class StrangePictureTest(DigitizeTest):
         return image
 
     def check_square(self, path: str, color: Optional[str] = None) -> None:
-        artwork = self.convert(path, width=60)
+        artwork = self.convert(path, width=28)
         self.assertEqual(len(artwork.shapes), 1, path)
         self.assertAlmostEqual(artwork.shapes[0].geometry.area, 28 ** 2, delta=40)
         if color:
@@ -392,6 +393,7 @@ class StrangePictureTest(DigitizeTest):
     def test_big_picture(self) -> None:
         image = self.square(Image.new("RGB", (300, 300), "white"), RED).resize((4000, 3000), Image.Resampling.NEAREST)
         artwork = self.convert(self.saved(image, "big.jpg"), width=100)
+        # 1867 x 1400 pixels are red
         self.assertEqual((len(artwork.shapes), round(artwork.height)), (1, 75))
 
 
@@ -409,13 +411,14 @@ class DrawingTest(DigitizeTest):
         path = str(self.folder / "drawing.jpg")
         Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path, quality=92)
         self.assertEqual(read_picture(path, 90, None).kind, "drawing")
-        artwork = self.convert(path, width=90)
+        artwork = self.convert(path, width=60)
         self.assertEqual(len(colors(artwork)), 2)
-        across = LineString([(-10, -45), (-10, -5)])
+        # the middle of what is drawn is at 45, 55 mm
+        across = LineString([(-10, -35), (-10, -12)])
         crossed = unary_union([shape.geometry for shape in artwork.shapes]).intersection(across)
         self.assertEqual(crossed.geom_type, "LineString")
         self.assertLess(crossed.length, 2.2)
-        self.assertFalse(covers(artwork.shapes, 0, 10) or covers(artwork.shapes, -35, 35))
+        self.assertFalse(covers(artwork.shapes, 0, 0) or covers(artwork.shapes, -25, 20))
 
 
 class MaskTest(TestCase):

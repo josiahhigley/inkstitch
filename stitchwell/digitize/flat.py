@@ -74,11 +74,23 @@ def thicken_hairlines(picture: Picture) -> np.ndarray:
         return depth > 18
     _distance, nearest = cv2.distanceTransformWithLabels((~middle).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL)
     colors = np.zeros((nearest.max() + 1, 3), dtype=np.float32)
-    colors[nearest[middle]] = picture.lab[middle]
+    colors[nearest[middle]] = _darkest_alike(picture.lab[middle])
     half_width = float(np.percentile(distance_inside(hairs)[middle], 60))
     wide = grow(hairs, max(0.24 * ppm - half_width, 1.5))
     picture.lab[wide] = colors[nearest[wide]]
     return depth > 18
+
+
+def _darkest_alike(colors: np.ndarray) -> np.ndarray:
+    """Where a hairline lies between two rows of pixels, it is brighter than elsewhere.  It is still the same line."""
+    result = colors.copy()
+    waiting = np.ones(len(colors), dtype=bool)
+    while waiting.any():
+        darkest = colors[waiting][colors[waiting, 0].argmin()]
+        alike = waiting & (difference(colors, darkest) < 1.5 * SAME_COLOR)
+        result[alike] = darkest
+        waiting &= ~alike
+    return result
 
 
 @dataclass

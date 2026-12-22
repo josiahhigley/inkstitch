@@ -30,6 +30,16 @@ def digitize(path: str, width: float, settings: PictureSettings, fabric: Fabric)
     """width: of the embroidery in mm, without the empty margin of the picture.  0: the natural size."""
     # the border lies around the picture, and both together have the size which was asked for
     edge = min(outline.BORDER_OUTSIDE, 0.1 * width) if settings.border else 0.0
+    result = _digitize(path, width, edge, settings, fabric)
+    excess = result.width - width
+    if settings.border and width and result.shapes and abs(excess) > 0.02 * width:
+        # small pictures: the border is a large part of the width
+        result = _digitize(path, width, min(edge + excess / 2, 0.35 * width), settings, fabric)
+    return result
+
+
+def _digitize(path: str, width: float, edge: float, settings: PictureSettings, fabric: Fabric) -> Artwork:
+    """edge: what the border needs on each side."""
     try:
         picture = read_picture(path, width - 2 * edge, settings.crop)
         if _is_empty(picture, settings):
@@ -199,7 +209,7 @@ def _find_colors(picture: Picture, count: int, plain: Optional[np.ndarray], on_p
         visible = np.ones(picture.size, dtype=bool) if picture.opaque is None else picture.opaque
         colors, labels = flat.find_colors(picture, visible, count, plain)
     letters = words.find_words(labels, len(colors), ppm)
-    small_words = words.take_out(labels, letters, fabric)
+    small_words = words.take_out(labels, letters, fabric, NOTHING if plain is None else len(colors) - 1)
     labels, lost = areas.absorb_specks(labels, colors, limits, ppm)
     if plain is not None:
         labels[background.outside_of(labels == len(colors) - 1, ppm)] = NOTHING

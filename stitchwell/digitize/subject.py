@@ -78,7 +78,8 @@ class _View:
             self.interest = np.maximum(0.6 * self.interest, self.people)
         elif self.pets:
             # it isn't known on which side the body of an animal is
-            pets = np.max([np.maximum(face.oval(self.shape, 1.3, 1.5, 1.2) * 1.0, face.oval(self.shape, 2.2, 1.0, 3.2) * 0.4) for face in self.pets], axis=0)
+            pets = np.max([np.maximum(face.oval(self.shape, 1.3, 1.5, 1.2) * 1.0, face.oval(self.shape, 2.2, 1.0, 3.2) * 0.4)
+                           for face in self.pets], axis=0)
             self.interest = np.maximum(0.6 * self.interest, cv2.GaussianBlur(pets.astype(np.float32), (0, 0), 0.015 * MEDIUM))
 
     def full(self, image: np.ndarray) -> np.ndarray:

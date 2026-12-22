@@ -125,8 +125,8 @@ def gaps_between_parts(labels: np.ndarray, white: int, lines: np.ndarray, pixels
         # between several parts which have the background on their other side
         neighbours = ((touching > 0.08 * len(colors)) & (along_outside > 3 * pixels_per_mm)).sum() if open_share < 0.01 else 0
         if outlined:
-            # A bay like the one between an arm and the body.  An area with a gap in its outline has more colors around it.
-            is_gap = neighbours > 1 or open_share >= OPEN_SHARE and (np.bincount(colors) > 0.03 * len(colors)).sum() == 1
+            # Bays like the one between an arm and the body.  An area with a gap in its outline has more colors around it.
+            is_gap = (neighbours > 1 or open_share >= OPEN_SHARE) and (np.bincount(colors) > 0.03 * len(colors)).sum() == 1
         else:
             # a white part of the subject would have no edge where it is open
             is_gap = open_share >= 0.01 or neighbours > 2 or neighbours > 1 and size > 0.7 * convex_hull(area).sum()

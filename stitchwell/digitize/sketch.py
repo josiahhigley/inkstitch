@@ -24,7 +24,7 @@ from .curves import lengths, resample, smooth_open_line
 from .faces import Face, important
 from .features import Features
 from .masks import closed, components, distance_inside, grow, opened
-from .photo import PREFERRED, People, Study, chosen_tones, find_palette, ink_color, look_at, people_of, study
+from .photo import PREFERRED, People, Study, chosen_tones, find_colors, find_palette, ink_color, look_at, near_subject, people_of, study
 from .picture import Picture
 from .shapes import Maker
 
@@ -143,20 +143,18 @@ def _plan(picture: Picture, found: subject.Subject, seen: Study, portraits: List
     size = seen.seen.shape
     scale = seen.ppm / picture.pixels_per_mm
     people = important(found.faces, picture.size)
-    heads, pets = np.zeros(size, dtype=np.float32), np.zeros(size, dtype=np.float32)
+    heads = np.zeros(size, dtype=np.float32)
     for face in found.faces:
         small = face.moved(0, 0, scale)
         if face in people or not face.person:
             heads = np.maximum(heads, small.oval(size, 1.6, 1.8, 1.2))
-        if not face.person:
-            pets = np.maximum(pets, small.oval(size, 2.6, 2.4, 4.0))
     heads = cv2.GaussianBlur(heads, (0, 0), 2 * seen.ppm)
     interest = cv2.resize(found.interest, (size[1], size[0]), interpolation=cv2.INTER_AREA)
+    known = people_of(picture, seen, found.faces)
     if found.kind == "cut":
         wanted = np.ones(size, dtype=np.float32)
     else:
-        # a picture without scissors ends softly
-        wanted = np.clip((cv2.GaussianBlur(np.maximum(interest, 0.6 * pets), (0, 0), 3 * seen.ppm) - 0.15) / 0.25, 0, 1)
+        wanted = _wanted_in_frame(picture, found, seen, known)
         wanted *= np.clip(distance_inside(np.pad(seen.seen, 1, mode="edge"))[1:-1, 1:-1] / (4 * seen.ppm), 0, 1)
     careful = np.maximum(heads, 0.35 if people else np.clip(0.5 + 0.5 * interest, 0, 1))
     taken = np.zeros(picture.size, dtype=bool)
@@ -168,7 +166,25 @@ def _plan(picture: Picture, found: subject.Subject, seen: Study, portraits: List
         _draw(taken, line)
     taken = cv2.resize(taken.astype(np.uint8), (size[1], size[0]), interpolation=cv2.INTER_AREA) > 0 if scale == 1 else \
         cv2.resize(taken.astype(np.float32), (size[1], size[0]), interpolation=cv2.INTER_AREA) > 0.05
-    return Plan(seen, wanted, careful, people_of(picture, seen, found.faces), taken)
+    return Plan(seen, wanted, careful, known, taken)
+
+
+def _wanted_in_frame(picture: Picture, found: subject.Subject, seen: Study, known: People) -> np.ndarray:
+    """0...1: a picture without scissors ends softly around the people or the animal."""
+    size, ppm = seen.seen.shape, seen.ppm
+    _colors, labels = find_colors(picture, seen, found.mask, 6, known)
+    near = near_subject(labels, found.interest, picture.pixels_per_mm, known.faces.any()).astype(np.float32)
+    near = cv2.GaussianBlur(cv2.resize(near, (size[1], size[0]), interpolation=cv2.INTER_AREA), (0, 0), 0.8 * ppm)
+    animals = [face.moved(0, 0, ppm / picture.pixels_per_mm) for face in found.faces if not face.person]
+    if known.faces.any():
+        interest = cv2.resize(found.interest, (size[1], size[0]), interpolation=cv2.INTER_AREA)
+        near *= np.clip((cv2.GaussianBlur(interest, (0, 0), 3 * ppm) - 0.15) / 0.25, 0, 1)
+    elif animals:
+        # its body is not far away from its head
+        close = np.max([face.oval(size, 4.0, 2.5, 5.5) for face in animals], axis=0).astype(np.float32)
+        sure = np.max([face.oval(size, 1.6, 2.0, 2.6) for face in animals], axis=0).astype(np.float32)
+        near = np.maximum(near * cv2.GaussianBlur(close, (0, 0), 3 * ppm), cv2.GaussianBlur(sure, (0, 0), 2 * ppm))
+    return near
 
 
 def _draw(mask: np.ndarray, line: np.ndarray) -> None:
