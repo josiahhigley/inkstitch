@@ -27,8 +27,10 @@ from lib.elements import Stroke as StrokeElement
 from lib.stitch_plan.lock_stitch import LockStitch
 from lib.stitch_plan.stitch import Stitch
 from lib.stitch_plan.stitch_group import StitchGroup
+from lib.stitches.running_stitch import even_running_stitch
 from lib.svg import PIXELS_PER_MM
 from lib.svg.tags import INKSTITCH_ATTRIBS
+from lib.utils.geometry import Point as EnginePoint
 from lib.utils.threading import ExitThread
 from shapely import GEOSException, make_valid, minimum_bounding_circle, union_all
 from shapely.affinity import affine_transform
@@ -36,8 +38,9 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
-from .fonts import FONTS, Curves, FontFile, FontInfo, Glyph, Stroke, font_file, sample_curves
 from .fabrics import Fabric, get_fabric
+from .fonts import CIRCLE_FONT, FONTS, FontInfo
+from .glyphs import Curves, Glyph, Stroke, font_file, sample_curves
 from .model import TextSettings
 
 logger = logging.getLogger(__name__)
@@ -54,7 +57,8 @@ TRAVEL_STITCH_MM = 2.0
 NORMAL_SATIN_SPACING = (0.2, 0.46)
 # Lines thinner than this disappear in the fabric
 MIN_SATIN_MM = 0.9
-KEPT_LETTERS = 600
+# half a megabyte each
+KEPT_LETTERS = 250
 
 # punctuation which a font doesn't have comes from these
 COMPANIONS = {True: "montecarlo", False: "venezia"}
@@ -87,7 +91,6 @@ FRAMES: List[Dict[str, str]] = [
     {"id": "laurel", "name": "Laurel wreath"},
     {"id": "scallop", "name": "Scalloped circle"},
 ]
-CIRCLE_FONT = FontInfo("circular_3letters_monogram", "Circle", ("monogram",), 25, 120, 80)
 # The letters next to the big one in the middle, compared to it
 SIDE_LETTERS = 0.66
 AMPERSAND = 0.6
@@ -123,7 +126,10 @@ class Letter:
     def color(self, stroke: Stroke) -> str:
         if self.frame:
             return FRAME_COLOR
-        return stroke.color if self.info.main_color and stroke.color != self.info.main_color else TEXT_COLOR
+        if stroke.color == self.info.main_color or not self.info.main_color:
+            return TEXT_COLOR
+        # the black of a font is the color of the text too
+        return dict(self.info.threads).get(stroke.color, stroke.color)
 
 
 @dataclass
@@ -149,9 +155,9 @@ class StitchedText:
 
 def catalogue() -> List[Dict[str, Any]]:
     """The fonts for GET /api/fonts, the best ones first."""
-    return [{"id": info.id, "name": info.name, "size": info.size, "min": info.min, "max": info.max, "styles": list(info.styles),
+    return [{"id": info.id, "name": info.name, "size": info.size, "min": info.min, "max": info.max, "styles": info.styles.split(),
              "monogram": info.monogram, "script": info.script, "capitals_only": info.capitals_only, "colors": info.colors,
-             "accents": info.accents, "note": info.note} for info in FONTS]
+             "note": info.note} for info in FONTS]
 
 
 def monogram_options() -> Dict[str, List[Dict[str, Any]]]:
@@ -160,6 +166,14 @@ def monogram_options() -> Dict[str, List[Dict[str, Any]]]:
 
 def get_font(font_id: str) -> FontInfo:
     return next((info for info in FONTS if info.id == font_id), FONTS[0])
+
+
+def smallest_height(settings: TextSettings, fabric: Fabric) -> float:
+    """The smallest height setting in mm with which this text is easy to read on the fabric."""
+    info = CIRCLE_FONT if settings.monogram == "circle" else get_font(settings.font)
+    # the smaller letters of a classic monogram have to be readable too
+    smaller = SIDE_LETTERS if settings.monogram == "classic" and len(initials(settings.text, "classic")) == 3 else 1.0
+    return round(info.min / smaller * fabric.min_letter_height / get_fabric("cotton").min_letter_height)
 
 
 # -------------------------------------------------------------------------------------------------------------- layout
@@ -197,12 +211,12 @@ def layout(settings: TextSettings, fabric: Optional[Fabric] = None) -> Tuple[Lis
     if settings.frame not in ("none", ""):
         frame = _frame(settings.frame, letters, fabric or get_fabric("cotton"))
         letters = letters + ([frame] if frame else [])
-    bounds = union_all([letter.shape for letter in letters]).bounds
+    bounds = _union([letter.shape for letter in letters]).bounds
     return [_moved(letter, -(bounds[0] + bounds[2]) / 2, -(bounds[1] + bounds[3]) / 2) for letter in letters], remarks.texts()
 
 
 def _text(settings: TextSettings, info: FontInfo, remarks: Remarks) -> List[Letter]:
-    file = font_file(info.folder(settings.height))
+    file = font_file(info.id)
     spacing = settings.letter_spacing * PIXELS_PER_MM
     lines = [_line(info, line.strip(), settings.height, spacing, remarks) for line in settings.text.splitlines() if line.strip()]
     lines = [line for line in lines if line]
@@ -228,7 +242,7 @@ def _line(info: FontInfo, text: str, height: float, spacing: float, remarks: Rem
     letters: List[Letter] = []
     position = 0.0
     last: Optional[Letter] = None
-    word_spacing = font_file(info.folder(height)).word_spacing * height / info.capital
+    word_spacing = font_file(info.id).word_spacing * height / info.capital
     for character in normalize('NFC', text):
         if character.isspace():
             position += word_spacing + spacing
@@ -237,7 +251,7 @@ def _line(info: FontInfo, text: str, height: float, spacing: float, remarks: Rem
         for letter in _letters(info, character, height, remarks):
             file = font_file(letter.source)
             if last is not None:
-                kerning = file.kerning(last.glyph.name, letter.glyph.name) if last.source == letter.source else 0.0
+                kerning = file.kerning(last.glyph.spacing_name, letter.glyph.spacing_name) if last.source == letter.source else 0.0
                 position += (letter.glyph.min_x - kerning) * letter.scale + spacing
             last = _moved(letter, position, 0)
             letters.append(last)
@@ -247,7 +261,7 @@ def _line(info: FontInfo, text: str, height: float, spacing: float, remarks: Rem
 
 def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) -> List[Letter]:
     """The letter at the origin, or something similar if the font doesn't have it."""
-    file = font_file(info.folder(height))
+    file = font_file(info.id)
     scale = height / info.capital
 
     def find(text: str) -> List[Letter]:
@@ -257,6 +271,10 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
     if info.capitals_only and len(character.upper()) == 1:
         character = character.upper()
     letters = find(character)
+    companion = COMPANIONS[info.script]
+    if not letters:
+        glyph = file.accented(character, font_file(companion))
+        letters = [Letter(glyph, info, file.folder, scale)] if glyph else []
     plain = normalize('NFD', character)[0]
     for replacement in (REPLACEMENTS.get(character, ""), plain, REPLACEMENTS.get(plain, ""), character.upper(), plain.upper()):
         if not letters and replacement:
@@ -264,7 +282,6 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
             # typographic quotes and dashes are not worth a remark
             if letters and character.isalpha() and replacement != character.upper():
                 remarks.replaced[character] = replacement
-    companion = COMPANIONS[info.script]
     if not letters and plain in PUNCTUATION and info.id != companion:
         return _letters(get_font(companion), plain, height, remarks)
     if not letters and character not in remarks.missing:
@@ -311,8 +328,11 @@ def _bent_line(line: List[Letter], start: float, radius: float, upwards: bool) -
         letter = bend(line[index], angle)
         if distance > 0 and step < 4 * distance + 2 * line[index].width:
             # letters lean towards each other or away from each other: keep the gap as it was
-            for _repeat in range(4):
-                angle += (distance - result[-1].shape.distance(letter.shape)) / radius
+            for _repeat in range(12):
+                missing = distance - result[-1].shape.distance(letter.shape)
+                if abs(missing) < 0.05 * PIXELS_PER_MM:
+                    break
+                angle += missing / radius
                 letter = bend(line[index], angle)
         angles.append(angle)
         result.append(letter)
@@ -350,7 +370,10 @@ def initials(text: str, monogram: str = "same") -> List[str]:
         elif is_name and len(letters) > 1:
             # the last name goes to the middle
             last_name_in_the_middle = monogram in ("classic", "circle") and len(letters) > 2
-            letters = [letters[0], letters[-1], letters[1]] if last_name_in_the_middle else letters[:max(count, 1) - 1] + letters[-1:]
+            if last_name_in_the_middle:
+                letters = [letters[0], letters[-1], letters[1]]
+            elif len(letters) > count:
+                letters = letters[:count - 1] + letters[-1:]
     return [letter.upper()[0] for letter in letters[:count]]
 
 
@@ -411,7 +434,7 @@ def _circle_letters(names: List[str], height: float) -> List[Letter]:
 
 def _frame(kind: str, letters: List[Letter], fabric: Fabric) -> Optional[Letter]:
     """A line around the letters.  It is built like a letter of a font, so it is stitched in the same way."""
-    shape = union_all([letter.shape for letter in letters])
+    shape = _union([letter.shape for letter in letters])
     left, top, right, bottom = shape.bounds
     circle = minimum_bounding_circle(shape)
     center = np.array([circle.centroid.x, circle.centroid.y])
@@ -420,13 +443,15 @@ def _frame(kind: str, letters: List[Letter], fabric: Fabric) -> Optional[Letter]
     gap = max(2.5 * mm, 0.14 * radius)
     width = min(max(0.055 * radius, 1.2 * fabric.min_satin_width * mm, 1.5 * mm), 3.0 * mm)
 
+    # a thin line disappears in a towel
+    repeats = 1 if fabric.min_satin_width < 1.5 else 2
     if kind == "circle":
         strokes = [_ring(center, radius + gap, radius + gap + width)]
     elif kind == "double":
-        line = radius + gap
-        strokes = [_run(_circle_points(center, line)), _ring(center, line + max(1.6 * mm, width * 0.7), line + max(1.6 * mm, width * 0.7) + width)]
+        line, ring = radius + gap, radius + gap + max(1.6 * mm, width * 0.7)
+        strokes = [_run(_circle_points(center, line), repeats), _ring(center, ring, ring + width)]
     elif kind == "scallop":
-        strokes = _scallops(center, radius + gap, width)
+        strokes = _scallops(center, radius + gap, width, repeats)
     elif kind == "laurel":
         strokes = _laurel(center, radius + gap, fabric)
     elif kind == "diamond":
@@ -471,13 +496,13 @@ def _ring(center: np.ndarray, inner: float, outer: float) -> Stroke:
     return _satin(_circle_points(center, inner, turn=turn), _circle_points(center, outer, turn=turn))
 
 
-def _scallops(center: np.ndarray, inner: float, width: float) -> List[Stroke]:
+def _scallops(center: np.ndarray, inner: float, width: float, repeats: int) -> List[Stroke]:
     """Half round arcs around a circle, with a thin line inside."""
     mm = PIXELS_PER_MM
     base = inner + 2.2 * mm
     count = max(10, 2 * round(math.pi * base / (max(8.5 * mm, 0.42 * base))))
     half = math.pi / count
-    strokes = [_run(_circle_points(center, inner))]
+    strokes = [_run(_circle_points(center, inner), repeats)]
     # radius and center of an arc whose ends are on the base circle
     chord = base * math.sin(half)
     arc_center, arc_radius = base * math.cos(half), chord * 1.04
@@ -502,7 +527,7 @@ def _scallop_reach(distance: float, radius: float, half: float) -> float:
 
 
 def _diamond(shape: BaseGeometry, center: np.ndarray, gap: float, width: float) -> List[Stroke]:
-    points = np.array(shape.convex_hull.exterior.coords) - center
+    points = np.concatenate([np.array(polygon.exterior.coords) for polygon in _polygons(shape.convex_hull)]) - center
     extent = np.abs(points).max(axis=0)
     # wide text gets a wide diamond, but not a flat one
     stretch = min(max(extent[0] / extent[1], 1.0), 1.7) ** 0.7
@@ -560,20 +585,28 @@ _shapes: Dict[Tuple[str, str], List[Tuple[Stroke, BaseGeometry]]] = {}
 _unions: Dict[Tuple[str, str], BaseGeometry] = {}
 
 
+def _keep(cache: Dict[Tuple[str, str], Any], key: Tuple[str, str], value: Any) -> Any:
+    """Letters are kept, but there is a different frame for each size: only the last ones."""
+    if key[0] == "frame":
+        for old in [other for other in list(cache) if other[0] == "frame"][:-1]:
+            cache.pop(old, None)
+    cache[key] = value
+    return value
+
+
 def _stroke_shapes(source: str, glyph: Glyph) -> List[Tuple[Stroke, BaseGeometry]]:
     """The area of each stroke of a letter at the size of the font."""
     key = (source, glyph.name)
-    if key not in _shapes:
-        shapes = []
-        for stroke in glyph.strokes:
-            try:
-                shapes.append((stroke, _stroke_shape(stroke)))
-            except (GEOSException, ValueError, IndexError):
-                logger.warning("no shape for %s %s", *key)
-        if source == "frame":
-            return shapes
-        _shapes[key] = shapes
-    return _shapes[key]
+    known = _shapes.get(key)
+    if known is not None:
+        return known
+    shapes: List[Tuple[Stroke, BaseGeometry]] = []
+    for stroke in glyph.strokes:
+        try:
+            shapes.append((stroke, _stroke_shape(stroke)))
+        except (GEOSException, ValueError, IndexError):
+            logger.warning("no shape for %s %s", *key)
+    return _keep(_shapes, key, shapes)
 
 
 def _stroke_shape(stroke: Stroke) -> BaseGeometry:
@@ -590,17 +623,15 @@ def _stroke_shape(stroke: Stroke) -> BaseGeometry:
     width = 0.5
     if stroke.params.get('stroke_method') == 'zigzag_stitch':
         width = max(stroke.width / PIXELS_PER_MM, width)
-    return union_all([LineString(line).buffer(width * PIXELS_PER_MM / 2, quad_segs=3) for line in lines])
+    return _union([LineString(line).buffer(width * PIXELS_PER_MM / 2, quad_segs=3) for line in lines])
 
 
 def _letter_shape(source: str, glyph: Glyph) -> BaseGeometry:
     key = (source, glyph.name)
-    if key not in _unions:
-        shape = union_all([make_valid(shape) for _stroke, shape in _stroke_shapes(source, glyph)]).simplify(0.4)
-        if source == "frame":
-            return shape
-        _unions[key] = shape
-    return _unions[key]
+    known = _unions.get(key)
+    if known is not None:
+        return known
+    return _keep(_unions, key, _union([make_valid(shape) for _stroke, shape in _stroke_shapes(source, glyph)]).simplify(0.4))
 
 
 def _longer(path: List[List[float]], length: float) -> List[List[float]]:
@@ -636,7 +667,7 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
     if not letters:
         return result
     shapes = [letter.shape for letter in letters]
-    left, top, right, bottom = union_all([shape.envelope for shape in shapes]).bounds
+    left, top, right, bottom = _union([shape.envelope for shape in shapes]).bounds
     result.width, result.height = (right - left) / PIXELS_PER_MM, (bottom - top) / PIXELS_PER_MM
     if placement:
         letters = [replace(letter, matrix=_multiply(np.array(placement.matrix), letter.matrix)) for letter in letters]
@@ -647,18 +678,25 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
     for letter, start, end in zip(letters, joints, joints[1:]):
         for part in _stitched_letter(letter, fabric, _seen_from(letter, start), _seen_from(letter, end)):
             threads.setdefault((part.order, part.color), []).append((letter, part))
+    layers: List[Tuple[str, List[Tuple[Letter, Part]]]] = []
     for (_order, color), parts in sorted(threads.items(), key=lambda thread: thread[0][0]):
+        if layers and layers[-1][0] == color:
+            layers[-1][1].extend(parts)
+        else:
+            layers.append((color, parts))
+    for color, parts in layers:
         groups: List[StitchGroup] = []
         part_shapes = []
         for letter, part in parts:
             shape = _transformed(part.shape, letter.matrix)
             moved = [_moved_group(group, letter.matrix) for group in part.groups]
             if groups and moved:
-                _connect(groups[-1], moved[0], shape)
+                _connect(groups[-1], moved[0], [shape])
             groups += moved
             part_shapes.append(shape)
         if groups:
-            result.layers.append(Layer(color, TEXT_COLOR if color == FRAME_COLOR else color, union_all(part_shapes), groups))
+            thread = {TEXT_COLOR: letters[0].info.thread, FRAME_COLOR: letters[0].info.thread}.get(color, color)
+            result.layers.append(Layer(color, thread, _union(part_shapes), groups))
     return result
 
 
@@ -721,12 +759,13 @@ def _stitch_letter(letter: Letter, fabric: Fabric, start: Optional[Position], en
         groups: List[StitchGroup] = []
         last_group = StitchGroup(stitches=[Stitch(*start)]) if start else None
         # what follows after each stroke
-        targets: List[Optional[BaseGeometry]] = [shape if stroke.starts_anywhere else Point(stroke.start * letter.scale) for stroke, shape in strokes[1:]]
+        targets: List[Optional[BaseGeometry]] = [shape if stroke.starts_anywhere else Point(stroke.start * letter.scale)
+                                                 for stroke, shape in strokes[1:]]
         targets.append(Point(end) if end else None)
         for index, ((stroke, shape), target) in enumerate(zip(strokes, targets)):
             new_groups = _stitch_stroke(stroke, shape, letter.scale, fabric, last_group, target)
             if groups and new_groups:
-                _connect(groups[-1], new_groups[0], _union([later for _stroke, later in strokes[index:]]))
+                _connect(groups[-1], new_groups[0], [later for _stroke, later in strokes[index:]])
             groups += new_groups
             last_group = groups[-1] if groups else last_group
         parts.append(Part(order, color, _union([shape for _stroke, shape in strokes]), groups))
@@ -737,7 +776,8 @@ def _union(shapes: Sequence[BaseGeometry]) -> BaseGeometry:
     try:
         return union_all(shapes)
     except GEOSException:
-        return union_all([shape.buffer(0.01) for shape in shapes])
+        # lines which nearly touch
+        return union_all([make_valid(shape).buffer(0.05, quad_segs=1) for shape in shapes])
 
 
 def _stitch_stroke(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric, last_group: Optional[StitchGroup],
@@ -745,7 +785,11 @@ def _stitch_stroke(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fa
     element: EmbroideryElement
     params = _params(stroke, shape, scale, fabric)
     if stroke.is_satin:
-        element = _GlyphSatin(stroke, scale, params, nearest_points(target, shape)[1] if target else None)
+        end = nearest_points(target, shape)[1] if target else None
+        element = _GlyphSatin(stroke, scale, params, end)
+        if not element.flattened_sections:
+            # a rung lies exactly at the end of the column: it works without rungs
+            element = _GlyphSatin(replace(stroke, curves=[stroke.curves[index] for index in element.rail_indices]), scale, params, end)
     elif stroke.filled:
         element = FillStitch(_node(stroke, scale, params, with_path=True))
     else:
@@ -779,7 +823,7 @@ def _params(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric) -
     if not stroke.is_satin:
         if not stroke.filled:
             length = _number(params, 'running_stitch_length_mm', 2.0)
-            params['running_stitch_length_mm'] = f"{min(length, 2.5):g}"
+            params['running_stitch_length_mm'] = f"{min(length, 1.6):g}"
         return params
 
     spacing = _number(params, 'zigzag_spacing_mm', 0.4)
@@ -787,7 +831,7 @@ def _params(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric) -
         return params
     pull = params.get('pull_compensation_mm', "0").split()
     # what the font adds is made for cotton
-    extra = max(float(pull[0]) if pull else 0.0, 0.1) + fabric.pull_compensation - get_fabric("cotton").pull_compensation
+    extra = min(max(float(pull[0]) if pull else 0.0, 0.1), 0.25) + fabric.pull_compensation - get_fabric("cotton").pull_compensation
     length = max(sum(_rail_lengths(stroke)) * scale / 2, 1e-3)
     width = shape.area / length / PIXELS_PER_MM
     extra = max(extra, min((max(MIN_SATIN_MM, 0.75 * fabric.min_satin_width) - width) / 2, extra + 0.2), 0.05)
@@ -803,6 +847,7 @@ def _params(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric) -
             params[name] = str(name in _underlay(width, fabric))
         params['center_walk_underlay_stitch_length_mm'] = params['contour_underlay_stitch_length_mm'] = "2"
         params['contour_underlay_inset_mm'] = "0.4" if width > 2 else "0.3"
+        params['zigzag_underlay_max_stitch_length_mm'] = "4"
     return params
 
 
@@ -828,7 +873,7 @@ def _number(params: Dict[str, str], name: str, default: float) -> float:
         return default
 
 
-def _connect(group: StitchGroup, next_group: StitchGroup, covered: BaseGeometry) -> None:
+def _connect(group: StitchGroup, next_group: StitchGroup, covered: Sequence[BaseGeometry]) -> None:
     """Decide how the thread gets to the next stitches: cut it, unless it is short or will be covered."""
     if group.trim_after:
         return
@@ -837,7 +882,9 @@ def _connect(group: StitchGroup, next_group: StitchGroup, covered: BaseGeometry)
     if distance < 0.5 * PIXELS_PER_MM:
         return
     line = LineString([(start.x, start.y), (end.x, end.y)])
-    if line.difference(covered.buffer(0.2 * PIXELS_PER_MM, quad_segs=1)).length > VISIBLE_THREAD_MM * PIXELS_PER_MM:
+    margin = 0.2 * PIXELS_PER_MM
+    near = _union([shape for shape in covered if shape.distance(line) <= margin])
+    if line.difference(near.buffer(margin, quad_segs=1)).length > VISIBLE_THREAD_MM * PIXELS_PER_MM:
         group.trim_after = True
         return
     steps = math.ceil(distance / (TRAVEL_STITCH_MM * PIXELS_PER_MM))
@@ -882,6 +929,7 @@ def _superpath(stroke: Stroke, scale: float) -> List[List[List[List[float]]]]:
 
 
 BLACK = inkex.Color("black")
+CENTER_LINE_STEP = 0.5 * PIXELS_PER_MM
 
 
 class _GlyphElement(EmbroideryElement):
@@ -921,7 +969,7 @@ class _GlyphElement(EmbroideryElement):
         return bool(np.allclose(self._stroke.curves[-1][0, 0], self._stroke.curves[-1][-1, 3]))
 
     clip_shape = None
-    color = BLACK
+    color = BLACK  # type: ignore[assignment]
     stroke_color = BLACK
     fill_color = None
 
@@ -930,17 +978,35 @@ class _GlyphElement(EmbroideryElement):
         return self._stroke.width * self._scale
 
 
+def _along(line: np.ndarray, steps: np.ndarray) -> np.ndarray:
+    """Points on a line, 0 is its start and 1 its end."""
+    lengths = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(line, axis=0).T))])
+    return np.stack([np.interp(steps * lengths[-1], lengths, line[:, axis]) for axis in (0, 1)], axis=1)
+
+
 @dataclass
 class _Command:
     command: str
     target_point: inkex.Vector2d
 
 
-class _GlyphSatin(_GlyphElement, SatinColumn):  # type: ignore[misc]
-    pass
+class _GlyphSatin(_GlyphElement, SatinColumn):
+    def get_center_line_stitches(self, position: float, stitch_length: Optional[float] = None) -> List[Any]:
+        """Like in the engine, which needs a third of the time of a whole letter only for this line."""
+        parts = []
+        for first, second in self.flattened_sections:
+            rails = [np.array([(point[0], point[1]) for point in rail], dtype=float) for rail in (first, second)]
+            longer = max(np.hypot(*np.diff(rail, axis=0).T).sum() for rail in rails)
+            steps = np.linspace(0, 1, max(math.ceil(longer / CENTER_LINE_STEP), 1) + 1)
+            start, end = (_along(rail, steps) for rail in rails)
+            parts.append(start + (end - start) * position / 100)
+        points = [EnginePoint(x, y) for x, y in np.concatenate(parts).tolist()]
+        length = self.running_stitch_length if stitch_length is None else stitch_length
+        stitches = even_running_stitch(points, [length], self.running_stitch_tolerance)
+        return stitches if len(stitches) > 1 else [stitches[0], stitches[0]]
 
 
-class _GlyphLine(_GlyphElement, StrokeElement):  # type: ignore[misc]
+class _GlyphLine(_GlyphElement, StrokeElement):
     pass
 
 
@@ -951,17 +1017,21 @@ def stroke_params(stroke: Stroke) -> Dict[str, str]:
 # ------------------------------------------------------------------------------------------------------------- samples
 
 SAMPLE_SUPERSAMPLING = 4
+# softer than black
+SAMPLE_COLOR = "#333333"
 
 
-def sample(font_id: str, text: str, height_px: int = 64, color: str = "#333333", max_width_px: int = 1600) -> bytes:
+def sample(font_id: str, text: str, height_px: int = 120, color: str = "", max_width_px: int = 1600) -> bytes:
     """A PNG with transparent background which is exactly height_px high.  Ask for twice the size on the page for a Retina display."""
     settings = TextSettings(text=" ".join(text.split()) or "Abc", font=font_id, height=get_font(font_id).size)
     return draw(settings, height_px, color, max_width_px)
 
 
-def draw(settings: TextSettings, height_px: int, color: str = "#333333", max_width_px: int = 1600) -> bytes:
-    """A quick drawing of a text or monogram without stitching it."""
+def draw(settings: TextSettings, height_px: int, color: str = "", max_width_px: int = 1600) -> bytes:
+    """A quick drawing of a text or monogram without stitching it.  color: of the text, or the one which fits the font."""
     letters, _notes = layout(settings)
+    thread = get_font(settings.font).thread
+    color = color or (thread if thread != TEXT_COLOR else SAMPLE_COLOR)
     height_px = min(max(int(height_px), 8), 1000)
     if not letters:
         return _png(np.zeros((height_px, height_px, 4), dtype=np.uint8))
@@ -969,7 +1039,8 @@ def draw(settings: TextSettings, height_px: int, color: str = "#333333", max_wid
     (left, top), (right, bottom) = bounds[:, :2].min(axis=0), bounds[:, 2:].max(axis=0)
     padding = max(1.0, height_px * 0.04)
     # Fonts with long loops would look tiny if they had to fit, and fonts without them huge: capital letters have the same size
-    scale = min((height_px - 2 * padding) / (bottom - top), 0.62 * height_px / (settings.height * PIXELS_PER_MM), (max_width_px - 2 * padding) / (right - left))
+    scale = min((height_px - 2 * padding) / (bottom - top), 0.62 * height_px / (settings.height * PIXELS_PER_MM),
+                (max_width_px - 2 * padding) / (right - left))
     if settings.monogram != "none" or settings.frame != "none" or settings.curve != "straight" or len(settings.text.splitlines()) > 1:
         scale = min((height_px - 2 * padding) / (bottom - top), (max_width_px - 2 * padding) / (right - left))
     width_px = math.ceil((right - left) * scale + 2 * padding)

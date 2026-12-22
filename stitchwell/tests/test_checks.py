@@ -101,7 +101,7 @@ class ChecksTest(FolderTest):
     def test_small_text(self) -> None:
         text = Item(type="text", settings={"text": "Emma", "height": 5})
         self.assertEqual(self.fixed("small-text", text, fabric="towel"), [])
-        self.assertEqual(text.settings["height"], 10)
+        self.assertEqual(text.settings["height"], 20)
 
     def test_cap(self) -> None:
         self.assertIn("cap-height", self.ids(self.design(60, 60), fabric="cap"))

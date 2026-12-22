@@ -14,13 +14,13 @@ import logging
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
+from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import inkex
 import numpy as np
 from inkex import Color
 from lib.color_order import color_sorted_order
-from lib.elements import SatinColumn, Stroke, iterate_nodes, nodes_to_elements
+from lib.elements import SatinColumn, Stroke, nodes_to_elements
 from lib.stitch_plan import StitchPlan, stitch_groups_to_stitch_plan
 from lib.stitch_plan.stitch_group import StitchGroup
 from lib.svg import PIXELS_PER_MM
@@ -251,7 +251,10 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
 
 
 def _text_units(item: Item, text: lettering.StitchedText) -> List[Unit]:
-    return [Unit(item, layer.color, layer.thread, layer.shape, layer.groups) for layer in text.layers]
+    # a frame has the thread of the letters until it gets its own
+    letters = item.colors.get(lettering.TEXT_COLOR)
+    return [Unit(item, layer.color, letters if letters and layer.color == lettering.FRAME_COLOR else layer.thread, layer.shape, layer.groups)
+            for layer in text.layers]
 
 
 def _shape_unit(item: Item, shape: ArtShape, group: inkex.Group, fabric: Fabric, angles: Dict[str, float]) -> Unit:

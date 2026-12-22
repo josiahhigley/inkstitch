@@ -18,6 +18,7 @@ from lib.threads.similar import CLOSE_COLORS, color_distance
 from . import machine
 from .engine import Stitched
 from .fabrics import Fabric, get_fabric
+from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, text_settings
 
@@ -104,11 +105,19 @@ def _item_checks(stitched: Stitched, item: Item, fabric: Fabric) -> List[Check]:
         checks.append(Check("picture-poor", "warning", f"“{name}” will be hard to stitch well", result.advice, item.id))
     if item.type == "design" and item.width and result.natural_size[0]:
         checks += _resize_checks(item, name, item.width / result.natural_size[0])
-    if item.type == "text" and result.units and text_settings(item).height < fabric.min_letter_height - SIZE_TOLERANCE_MM:
-        checks.append(Check("small-text", "warning", f"“{name}” is very small for this fabric",
-                            f"On this fabric ({fabric.name}) letters should be at least {fabric.min_letter_height:g} mm high.", item.id,
-                            Fix(f"Make it {fabric.min_letter_height:g} mm", [_change(item, "settings.height", fabric.min_letter_height)])))
+    if item.type == "text" and result.units:
+        checks += _small_text_checks(item, name, fabric)
     return checks
+
+
+def _small_text_checks(item: Item, name: str, fabric: Fabric) -> List[Check]:
+    settings = text_settings(item)
+    smallest = smallest_height(settings, fabric)
+    if settings.height >= smallest - SIZE_TOLERANCE_MM:
+        return []
+    return [Check("small-text", "warning", f"“{name}” is very small for this fabric",
+                  f"This font is easy to read from {smallest:g} mm on this fabric ({fabric.name}). Fonts with thick letters can be smaller.",
+                  item.id, Fix(f"Make it {smallest:g} mm", [_change(item, "settings.height", smallest)]))]
 
 
 def _resize_checks(item: Item, name: str, scale: float) -> List[Check]:
