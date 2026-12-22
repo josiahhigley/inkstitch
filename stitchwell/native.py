@@ -95,41 +95,51 @@ def _is_stick(volume: Volume) -> bool:
 def _check(volume: Volume) -> Drive:
     """The worst problem is the one which is shown."""
     drive = Drive(volume.path or volume.device, volume.name or "USB stick", 0)
-
-    def refuse(problem: str) -> Drive:
-        drive.ok, drive.problem = False, problem
-        return drive
-
-    if volume.format not in FAT | EXFAT and volume.format:
-        return refuse("The machine can't read the format of this stick. Copy what you need from it, then erase it in Disk Utility with the "
-                      "format MS-DOS (FAT32).")
-    if not volume.path:
-        return refuse("This stick is plugged in, but your computer can't open it. Pull it out and plug it in again.")
-    try:
-        drive.free_mb = int(shutil.disk_usage(volume.path).free / 1e6)
-    except OSError:
-        return refuse("This stick does not answer. Pull it out and plug it in again.")
-    if not volume.writable:
-        return refuse("This stick is locked, so nothing can be saved on it. Look for a small switch on its side.")
-    if drive.free_mb < MIN_FREE_MB:
-        return refuse("This stick is full. Move something from it to your computer, then try again.")
-    try:
-        crowded = _has_too_many_items(volume.path)
-    except PermissionError:
-        return refuse("Stitchwell is not allowed to use this stick. Turn on Removable Volumes for Stitchwell in System Settings, "
-                      "Privacy & Security, Files & Folders.")
-    except OSError:
-        return refuse("This stick does not answer. Pull it out and plug it in again.")
-
-    if volume.format in EXFAT:
-        drive.problem = "This stick has the format exFAT. If the machine doesn't show your design, erase the stick in Disk Utility with " \
-                        "the format MS-DOS (FAT32)."
-    elif volume.size > MAX_STICK_GB * 1.08e9:
-        drive.problem = f"This stick has {round(volume.size / 1e9)} GB. If the machine doesn't see it, use one with {MAX_STICK_GB} GB or less."
-    elif crowded:
-        drive.problem = f"There are more than {MAX_ITEMS} files and folders on this stick. The machine may not show all of them, " \
-                        "so move some to your computer."
+    crowded = False
+    problem = _format_problem(volume)
+    if not problem:
+        try:
+            drive.free_mb = int(shutil.disk_usage(volume.path).free / 1e6)
+            problem = _space_problem(volume, drive.free_mb)
+            crowded = not problem and _has_too_many_items(volume.path)
+        except PermissionError:
+            problem = "Stitchwell is not allowed to use this stick. Turn on Removable Volumes for Stitchwell in System Settings, " \
+                      "Privacy & Security, Files & Folders."
+        except OSError:
+            problem = "This stick does not answer. Pull it out and plug it in again."
+    drive.ok = not problem
+    drive.problem = problem or _hint(volume, crowded)
     return drive
+
+
+def _format_problem(volume: Volume) -> str:
+    if volume.format not in FAT | EXFAT and volume.format:
+        return "The machine can't read the format of this stick. Copy what you need from it, then erase it in Disk Utility with the " \
+               "format MS-DOS (FAT32)."
+    if not volume.path:
+        return "This stick is plugged in, but your computer can't open it. Pull it out and plug it in again."
+    return ""
+
+
+def _space_problem(volume: Volume, free_mb: int) -> str:
+    if not volume.writable:
+        return "This stick is locked, so nothing can be saved on it. Look for a small switch on its side."
+    if free_mb < MIN_FREE_MB:
+        return "This stick is full. Move something from it to your computer, then try again."
+    return ""
+
+
+def _hint(volume: Volume, crowded: bool) -> str:
+    """The stick can be used, but perhaps the machine doesn't like it."""
+    if volume.format in EXFAT:
+        return "This stick has the format exFAT. If the machine doesn't show your design, erase the stick in Disk Utility with " \
+               "the format MS-DOS (FAT32)."
+    if volume.size > MAX_STICK_GB * 1.08e9:
+        return f"This stick has {round(volume.size / 1e9)} GB. If the machine doesn't see it, use one with {MAX_STICK_GB} GB or less."
+    if crowded:
+        return f"There are more than {MAX_ITEMS} files and folders on this stick. The machine may not show all of them, " \
+               "so move some to your computer."
+    return ""
 
 
 def _has_too_many_items(path: str) -> bool:
@@ -161,13 +171,15 @@ def _diskutil(*arguments: str) -> Dict[str, Any]:
 
 
 def _mac_volumes() -> Iterator[Volume]:
-    for device in mac_partitions(_diskutil("list", "external", "physical")):
+    # For check_on_mac.sh, which has no stick: the path of a disk image, which is neither external nor physical
+    image = os.environ.get("STITCHWELL_TEST_STICK") or None
+    for device in mac_partitions(_diskutil("list", *([] if image else ["external", "physical"]))):
         try:
             info = _diskutil("info", device)
         except (plistlib.InvalidFileException, ValueError, subprocess.SubprocessError):
             # It has just been unplugged
             continue
-        if not info.get("Error"):
+        if not info.get("Error") and image in (None, info.get("MountPoint")):
             yield mac_volume(info)
 
 

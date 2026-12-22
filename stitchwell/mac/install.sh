@@ -16,6 +16,7 @@
 #
 # For macOS: bash 3.2, BSD tools.  Nothing in here may read from standard input, that is this script.
 set -euo pipefail
+PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
 
 REPOSITORY="josiahhigley/inkstitch"
 # The first one with this app is used.  After everything has been merged that is main, so both lines keep working.
@@ -83,7 +84,10 @@ finish() {
     [ "${locked:-}" != yes ] || rm -rf "$WORK/new" "$WORK/lock"
     if [ "$status" -ne 0 ] && [ -f "$LOG" ]; then
         printf '\nNothing on this Mac was changed. You can run the same line again, it continues where it stopped.\n' >&2
-        printf 'If it keeps failing, send this file to the person who helps you:\n   %s\n\n' "$LOG" >&2
+        printf 'If it keeps failing, send this file to the person who helps you:\n   %s\n' "$LOG" >&2
+        printf '\nIts last lines are:\n' >&2
+        tail -n 12 "$LOG" | LC_ALL=C cut -b 1-300 | sed 's/^/   /' >&2
+        printf '\n' >&2
     fi
     exit "$status"
 }
@@ -169,7 +173,8 @@ fetch_parts() {
 }
 
 megabytes_in() {
-    du -sk "$1" 2>/dev/null | awk '{print int($1 / 1000)}'
+    # du complains when a file gets its final name at that moment
+    { du -sk "$1" 2>/dev/null || true; } | awk '{size = $1} END {print int(size / 1000)}'
 }
 
 # Everything which isn't needed any more, so the downloads don't grow with every update
@@ -222,7 +227,7 @@ check_mac() {
     [ "$(uname -s)" = Darwin ] || die "Stitchwell is an app for the Mac."
     local version
     version="$(sw_vers -productVersion)"
-    log "macOS $version, $(uname -m), bash $BASH_VERSION"
+    log "macOS $version, $(sysctl -n machdep.cpu.brand_string 2>/dev/null || true), $(uname -m), bash $BASH_VERSION"
     if [ "${version%%.*}" -lt "$MINIMUM_MACOS" ]; then
         die "This Mac has macOS $version, but Stitchwell needs macOS $MINIMUM_MACOS (Sonoma) or newer. Look for an update in System Settings > General > Software Update."
     fi
@@ -261,13 +266,14 @@ choose_folder() {
 }
 
 quit_app() {
-    local pattern="/Stitchwell.app/Contents/MacOS/Stitchwell" tries=0
-    pgrep -U "$(id -u)" -f "$pattern" >/dev/null 2>&1 || return 0
+    local tries=0
+    # Only the name of the program: the whole command line could also belong to a shell which starts Stitchwell
+    pgrep -U "$(id -u)" -x Stitchwell >/dev/null 2>&1 || return 0
     note "Closing Stitchwell. All changes are saved."
-    pkill -TERM -U "$(id -u)" -f "$pattern" || true
-    while pgrep -U "$(id -u)" -f "$pattern" >/dev/null 2>&1; do
+    pkill -TERM -U "$(id -u)" -x Stitchwell || true
+    while pgrep -U "$(id -u)" -x Stitchwell >/dev/null 2>&1; do
         tries=$((tries + 1))
-        [ "$tries" -lt 20 ] || pkill -KILL -U "$(id -u)" -f "$pattern" || true
+        [ "$tries" -lt 20 ] || pkill -KILL -U "$(id -u)" -x Stitchwell || true
         [ "$tries" -lt 25 ] || die "Stitchwell is still open. Please quit it (Cmd+Q), then run this again."
         sleep 0.5
     done
@@ -283,14 +289,14 @@ sign() {
 }
 
 self_test() {
-    local pid seconds=0
+    local pid seconds=0 status=0
     log "Self-test"
     STITCHWELL_QUIET=1 "$1/Contents/MacOS/Stitchwell" --self-test >>"$LOG" 2>&1 </dev/null &
     pid=$!
     # macOS checks every library when it sees it for the first time
     while kill -0 "$pid" 2>/dev/null; do
         seconds=$((seconds + 1))
-        if [ "$seconds" -gt 600 ]; then
+        if [ "$seconds" -gt 900 ]; then
             kill -KILL "$pid" 2>/dev/null || true
             die "The new version does not react."
         fi
@@ -298,9 +304,47 @@ self_test() {
         sleep 1
     done
     [ ! -t 1 ] || printf '\r                 \r'
-    wait "$pid" || die "The new version did not pass its self-test."
+    wait "$pid" 2>/dev/null || status=$?
+    log "The self-test took about $seconds seconds and ended with $status"
+    if [ "$status" -gt 128 ]; then
+        log_crash
+        die "The new version crashed (signal $((status - 128)))."
+    fi
+    [ "$status" -eq 0 ] || die "The new version did not pass its self-test."
     # Did the test change anything inside the app?  macOS would refuse to open it the next time.
     quietly codesign --verify --deep --strict "$1" || die "The app changed itself during the self-test."
+}
+
+# macOS needs a moment to write down why a program has crashed
+log_crash() {
+    local report
+    sleep 5
+    report="$(find "$HOME/Library/Logs/DiagnosticReports" -name 'Stitchwell*' -mmin -5 2>/dev/null | tail -n 1 || true)"
+    [ -n "$report" ] || { log "macOS has no crash report"; return 0; }
+    log "$report"
+    grep -E '"(exception|termination|asi|osVersion|symbol)"' "$report" | head -n 40 | cut -c 1-400 >>"$LOG" || true
+}
+
+times_ready() {
+    { grep 'Ready after' "$LOG_FOLDER/stitchwell.log" 2>/dev/null || true; } | wc -l
+}
+
+# Starts the app and waits for its window
+start_app() {
+    local app="$1" before seconds=0
+    before="$(times_ready)"
+    quietly open "$app" || { note "Please open it from there."; return; }
+    while [ "$(times_ready)" = "$before" ]; do
+        seconds=$((seconds + 1))
+        if [ "$seconds" -gt 60 ]; then
+            note "But its window did not open. This line finds out more:"
+            note "bash \"$app/Contents/Resources/check/check_on_mac.sh\""
+            tail -n 40 "$LOG_FOLDER/stitchwell.log" >>"$LOG" 2>/dev/null || true
+            return
+        fi
+        sleep 1
+    done
+    log "The window was ready after about $seconds seconds"
 }
 
 put_in_place() {
@@ -380,6 +424,7 @@ main() {
         [ -n "$branch" ] || branch="$(find_branch)"
         [ -n "$branch" ] || die "This Mac can't reach GitHub. Please check the internet connection."
         archive="$WORK/new/source.tar.gz"
+        log "Branch $branch"
         fetch_archive "https://codeload.github.com/$REPOSITORY/tar.gz/refs/heads/$branch" "$archive"
         source="$WORK/new/source"
         mkdir "$source"
@@ -410,11 +455,9 @@ main() {
     quit_app
     put_in_place "$app" "$folder/Stitchwell.app"
 
-    say "Done. Stitchwell is in $folder."
+    say "Done. $(cat "$folder/Stitchwell.app/Contents/Resources/app/VERSION") is in $folder."
     note "To keep it in the Dock: right-click its icon there, then Options > Keep in Dock."
-    if [ -n "$open_app" ]; then
-        quietly open "$folder/Stitchwell.app" || note "Please open it from there."
-    fi
+    [ -z "$open_app" ] || start_app "$folder/Stitchwell.app"
 }
 
 # At the very end, so that nothing runs if only half of this file arrived

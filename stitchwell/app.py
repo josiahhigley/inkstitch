@@ -385,7 +385,7 @@ class App:
         webview.settings["SHOW_DEFAULT_MENUS"] = False
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         self.window = webview.create_window(
-            NAME, html=WAITING, width=1280, height=840, min_size=(860, 600), background_color="#faf6f1", text_select=True, easy_drag=False)
+            NAME, html=WAITING, width=1280, height=840, min_size=(1000, 680), background_color="#faf6f1", text_select=True, easy_drag=False)
         self.window.events.closing += self._closing
         self._quit_on_signals()
         if MAC:

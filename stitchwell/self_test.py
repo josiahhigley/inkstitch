@@ -8,6 +8,7 @@
 import importlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -17,6 +18,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List
 
 HOOP_WIDTH, HOOP_HEIGHT = 130.0, 180.0
+# A cat by Stéfan van der Walt, in the public domain (CC0)
+PHOTO = Path(__file__).with_suffix(".jpg")
+FONTS = Path(__file__).parents[1] / "fonts/src"
 
 
 def self_test() -> int:
@@ -24,7 +28,7 @@ def self_test() -> int:
         # Her own projects have nothing to do with this
         os.environ["STITCHWELL_HOME"] = folder
         test = _Test(Path(folder))
-        steps: List[Callable[[], str]] = [test.libraries, test.picture, test.name, test.design, test.machine_file, test.server]
+        steps: List[Callable[[], str]] = [test.libraries, test.photo, test.clip_art, test.name, test.design, test.machine_file, test.server]
         if sys.platform == "darwin":
             steps.append(test.mac)
         for step in steps:
@@ -66,7 +70,14 @@ class _Test:
         assert preview["stats"]["stitches"] > 100, "There are no stitches"
         return preview
 
-    def picture(self) -> str:
+    def photo(self) -> str:
+        from .model import Item
+        shutil.copy(PHOTO, self.service.files_dir / "photo.jpg")
+        item = Item(type="picture", file="photo.jpg", width=100)
+        preview = self._preview([item])
+        return f"{preview['stats']['stitches']} stitches, {len(preview['blocks'])} threads"
+
+    def clip_art(self) -> str:
         from PIL import Image, ImageDraw
 
         from .model import Item
@@ -88,7 +99,10 @@ class _Test:
         self.items.append(item)
         stats = self._preview([item])["stats"]
         assert 10 < stats["height"] < 50, f"The name is {stats['height']} mm high"
-        return f"{stats['stitches']} stitches, {len(lettering.catalogue())} fonts"
+        fonts = [font["id"] for font in lettering.catalogue()]
+        missing = [font for font in fonts if not (FONTS / font).is_dir()]
+        assert not missing, f"The fonts {', '.join(missing)} are not in the app"
+        return f"{stats['stitches']} stitches, {len(fonts)} fonts"
 
     def design(self) -> str:
         """A purchased design"""
@@ -98,7 +112,7 @@ class _Test:
         pattern = pystitch.EmbPattern()
         for color, offset in (("#1f7a3d", 0), ("#f2b705", 150)):
             pattern.add_thread(color)
-            for row in range(0, 100, 4):
+            for row in range(0, 200, 4):
                 pattern.add_stitch_absolute(pystitch.STITCH, offset, row)
                 pattern.add_stitch_absolute(pystitch.STITCH, offset + 100, row)
             pattern.add_command(pystitch.COLOR_CHANGE)
@@ -141,6 +155,6 @@ class _Test:
     def mac(self) -> str:
         """The parts of macOS.  Only what can be used without a window."""
         from . import cocoa, native
-        mask = native.subject_mask(str(self.service.files_dir / "picture.png"))
+        mask = native.subject_mask(str(self.service.files_dir / "photo.jpg"))
         found = "not found" if mask is None else "found"
-        return f"{len(cocoa.file_types())} types of files, {len(native.drives())} USB sticks, subject of the picture {found}"
+        return f"{len(cocoa.file_types())} types of files, {len(native.drives())} USB sticks, subject of the photo {found}"

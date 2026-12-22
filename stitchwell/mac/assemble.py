@@ -10,12 +10,14 @@ Everything lies in Contents/Resources, because codesign takes every file in Cont
 Contents/MacOS/Stitchwell           launcher.c
 Contents/Resources/python           Python and the packages
 Contents/Resources/app              lib, stitchwell, fonts/src, palettes, symbols, tiles
+Contents/Resources/check            check_on_mac.sh, to find out what is wrong on a Mac
 
 Only the standard library is used, and nothing here depends on macOS, so it can be tried on other systems.
 """
 
 import argparse
 import compileall
+import importlib.util
 import os
 import plistlib
 import py_compile
@@ -35,6 +37,7 @@ SOURCE = ["lib", "palettes", "stitchwell", "symbols", "tiles", "LICENSE"]
 LEFT_OUT = {"__pycache__", ".git", ".DS_Store", ".mypy_cache", ".pytest_cache", "node_modules"}
 # folders in stitchwell/ which are only for developers
 FOR_DEVELOPERS = {"mac", "tests", "tools"}
+CHECK = ["check_on_mac.sh", "check_on_mac.py"]
 # Parts of Python for things the app doesn't do.  They are a third of its size.
 PYTHON_LEFT_OUT = ["ensurepip", "idlelib", "lib2to3", "pydoc_data", "test", "tkinter", "turtledemo", "turtle.py", "config-3.12-darwin",
                    "lib-dynload/_tkinter.*", "lib-dynload/_xxtestfuzz.*", "lib-dynload/_test*", "site-packages/pip*"]
@@ -95,25 +98,35 @@ def copy_source(source: Path, app: Path) -> None:
             shutil.copy2(source / name, app / name)
 
 
+def needed_fonts(source: Path) -> Set[str]:
+    """Ask stitchwell/fonts.py, which only needs the standard library."""
+    spec = importlib.util.spec_from_file_location("stitchwell_fonts", source / "stitchwell/fonts.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses look for their module there
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return set(module.font_folders())
+
+
 def unpack_fonts(archive_path: Path, source: Path, app: Path) -> None:
-    """The fonts which stitchwell/fonts.* or lettering.py mention, or all of them if they don't."""
-    words = {word for pattern in ("fonts.*", "lettering.py") for path in (source / "stitchwell").glob(pattern)
-             for word in re.findall(r"""["']([a-z0-9_]+)["']""", path.read_text(encoding="utf-8"))}
+    needed = needed_fonts(source)
+    found = set()
+    members = []
     with tarfile.open(archive_path) as archive:
-        # embroidery-fonts-<commit>/src/<font>/...
-        files = [(member, member.name.split("/")) for member in archive if member.isfile()]
-        available = {parts[2] for _member, parts in files if len(parts) > 3 and parts[1] == "src"}
-        if not available:
-            sys.exit("There are no fonts in " + archive_path.name)
-        # a few names are only examples or defaults
-        chosen = words & available if len(words & available) > 8 else available
-        members = []
-        for member, parts in files:
-            if len(parts) > 3 and parts[1] == "src" and parts[2] in chosen or len(parts) == 2 and not parts[1].startswith("."):
+        for member in archive:
+            # embroidery-fonts-<commit>/src/<font>/...
+            parts = member.name.split("/")
+            is_font = len(parts) > 3 and parts[1] == "src" and parts[2] in needed
+            is_license = len(parts) == 2 and not parts[1].startswith(".")
+            if member.isfile() and (is_font or is_license):
+                found.add(parts[2] if is_font else "")
                 member.name = "/".join(["fonts", *parts[1:]])
                 members.append(member)
+        if needed - found:
+            sys.exit(f"{archive_path.name} does not have the fonts {', '.join(sorted(needed - found))}")
         archive.extractall(app, members, filter="data")
-    print(f"{len(chosen)} of {len(available)} fonts")
+    print(f"{len(needed)} fonts")
 
 
 def source_commit(archive_path: Optional[Path]) -> str:
@@ -160,12 +173,15 @@ def main() -> None:
     app.mkdir()
     copy_source(options.source, app)
     unpack_fonts(options.fonts, options.source, app)
+    (resources / "check").mkdir()
+    for name in CHECK:
+        shutil.copyfile(HERE / name, resources / "check" / name)
 
     match = re.search(r'__version__ = "([\d.]+)"', (options.source / "stitchwell/__init__.py").read_text())
     version = match[1] if match else "0"
     commit = source_commit(options.source_archive)
     write_info(contents, version, commit)
-    (app / "VERSION").write_text(f"Stitchwell {version} {commit[:12]}\n")
+    (app / "VERSION").write_text(f"Stitchwell {version} {commit[:12]}".strip() + "\n")
 
     # The app must never be changed after it has been signed, so everything is compiled now, and in a way which doesn't
     # depend on the time of the files.

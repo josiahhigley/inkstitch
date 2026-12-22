@@ -25,7 +25,6 @@ stub() {
     stub id 'echo "${FAKE_USER:-501}"'
     stub codesign 'echo "codesign $*"; exit "${FAKE_CODESIGN:-0}"'
     stub xattr 'exit 0'
-    stub open 'echo "open $*"'
     stub pgrep 'exit 1'
 }
 
@@ -34,6 +33,6 @@ for architecture in ${2:-arm64 x86_64}; do
     home="$result/fake mac/Users/Emma $architecture"
     mkdir -p "$home"
     PATH="$fake:$PATH" HOME="$home" FAKE_ARCHITECTURE="$architecture" STITCHWELL_TEST_PYTHON="$python" \
-        bash "$source/stitchwell/mac/install.sh" --source "$source" --to "$home/Applications"
+        bash "$source/stitchwell/mac/install.sh" --source "$source" --to "$home/Applications" --no-open
     "$python" -I "$source/stitchwell/mac/check_app.py" "$home/Applications/Stitchwell.app" "$architecture"
 done

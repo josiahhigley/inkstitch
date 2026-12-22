@@ -95,61 +95,75 @@ def signature_matches(content: bytes, blob: bytes) -> bool:
     return True
 
 
-def check(app: Path, architecture: str, macos: Tuple[int, int]) -> List[str]:
-    problems: List[str] = []
-    found: Counter = Counter()
-    minimums: Dict[Tuple[int, int], int] = Counter()
-    root = app.resolve()
-    main_program = root / "Contents/MacOS/Stitchwell"
-    for folder, folders, files in os.walk(root):
-        for name in files + folders:
-            path = Path(folder, name)
-            where = str(path.relative_to(root))
-            if path.is_symlink():
-                found["links"] += 1
-                if os.path.isabs(os.readlink(path)) or root not in path.resolve().parents or not path.exists():
-                    problems.append(f"{where}: link to {os.readlink(path)}")
-                continue
-            if not path.is_file():
-                continue
-            found["files"] += 1
-            found["bytes"] += path.stat().st_size
-            with path.open("rb") as file:
-                if file.read(4) not in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
-                    if name.endswith((".so", ".dylib")):
-                        problems.append(f"{where}: not a program for macOS")
-                    continue
-            parts = {part.architecture: part for part in slices(path.read_bytes())}
-            if not parts:
-                continue
-            found["programs"] += 1
-            if architecture not in parts:
-                problems.append(f"{where}: only for {', '.join(parts)}")
-                continue
-            part = parts[architecture]
-            minimums[part.minimum] += 1
-            if part.minimum > macos or part.minimum == (0, 0):
-                problems.append(f"{where}: needs macOS {part.minimum[0]}.{part.minimum[1]}")
-            if part.signature is False or (part.signature is None and architecture == "arm64"):
-                problems.append(f"{where}: {'not signed' if part.signature is None else 'the signature does not match'}")
-            for library in part.libraries:
-                if not library.startswith(SYSTEM) and not _inside(library, path, main_program, part.rpaths, root):
-                    problems.append(f"{where}: needs {library}")
+class Checker:
+    def __init__(self, app: Path, architecture: str, macos: Tuple[int, int]):
+        self.root = app.resolve()
+        self.architecture = architecture
+        self.macos = macos
+        self.main_program = self.root / "Contents/MacOS/Stitchwell"
+        self.problems: List[str] = []
+        self.found: Dict[str, int] = Counter()
+        self.minimums: Dict[Tuple[int, int], int] = Counter()
 
-    info = plistlib.loads((root / "Contents/Info.plist").read_bytes())
-    for key in ("CFBundleIdentifier", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion", "CFBundleDocumentTypes",
-                "LSMinimumSystemVersion", "NSHighResolutionCapable", "NSRemovableVolumesUsageDescription"):
-        if not info.get(key):
-            problems.append(f"Info.plist: no {key}")
-    if not (root / "Contents/MacOS" / info["CFBundleExecutable"]).is_file():
-        problems.append("Info.plist: the program is missing")
-    icons = {info["CFBundleIconFile"], *(kind.get("CFBundleTypeIconFile", info["CFBundleIconFile"]) for kind in info["CFBundleDocumentTypes"])}
-    problems += [f"Info.plist: {icon} is missing" for icon in icons if not (root / "Contents/Resources" / icon).is_file()]
+    def check(self) -> List[str]:
+        for folder, folders, files in os.walk(self.root):
+            for name in files + folders:
+                path = Path(folder, name)
+                if path.is_symlink():
+                    self._link(path)
+                elif path.is_file():
+                    self._file(path)
+        self._info()
+        return self.problems
 
-    print(f"{app.name} {info['CFBundleShortVersionString']} for {architecture}: {found['bytes'] / 1e6:.0f} MB, {found['files']} files, "
-          f"{found['programs']} programs and libraries, {found['links']} links")
-    print("Needed macOS versions: " + ", ".join(f"{major}.{minor} ({count}x)" for (major, minor), count in sorted(minimums.items())))
-    return problems
+    def _problem(self, path: Path, text: str) -> None:
+        self.problems.append(f"{path.relative_to(self.root)}: {text}")
+
+    def _link(self, path: Path) -> None:
+        self.found["links"] += 1
+        if os.path.isabs(os.readlink(path)) or self.root not in path.resolve().parents or not path.exists():
+            self._problem(path, f"link to {os.readlink(path)}")
+
+    def _file(self, path: Path) -> None:
+        self.found["files"] += 1
+        self.found["bytes"] += path.stat().st_size
+        with path.open("rb") as file:
+            is_program = file.read(4) in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe")
+        parts = {part.architecture: part for part in slices(path.read_bytes())} if is_program else {}
+        if parts:
+            self.found["programs"] += 1
+            if self.architecture in parts:
+                self._program(path, parts[self.architecture])
+            else:
+                self._problem(path, f"only for {', '.join(parts)}")
+        elif not is_program and path.suffix in (".so", ".dylib"):
+            self._problem(path, "not a program for macOS")
+
+    def _program(self, path: Path, part: Slice) -> None:
+        self.minimums[part.minimum] += 1
+        if part.minimum > self.macos or part.minimum == (0, 0):
+            self._problem(path, f"needs macOS {part.minimum[0]}.{part.minimum[1]}")
+        if part.signature is False:
+            self._problem(path, "the signature does not match")
+        elif part.signature is None and self.architecture == "arm64":
+            self._problem(path, "not signed")
+        for library in part.libraries:
+            if not library.startswith(SYSTEM) and not _inside(library, path, self.main_program, part.rpaths, self.root):
+                self._problem(path, f"needs {library}")
+
+    def _info(self) -> None:
+        info = plistlib.loads((self.root / "Contents/Info.plist").read_bytes())
+        needed = ("CFBundleIdentifier", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion", "CFBundleDocumentTypes",
+                  "LSMinimumSystemVersion", "NSHighResolutionCapable", "NSRemovableVolumesUsageDescription")
+        self.problems += [f"Info.plist: no {key}" for key in needed if not info.get(key)]
+        files = [f"MacOS/{info['CFBundleExecutable']}", f"Resources/{info['CFBundleIconFile']}"]
+        self.problems += [f"Info.plist: {name} is missing" for name in files if not (self.root / "Contents" / name).is_file()]
+
+    def summary(self) -> str:
+        found = self.found
+        versions = ", ".join(f"{major}.{minor} ({count}x)" for (major, minor), count in sorted(self.minimums.items()))
+        return (f"{self.root.name} for {self.architecture}: {found['bytes'] / 1e6:.0f} MB, {found['files']} files, "
+                f"{found['programs']} programs and libraries, {found['links']} links\nNeeded macOS versions: {versions}")
 
 
 def _inside(library: str, path: Path, main_program: Path, rpaths: List[str], root: Path) -> bool:
@@ -169,7 +183,9 @@ def _inside(library: str, path: Path, main_program: Path, rpaths: List[str], roo
 def main() -> None:
     app, architecture = Path(sys.argv[1]), sys.argv[2]
     major, minor = (sys.argv[3] if len(sys.argv) > 3 else "14.0").split(".")
-    problems = check(app, architecture, (int(major), int(minor)))
+    checker = Checker(app, architecture, (int(major), int(minor)))
+    problems = checker.check()
+    print(checker.summary())
     print("\n".join(problems) or "No problems found")
     sys.exit(1 if problems else 0)
 

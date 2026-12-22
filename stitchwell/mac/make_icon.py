@@ -86,12 +86,17 @@ def draw(size: int) -> str:
     parts = [f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="{size}" height="{size}">
 <defs>
 <linearGradient id="back" x1="0.1" y1="0" x2="0.85" y2="1">
-<stop offset="0" stop-color="{BACKGROUND[0]}"/><stop offset="0.55" stop-color="{BACKGROUND[1]}"/><stop offset="1" stop-color="{BACKGROUND[2]}"/>
+<stop offset="0" stop-color="{BACKGROUND[0]}"/>
+<stop offset="0.55" stop-color="{BACKGROUND[1]}"/>
+<stop offset="1" stop-color="{BACKGROUND[2]}"/>
 </linearGradient>
 <linearGradient id="steel" gradientUnits="userSpaceOnUse" x1="-17" y1="0" x2="17" y2="0">
-<stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#eef1f6"/><stop offset="0.75" stop-color="#b9c1d2"/><stop offset="1" stop-color="#8f99b0"/>
+<stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#eef1f6"/>
+<stop offset="0.75" stop-color="#b9c1d2"/><stop offset="1" stop-color="#8f99b0"/>
 </linearGradient>
-<radialGradient id="light" cx="0.3" cy="0.12" r="0.9"><stop offset="0" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.6" stop-color="#fff" stop-opacity="0"/></radialGradient>
+<radialGradient id="light" cx="0.3" cy="0.12" r="0.9">
+<stop offset="0" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.6" stop-color="#fff" stop-opacity="0"/>
+</radialGradient>
 <pattern id="linen" width="14" height="14" patternUnits="userSpaceOnUse">
 <path d="M0 3.5H7M7 10.5H14" stroke="#fff" stroke-opacity="0.13" stroke-width="3.4"/>
 <path d="M10.5 0V7M3.5 7V14" stroke="#5a1136" stroke-opacity="0.10" stroke-width="3.4"/>
@@ -118,7 +123,8 @@ def draw(size: int) -> str:
         parts.append(f'<path d="{inner}" fill="none" stroke="#D9A566" stroke-width="{width - 14}"/>')
         parts += satin(width, spacing, stitch)
     parts += needle(small, tiny)
-    parts.append(f'</g><path d="{squircle(MARGIN + 1.5, MARGIN + 1.5, SIDE - 3)}" fill="none" stroke="#fff" stroke-opacity="0.22" stroke-width="3"/></svg>')
+    edge = squircle(MARGIN + 1.5, MARGIN + 1.5, SIDE - 3)
+    parts.append(f'</g><path d="{edge}" fill="none" stroke="#fff" stroke-opacity="0.22" stroke-width="3"/></svg>')
     return "\n".join(parts)
 
 
@@ -134,7 +140,8 @@ def satin(width: float, spacing: float, stitch: float) -> List[str]:
         # the light comes from the top left
         shine = abs(math.sin(direction - 0.65)) ** 0.8 * 0.7 + (0.3 if index % 2 else 0.1)
         color = "rgb({},{},{})".format(*(round(dark + (light - dark) * min(shine, 1)) for dark, light in zip(THREAD_DARK, THREAD_LIGHT)))
-        parts.append(f'<path d="M{x - dx:.1f},{y - dy:.1f} L{x + dx:.1f},{y + dy:.1f}" stroke="{color}" stroke-width="{stitch}" stroke-linecap="round"/>')
+        parts.append(f'<path d="M{x - dx:.1f},{y - dy:.1f} L{x + dx:.1f},{y + dy:.1f}" stroke="{color}" stroke-width="{stitch}" '
+                     'stroke-linecap="round"/>')
     return parts
 
 
