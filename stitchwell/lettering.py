@@ -684,20 +684,24 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
             layers[-1][1].extend(parts)
         else:
             layers.append((color, parts))
-    for color, parts in layers:
-        groups: List[StitchGroup] = []
-        part_shapes = []
-        for letter, part in parts:
-            shape = _transformed(part.shape, letter.matrix)
-            moved = [_moved_group(group, letter.matrix) for group in part.groups]
-            if groups and moved:
-                _connect(groups[-1], moved[0], [shape])
-            groups += moved
-            part_shapes.append(shape)
-        if groups:
-            thread = {TEXT_COLOR: letters[0].info.thread, FRAME_COLOR: letters[0].info.thread}.get(color, color)
-            result.layers.append(Layer(color, thread, _union(part_shapes), groups))
+    stitched = [_stitched_layer(color, parts) for color, parts in layers]
+    result.layers += [layer for layer in stitched if layer.groups]
     return result
+
+
+def _stitched_layer(color: str, parts: "List[Tuple[Letter, Part]]") -> Layer:
+    """Everything which is stitched with this thread, one letter after the other."""
+    groups: List[StitchGroup] = []
+    shapes = []
+    for letter, part in parts:
+        shape = _transformed(part.shape, letter.matrix)
+        moved = [_moved_group(group, letter.matrix) for group in part.groups]
+        if groups and moved:
+            _connect(groups[-1], moved[0], [shape])
+        groups += moved
+        shapes.append(shape)
+    thread = parts[0][0].info.thread if color in (TEXT_COLOR, FRAME_COLOR) else color
+    return Layer(color, thread, _union(shapes), groups)
 
 
 @dataclass
