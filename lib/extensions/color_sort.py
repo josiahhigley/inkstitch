@@ -33,6 +33,7 @@ INHERITED_STYLES = ('fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'strok
 # Objects closer together than this are treated as stitched on top of each other.
 OVERLAP_TOLERANCE_MM = 0.5
 
+
 class StitchedNode:
     """An object in the design which gets stitched."""
 

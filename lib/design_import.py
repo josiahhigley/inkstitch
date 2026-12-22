@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import os
 from html import escape
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -19,7 +18,7 @@ from .commands import ensure_symbol
 from .i18n import _
 from .stitch_plan import generate_stitch_plan
 from .svg import get_correction_transform
-from .svg.tags import INKSCAPE_GROUPMODE, INKSCAPE_LABEL, SVG_GROUP_TAG
+from .svg.tags import INKSCAPE_GROUPMODE, SVG_GROUP_TAG
 from .update import mark_elements_as_current
 
 # Color-only files cannot become a design on their own.
@@ -68,7 +67,7 @@ def _load_svg_group(path: Path) -> inkex.Group:
         if not isinstance(tag, str):
             continue
         if tag == SVG_GROUP_TAG or tag.endswith(("}g", "}path", "}rect", "}circle", "}ellipse",
-                                                   "}polyline", "}polygon", "}line", "}use")):
+                                                 "}polyline", "}polygon", "}line", "}use")):
             group.append(child)
     return group
 

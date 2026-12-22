@@ -8,7 +8,7 @@
 import os
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import List
+from typing import Iterable, List, Tuple
 
 import numpy as np
 import pystitch
@@ -59,6 +59,32 @@ def load_design(path: str) -> Design:
     return _load_design(path, os.stat(path).st_mtime_ns)
 
 
+def _read_color(stitches: Iterable[Tuple[float, float, int]], color: str, name: str) -> List[DesignBlock]:
+    """The stitches of one thread.  They are more than one block if the machine stops in between."""
+    blocks = [DesignBlock(color, name)]
+    points: List[Tuple[float, float]] = []
+
+    def finish_run(trim: bool) -> None:
+        runs = blocks[-1].runs
+        if len(points) > 1:
+            runs.append(Run(np.array(points, dtype=float) / UNITS_PER_MM, trim))
+        elif trim and runs:
+            runs[-1].trim = True
+        points.clear()
+
+    for x, y, command in stitches:
+        command &= pystitch.COMMAND_MASK
+        if command == pystitch.STITCH:
+            points.append((x, y))
+        elif command in (pystitch.JUMP, pystitch.TRIM, pystitch.STOP):
+            finish_run(command != pystitch.JUMP)
+            if command == pystitch.STOP and blocks[-1].runs:
+                blocks[-1].stop = True
+                blocks.append(DesignBlock(color, name))
+    finish_run(True)
+    return [block for block in blocks if block.runs]
+
+
 @lru_cache(maxsize=32)
 def _load_design(path: str, _modified: int) -> Design:
     try:
@@ -70,35 +96,7 @@ def _load_design(path: str, _modified: int) -> Design:
 
     blocks: List[DesignBlock] = []
     for stitches, thread in pattern.get_as_colorblocks():
-        color = thread.hex_color().lower()[:7]
-        block = DesignBlock(color, thread.description or "")
-        points: List[List[float]] = []
-
-        def finish_run(trim: bool) -> None:
-            if len(points) > 1:
-                block.runs.append(Run(np.array(points, dtype=float) / UNITS_PER_MM, trim))
-            elif trim and block.runs:
-                block.runs[-1].trim = True
-            points.clear()
-
-        for x, y, command in stitches:
-            command &= pystitch.COMMAND_MASK
-            if command == pystitch.STITCH:
-                points.append([x, y])
-            elif command == pystitch.TRIM:
-                finish_run(True)
-            elif command == pystitch.JUMP:
-                finish_run(False)
-            elif command == pystitch.STOP:
-                finish_run(True)
-                if block.runs:
-                    block.stop = True
-                    blocks.append(block)
-                    block = DesignBlock(color, thread.description or "")
-        finish_run(True)
-        if block.runs:
-            blocks.append(block)
-
+        blocks += _read_color(stitches, thread.hex_color().lower()[:7], thread.description or "")
     if not blocks:
         raise DesignError("There are no stitches in this file.")
 
