@@ -53,7 +53,9 @@ def render_stitches(blocks: Sequence[Dict[str, Any]], bounds: Sequence[float], p
 
 
 def _shade(color: np.ndarray, factor: float) -> Tuple[float, ...]:
-    shaded = color * factor if factor <= 1 else color + (255 - color) * (factor - 1) * 1.6
+    # Shadows on light threads are weak, otherwise white looks gray
+    depth = 1 - 0.6 * (float(color.mean()) / 255) ** 2
+    shaded = color * (1 - (1 - factor) * depth) if factor <= 1 else color + (255 - color) * (factor - 1) * 1.6
     # black thread is never completely black
     return tuple(float(value) for value in np.clip(shaded + 14 * factor, 0, 255))
 
