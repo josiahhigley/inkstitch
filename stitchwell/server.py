@@ -6,10 +6,12 @@
 """The local server.  The page of the app talks to it, see "HTTP" in README.md.
 
 Only programs on this computer can reach it, and other web pages can't use it: every request needs the token of the page,
-and requests with another host or origin are refused.
+and requests with another host or origin are refused.  Programs on this computer can read the token from the page, so it doesn't
+protect against them.
 """
 
 import hmac
+import json
 import logging
 import re
 import secrets
@@ -182,7 +184,8 @@ def _discard_body() -> None:
 
 def _json() -> Any:
     try:
-        return request.get_json(force=True)
+        # An emoji which was cut in half can't be written into a file, so what is left of it goes
+        return json.loads(json.dumps(request.get_json(force=True), ensure_ascii=False).encode("utf-8", "ignore"))
     except RequestEntityTooLarge:
         raise
     except (HTTPException, RecursionError) as error:

@@ -53,6 +53,9 @@ MAX_WAITING_PICTURES = 8
 MAX_NAME_LENGTH = 24
 DOWNLOADS = "Downloads"
 
+DAMAGED = "This project is damaged."
+NEWER = "This project was made with a newer Stitchwell. Update the app to open it."
+
 
 class LibraryError(Exception):
     """This didn't work.  The message is for the user."""
@@ -79,22 +82,27 @@ def read_project(data: Any) -> Project:
         _expect(isinstance(project.name, str) and isinstance(project.fabric, str) and isinstance(project.share_threads, str))
         _expect(isinstance(project.id, str) and PROJECT_ID.fullmatch(project.id))
         _expect(_is_number(project.hoop.width, 10, 1000) and _is_number(project.hoop.height, 10, 1000))
-        _expect(len(project.items) <= MAX_ITEMS and len({item.id for item in project.items}) == len(project.items))
+        _expect(COLOR.fullmatch(project.fabric_color))
+        _expect(isinstance(data["items"], list) and len({item.id for item in project.items}) == len(project.items))
+        if len(project.items) > MAX_ITEMS:
+            raise LibraryError(f"More than {MAX_ITEMS} things in the hoop are not possible. Delete some of them.")
         for item in project.items:
             _check_item(item)
     except (TypeError, ValueError, AttributeError, KeyError) as error:
-        raise LibraryError("This project is damaged.") from error
+        raise LibraryError(DAMAGED) from error
     return project
 
 
 def _check_item(item: Item) -> None:
-    _expect(item.type in ("picture", "design", "text"))
-    _expect(all(isinstance(text, str) for text in (item.id, item.name, item.file)) and len(item.id) <= 64)
-    _expect(all(_is_number(value, -1e5, 1e5) for value in (item.x, item.y, item.rotation)) and _is_number(item.width, 0, 2000))
+    _expect(all(isinstance(text, str) for text in (item.type, item.id, item.name, item.file)) and len(item.id) <= 64)
+    if item.type not in ("picture", "design", "text"):
+        raise LibraryError(NEWER)
+    # Sizes nobody can stitch are saved, too: service.py tells what is wrong with this item
+    _expect(all(_is_number(value, -1e5, 1e5) for value in (item.x, item.y, item.rotation)) and _is_number(item.width, 0, 1e5))
     _expect(all(COLOR.fullmatch(source) and (color is None or COLOR.fullmatch(color)) for source, color in item.colors.items()))
     settings = item.settings
     _expect(isinstance(settings, dict) and len(json.dumps(settings)) < 100_000)
-    for name, low, high in (("height", 1, 500), ("letter_spacing", -50, 100), ("line_spacing", 0, 10), ("curve_amount", 0, 1),
+    for name, low, high in (("height", 0, 1e5), ("letter_spacing", -50, 100), ("line_spacing", 0, 10), ("curve_amount", 0, 1),
                             ("color_count", 1, 64), ("detail", 0, 1)):
         _expect(_is_number(settings.get(name, low), low, high))
     for name in ("text", "font", "align", "curve", "monogram", "frame", "style", "background"):
@@ -127,8 +135,9 @@ class Library:
         self.uploads = Uploads(self.folder / "files")
         self._lock = RLock()
         self._drawing = Lock()
-        # what has been stitched last for a project and isn't in its picture yet
-        self._new_pictures: Dict[str, Result] = {}
+        # what has been stitched last for a project, and the projects whose pictures don't show it yet
+        self._stitched: Dict[str, Result] = {}
+        self._old_pictures: Set[str] = set()
 
     # ---------------------------------------------------------------------------------------------------------- settings
 
@@ -166,6 +175,9 @@ class Library:
             data = self._read(self.projects, _checked(project_id))
             if data is None:
                 raise NotFound("This project could not be found.")
+            data["id"] = project_id
+            # What can't be saved again must not be opened, all changes would be lost
+            read_project(data)
             return data
 
     def save(self, project_id: str, data: Any) -> Dict[str, str]:
@@ -182,8 +194,12 @@ class Library:
                 previous = path.read_bytes()
                 if previous == content:
                     return {"id": project_id, "changed": _changed(path)}
-                if _parse(previous) is not None:
+                before = _parse(previous)
+                if before is not None:
                     write_atomically(path.with_suffix(".bak"), previous)
+                    if before.get("fabric_color") != data.get("fabric_color"):
+                        # this needs no new stitches, but a new picture
+                        self._old_pictures.add(project_id)
             write_atomically(path, content)
             return {"id": project_id, "changed": _changed(path)}
 
@@ -227,16 +243,19 @@ class Library:
     def stitched(self, project_id: str, result: Result) -> None:
         """Remember what the picture of the project has to show.  It is drawn later, because that takes a moment."""
         with self._lock:
-            self._new_pictures.pop(project_id, None)
-            self._new_pictures[project_id] = result
-            # some are only tried out and never saved
-            for old in list(self._new_pictures)[:-MAX_WAITING_PICTURES]:
-                del self._new_pictures[old]
+            self._stitched.pop(project_id, None)
+            self._stitched[project_id] = result
+            self._old_pictures.add(project_id)
+            # They need memory.  The last two are the open project, which may get another fabric, and what is tried out for it.
+            for old in list(self._stitched)[:-2]:
+                if old not in self._old_pictures or len(self._stitched) > MAX_WAITING_PICTURES:
+                    del self._stitched[old]
+                    self._old_pictures.discard(old)
 
     def draw_pictures(self) -> None:
         """Draw the pictures of all projects which have changed."""
         with self._lock:
-            waiting = list(self._new_pictures)
+            waiting = list(self._old_pictures)
         for project_id in waiting:
             self._draw_picture(project_id)
 
@@ -244,21 +263,24 @@ class Library:
         # one after another, so that an older picture never replaces a newer one
         with self._drawing:
             with self._lock:
-                if not (self.projects / f"{project_id}.json").exists():
+                result = self._stitched.get(project_id)
+                project = _parse(_content(self.projects / f"{project_id}.json"))
+                if project_id not in self._old_pictures or result is None or project is None:
                     # it may be saved in a moment
                     return
-                result = self._new_pictures.get(project_id)
-            if result is None:
-                return
+                self._old_pictures.remove(project_id)
             size = _to_json({"width": round(result.stats.width, 1), "height": round(result.stats.height, 1)})
-            picture = picture_of(result, PROJECT_PICTURE_SIZE)
+            picture = picture_of(result, PROJECT_PICTURE_SIZE, Project.from_dict(project).fabric_color)
             with self._lock:
-                if (self.projects / f"{project_id}.json").exists():
+                if not (self.projects / f"{project_id}.json").exists():
+                    return
+                try:
                     write_atomically(self.projects / f"{project_id}.size", size)
                     write_atomically(self.projects / f"{project_id}.png", picture)
-                # Until now the list of projects took the size from here
-                if self._new_pictures.get(project_id) is result:
-                    del self._new_pictures[project_id]
+                except OSError:
+                    # The disk may be full.  It is tried again after the next change.
+                    self._old_pictures.add(project_id)
+                    raise
 
     def picture(self, project_id: str) -> Path:
         self._draw_picture(_checked(project_id))
@@ -270,7 +292,7 @@ class Library:
 
     def _read_size(self, folder: Path, project_id: str) -> Tuple[float, float]:
         with self._lock:
-            result = self._new_pictures.get(project_id)
+            result = self._stitched.get(project_id)
         if result is not None:
             return round(result.stats.width, 1), round(result.stats.height, 1)
         size = _parse(_content(folder / f"{project_id}.size")) or {}
@@ -293,12 +315,11 @@ class Library:
             return self.uploads.remove_unused(used, UNUSED_DAYS)
 
 
-def picture_of(result: Result, size: int, margin: float = 3.0, fabric_color: str = "") -> bytes:
+def picture_of(result: Result, size: int, fabric_color: str, margin: float = 3.0) -> bytes:
     """The stitches on their fabric."""
     width, height = result.stats.width + 2 * margin, result.stats.height + 2 * margin
     scale = min(size / max(width, height), 12)
-    return png(render_stitches(blocks_to_json(result.blocks), result.stats.bounds, scale,
-                               fabric_color or result.stitched.project.fabric_color, margin))
+    return png(render_stitches(blocks_to_json(result.blocks), result.stats.bounds, scale, fabric_color, margin))
 
 
 def _checked(project_id: str) -> str:
@@ -357,6 +378,7 @@ class Export:
 FULL = "{} is full. Move something from it to your computer, then try again."
 DISK_FULL = "Your disk is full. Make some room and try again."
 REMOVED = "The stick was removed too early, so the design isn't on it. Plug it in and try again."
+REMOVED_AFTERWARDS = "The stick was removed too early, so the design on it may be damaged. Plug it in and save it once more."
 READ_ONLY = "{} is locked, so nothing can be saved there. Look for a small switch on the stick, or use another one."
 FORBIDDEN = "Stitchwell is not allowed to save in {}. You can change that in System Settings, Privacy & Security, Files & Folders."
 
@@ -392,12 +414,7 @@ def export(library: Library, service: Service, project: Project, name: str, driv
             notes.append(f"There already was another {file_name(title)}.pes, so this one is called {path.name}.")
     if checks.must_be_turned(project.hoop, result.stats):
         notes.append("The design only fits sideways, so it is turned: its top points to the right side of the hoop.")
-    safe = False
-    if drive is not None:
-        try:
-            safe = native.clean_and_eject(drive, [str(path)])
-        except Exception:
-            logger.exception("can't eject the stick")
+    safe = drive is not None and _eject(drive, path)
     return Export(path.name, place, safe, " ".join(notes), path, copy)
 
 
@@ -410,6 +427,18 @@ def _find_drive(drive_id: str) -> native.Drive:
     if not drive.ok:
         raise LibraryError(drive.problem or "This stick can't be used.")
     return drive
+
+
+def _eject(drive: native.Drive, path: Path) -> bool:
+    """True: safe to unplug."""
+    safe = False
+    try:
+        safe = native.clean_and_eject(drive, [str(path)])
+    except Exception:
+        logger.exception("can't eject the stick")
+    if not safe and not os.path.exists(path):
+        raise LibraryError(REMOVED_AFTERWARDS)
+    return safe
 
 
 def _free_place(folder: Path, name: str, content: bytes, place: str) -> Tuple[Path, bool]:

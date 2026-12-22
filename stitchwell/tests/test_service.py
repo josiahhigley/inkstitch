@@ -5,6 +5,8 @@
 
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
+from threading import enumerate as enumerate_threads
 from typing import Any, Callable, Dict, List
 from unittest.mock import patch
 
@@ -75,6 +77,27 @@ class ResultTest(ServiceTest):
         self.assertEqual(items["lost"]["errors"], ["The original file is missing."])
         self.assertEqual(items["rose"]["errors"], [])
 
+    def test_same_stitches_for_another_project(self) -> None:
+        first = self.service.result(self.project())
+        project = self.project(project_id="b")
+        project.name, project.fabric_color = "Copy", "#1f2a44"
+        second = self.service.result(project)
+        self.assertIs(second.blocks, first.blocks)
+        self.assertEqual((first.stitched.project.name, second.stitched.project), ("Untitled", project))
+
+    def test_impossible_sizes(self) -> None:
+        text = Item(id="emma", type="text", settings={"text": "Emma", "height": 1300.0})
+        for item, words in ((self.project(width=5317).items[0], "too big"), (self.project(width=0.5).items[0], "too small"),
+                            (text, "too big"), (replace(text, settings={"text": "Emma", "height": 0.98}), "too small"),
+                            (Item(id="bud", type="design", file="rose.pes", width=5000), "too big")):
+            with self.subTest(item.type, words=words), self.assertLogs("stitchwell"):
+                preview = self.service.preview(Project(items=[item, Item(id="rose", type="design", file="rose.pes")]))
+                self.assertIn(words, preview["items"][item.id]["errors"][0])
+                self.assertIn(words, preview["checks"][0]["detail"])
+                # nothing else is harmed
+                self.assertEqual({run["item"] for block in preview["blocks"] for run in block["runs"]}, {"rose"})
+        self.assertEqual(self.digitizer.calls, [])
+
 
 class NewestRequestTest(ServiceTest):
     seconds = 0.4
@@ -140,6 +163,24 @@ class NewestRequestTest(ServiceTest):
         time.sleep(self.seconds)
         self.assertEqual(self.digitizer.finished, 0)
         self.assertEqual(self.service.engine._jobs, {})
+
+    def test_converter_which_goes_on_after_errors(self) -> None:
+        rounds = []
+
+        def digitize(*_: Any) -> None:
+            end = time.monotonic() + SLOW
+            while time.monotonic() < end:
+                try:
+                    time.sleep(0.005)
+                    rounds.append(1)
+                except Exception:
+                    # a strange element of an SVG file
+                    pass
+
+        with patch.object(self.digitizer, "digitize", digitize), patch.object(service_module, "SECONDS_AFTER_PAGE_LEFT", 0.05):
+            job = self.ask(self.project(), is_gone=lambda: len(rounds) > 5)
+            self.assertIsInstance(job.exception(SLOW), ExitThread)
+            self.wait_for(lambda: not [thread for thread in enumerate_threads() if isinstance(thread, service_module.ItemJob)], 5)
 
     def test_page_which_only_seems_to_be_gone(self) -> None:
         answers = iter([True, True, False])

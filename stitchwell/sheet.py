@@ -102,7 +102,7 @@ def _picture(result: Result) -> str:
     width, height = result.stats.width + 2 * PICTURE_MARGIN_MM, result.stats.height + 2 * PICTURE_MARGIN_MM
     scale = min(1.0, PAGE_WIDTH_MM / width)
     # white paper, not the color of the fabric
-    image = picture_of(result, 1500, PICTURE_MARGIN_MM, "#ffffff")
+    image = picture_of(result, 1500, "#ffffff", PICTURE_MARGIN_MM)
     marks = "".join(f'<i class="cross {place}"></i>' for place in ("x left", "x right", "y top", "y bottom"))
     return (f'<div class="picture" style="width:{width * scale:.1f}mm;height:{height * scale:.1f}mm">'
             f'<img alt="" src="data:image/png;base64,{b64encode(image).decode()}">{marks}</div>')

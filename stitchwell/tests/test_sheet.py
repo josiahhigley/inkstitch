@@ -5,6 +5,7 @@
 
 import re
 from base64 import b64decode
+from dataclasses import replace
 from io import BytesIO
 from typing import Any, List, Tuple
 
@@ -34,6 +35,15 @@ class SheetTest(FolderTest):
                       "Water-soluble film", "75/11", "background:#ed171f", "minutes"):
             self.assertIn(words, sheet)
         self.assertLess(sheet.index("background:#ed171f"), sheet.index("background:#0a55a3"))
+
+    def test_name_was_changed(self) -> None:
+        (self.folder / "rose.pes").write_bytes(design_bytes(60, 80))
+        service = Service(str(self.folder))
+        project = Project(name="Rose", items=[Item(type="design", file="rose.pes")])
+        self.assertIn("On the machine: Rose<", color_sheet(service.result(project)))
+        sheet = color_sheet(service.result(replace(project, name="Emma bib")))
+        self.assertIn("On the machine: Emma-bib<", sheet)
+        self.assertNotIn("Rose", sheet)
 
     def test_picture_has_the_real_size(self) -> None:
         sheet = self.sheet(60, 80)

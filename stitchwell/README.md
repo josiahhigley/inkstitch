@@ -35,6 +35,7 @@ only what is wrong. Never show an error code, a file path with an id, or a word 
 All requests are for `http://127.0.0.1:<port>/`. The page is served from `/`. Every `/api` request needs the header
 `X-Token` (or `?token=` for images) with the token in `<meta name="token">` of the page. Errors have a 4xx/5xx status and
 `{"error": "sentence for the user"}`.  Requests with another `Host` or `Origin` are refused, so other web pages can't use the app.
+Programs on the same computer can: they are able to read the token from the page.
 
 `GET /api/app` →
 
@@ -77,6 +78,9 @@ SVG files stay SVG for both, without scripts.
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
 ```
 
+An item with an impossible size (less than 1 or more than 400 mm wide, for text the height of its capital letters) only has an error in
+`items`. The other items are stitched, and the project can be saved.
+
 A newer request for the same project cancels the older one, which gets status 409.  What both need, for example the conversion of
 a picture, goes on.  While an item is dragged the page moves its runs itself and asks for new stitches when it is dropped.
 When the page gives up a request (`AbortController`) and no other one needs the same work within two seconds, the work ends.
@@ -92,13 +96,14 @@ The converter tells its stage with `progress.stage("Finding the colors of {name}
 `GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}]}`, `GET|PUT|DELETE /api/projects/<id>`,
 `GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
 of the app and `POST /api/projects/<id>/restore` brings them back.  `GET /api/projects?trash=1` lists what is in there.
-PUT → `{"id", "changed"}`.
+PUT → `{"id", "changed"}`.  A project with things only a newer version knows is refused by GET, because it couldn't be saved again.
 
 `GET /api/drives` → `{"drives": [{"id", "name", "free_mb", "ok": bool, "problem": "sentence" | ""}]}`.
 
 `POST /api/export` with `{"project": …, "name": "Emma bib", "to": "drive" | "mac", "drive": id}` →
 `{"file": "Emma-bib.pes", "place": "BROTHER" | "Downloads", "safe_to_unplug": bool, "note": ""}`. Projects with a check of level "error"
-which can't be stitched are refused.  What only fits into the hoop sideways is turned, and `note` says so.
+which can't be stitched are refused.  What only fits into the hoop sideways is turned, and `note` says so.  If the stick is
+gone before it was ejected the answer is an error: nobody knows whether the file on it is complete.
 `POST /api/reveal` shows the last exported file in the Finder, `POST /api/share` opens the share menu (AirDrop).
 `POST /api/sheet` with a project → HTML page to print: picture in real size, threads in order, stabilizer, needle.
 
@@ -107,8 +112,15 @@ which can't be stitched are refused.  What only fits into the hoop sideways is t
 ```
 python -m stitchwell --serve 8765        # only the server, open http://127.0.0.1:8765
 python -m stitchwell.tools.contact_sheet out.png pictures/*.png     # look at what the converter does
-python -m pytest stitchwell
+python -m pytest stitchwell              # also the tests of the page, if Node.js is installed
 python -m stitchwell --self-test         # what the installer runs before it replaces the old version
 bash stitchwell/mac/try_without_mac.sh /tmp/apps    # build and check both Mac apps on Linux
-bash stitchwell/mac/check_on_mac.sh      # on a real Mac: writes a report about everything which can't be tested elsewhere
+bash stitchwell/mac/check_on_mac.sh      # on a real Mac: writes a report about what can't be tested elsewhere
 ```
+
+The report also has a list of what still has to be tried by hand, for example dragging, printing and a real USB stick. When an
+installation fails, `install.sh` keeps the new app as `failed.app` in its folder in `~/Library/Caches`, and the check looks at that one.
+
+The window has no console, so `app.py` puts a small script in front of all others in the page.  It sends every error of a script to
+`POST /app/error`, and `stitchwell.log` has it with file and line.  `kill -USR2 <process>` writes into `output.log` what every
+thread of the app is doing, for the case that it hangs.

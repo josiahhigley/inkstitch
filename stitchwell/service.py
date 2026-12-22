@@ -41,6 +41,11 @@ SECONDS_AFTER_PAGE_LEFT = 2.0
 MAX_SECONDS_FOR_ANSWER = 40.0
 SECONDS_TO_ASK_AGAIN = 10.0
 
+# Nobody can stitch what is more than twice as long as the longest hoop, and it would take all memory of the computer
+MIN_SIZE_MM, MAX_SIZE_MM = 1.0, 400.0
+TOO_SMALL = "This is too small to stitch. Make it larger."
+TOO_BIG = "This is far too big for the hoop. Make it smaller."
+
 
 @dataclass
 class Result:
@@ -53,6 +58,11 @@ class Result:
 
 class StillWorking(ExitThread):
     """It takes too long for one request.  Whoever asks again gets the result."""
+
+
+class Interrupted(BaseException):
+    """Ends the work of another thread.  It isn't an Exception, because the converter goes on after those: an SVG file may have a few
+    strange elements."""
 
 
 class Request:
@@ -127,7 +137,8 @@ class Service:
             stats = _stats(blocks, get_fabric(project.fabric))
             result = Result(stitched, blocks, stats, checks.run_checks(stitched, stats, blocks))
             self._results.put(key, result)
-        return result
+        # Another project may have the same stitches, or this one had another name
+        return replace(result, stitched=replace(result.stitched, project=project))
 
     def preview(self, project: Project) -> Dict[str, Any]:
         result = self.result(project)
@@ -221,6 +232,8 @@ class ItemJob(Thread):
     def run(self) -> None:
         try:
             self.result = self.engine.make(self.item, self.fabric)
+        except Interrupted:
+            self.error = ExitThread()
         except BaseException as error:
             self.error = error
         finally:
@@ -245,7 +258,7 @@ class ItemJob(Thread):
     def end(self) -> None:
         self.stop.set()
         if self.can_be_interrupted and self.ident is not None:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.ident), ctypes.py_object(ExitThread))
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.ident), ctypes.py_object(Interrupted))
 
 
 @contextmanager
@@ -376,16 +389,19 @@ class SharedEngine(Engine):
                 del self._jobs[job.key]
 
     def _stitch_design(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        _check_size(item)
         with _plain_errors("This design could not be read. Try another format of it, PES works best."):
             super()._stitch_design(item, fabric, result)
         if not load_design(self.find_file(item.file)).has_colors:
             result.notes.append(checks.NO_COLORS)
 
     def _stitch_text(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        _check_size(item)
         with _plain_errors("This text could not be stitched. Try another font."):
             super()._stitch_text(item, fabric, result)
 
     def _stitch_picture(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        _check_size(item)
         start = monotonic()
         with _plain_errors("This picture could not be turned into stitches. Try other settings or another picture."):
             super()._stitch_picture(item, fabric, result)
@@ -395,6 +411,15 @@ class SharedEngine(Engine):
             job.done = CONVERSION_SHARE
             job.text = f"Laying the stitches for “{job.name_for_user}”"
         result.units = _Counted(result.units)
+
+
+def _check_size(item: Item) -> None:
+    if item.type != "text" and not item.width:
+        # the natural size
+        return
+    size = text_settings(item).height if item.type == "text" else item.width
+    if not MIN_SIZE_MM <= size <= MAX_SIZE_MM:
+        raise ValueError(TOO_SMALL if size < MIN_SIZE_MM else TOO_BIG)
 
 
 @contextmanager

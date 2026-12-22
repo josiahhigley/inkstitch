@@ -304,7 +304,29 @@ class ContractTest(ServerTest):
         answer = self.call("POST", "/api/sheet", self.design())
         self.assertEqual((answer.status, answer.headers["Content-Type"].split(";")[0]), (200, "text/html"))
         self.assertIn("Emma&#x27;s bib", answer.content.decode())
+        project = self.design()
+        self.ok("POST", "/api/stitch", project)
+        self.assertIn("<h1>Another name</h1>", self.call("POST", "/api/sheet", {**project, "name": "Another name"}).content.decode())
         self.assert_error(self.call("POST", "/api/sheet", Project().to_dict()), 400)
+
+
+class StrangeProjectTest(ServerTest):
+    def test_name_with_half_an_emoji(self) -> None:
+        # JavaScript counts halves when it cuts a long name
+        project = self.design(project_id="flower")
+        project["name"] = "Bib 🌸 \ud83c"
+        project["items"][0]["name"] = "Rose\udf38"
+        self.ok("PUT", "/api/projects/flower", project)
+        saved = self.ok("GET", "/api/projects/flower")
+        self.assertEqual((saved["name"], saved["items"][0]["name"]), ("Bib 🌸 ", "Rose"))
+        self.assertEqual(self.call("POST", "/api/sheet", project).status, 200)
+        self.assertEqual(self.ok("POST", "/api/export", {"project": project, "name": project["name"], "to": "mac"})["file"], "Bib.pes")
+
+    def test_project_of_a_newer_version(self) -> None:
+        project = {**Project(id="later").to_dict(), "items": [{"id": "a", "type": "applique"}]}
+        (self.folder / "library" / "projects" / "later.json").write_text(json.dumps(project))
+        self.assert_error(self.call("GET", "/api/projects/later"), 400, "newer Stitchwell")
+        self.assert_error(self.call("POST", "/api/stitch", project), 400, "newer Stitchwell")
 
 
 class BusyTest(ServerTest):

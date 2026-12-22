@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import Mock, patch
 
 import pystitch
+from PIL import Image
 from stitchwell import library as library_module
 from stitchwell import native
 from stitchwell.designs import load_design
@@ -72,15 +73,43 @@ class ProjectsTest(LibraryTest):
     def test_nonsense_is_not_saved(self) -> None:
         item = {"id": "a", "type": "text"}
         nonsense: List[Any] = [
-            None, [], "x", {"name": 5}, {"hoop": {"width": 0}}, {"items": 3}, {"items": [3]}, {"items": [item, item]},
+            None, [], "x", {"name": 5, "items": []}, {"name": "No items"}, {"hoop": {"width": 0}, "items": []},
+            {"fabric_color": "red", "items": []}, {"items": None}, {"items": 3}, {"items": [3]}, {"items": [item, item]},
             {"items": [{**item, "id": str(number)} for number in range(301)]}]
         nonsense += [{"items": [{**item, **changes}]} for changes in (
-            {"type": "virus"}, {"x": float("nan")}, {"width": -1}, {"colors": {"red": "blue"}}, {"settings": {"height": 1e9}},
+            {"type": "virus"}, {"type": 5}, {"x": float("nan")}, {"width": -1}, {"colors": {"red": "blue"}}, {"settings": {"height": 1e9}},
             {"settings": {"crop": [1, 0, 0, 1]}})]
         for data in nonsense:
             with self.subTest(str(data)[:60]), self.assertRaises(LibraryError):
                 self.library.save("p1", data)
         self.assertEqual(self.names(), [])
+
+    def test_sizes_nobody_can_stitch_are_saved(self) -> None:
+        for item in ({"type": "picture", "width": 5000}, {"type": "text", "settings": {"text": "Emma", "height": 1300}},
+                     {"type": "text", "settings": {"text": "Emma", "height": 0.98}}):
+            with self.subTest(str(item)):
+                self.save("p1", items=[{"id": "a", **item}])
+                self.assertLessEqual(item.items(), self.library.load("p1")["items"][0].items())
+
+    def test_too_many_items(self) -> None:
+        with self.assertRaisesRegex(LibraryError, "More than 300 things"):
+            self.save("p1", items=[{"id": str(number), "type": "text"} for number in range(301)])
+
+    def test_project_of_a_newer_version(self) -> None:
+        content = json.dumps({"id": "p1", "name": "Later", "items": [{"id": "a", "type": "applique"}]})
+        self.file_of("p1").write_text(content)
+        with self.assertRaisesRegex(LibraryError, "newer Stitchwell"):
+            self.library.load("p1")
+        # it is still there for the newer version
+        self.assertEqual((self.names(), self.file_of("p1").read_text()), (["Later"], content))
+
+    def test_what_can_not_be_saved_again_is_not_opened(self) -> None:
+        for content in ('{"name": "Bib", "items": null}', '{"name": "Bib"}'):
+            with self.subTest(content):
+                self.file_of("p1").write_text(content)
+                with self.assertRaisesRegex(LibraryError, "damaged"):
+                    self.library.load("p1")
+                self.assertEqual(self.file_of("p1").read_text(), content)
 
     def test_ids_from_outside(self) -> None:
         outside = self.folder / "secret.json"
@@ -167,6 +196,60 @@ class ProjectsTest(LibraryTest):
         # after a restart
         shown = Library(self.library.folder).list_projects()[0]
         self.assertEqual((shown["width"], shown["height"]), (60, 80))
+
+    def corner(self) -> str:
+        """The color of the fabric in the picture."""
+        with Image.open(self.library.picture("p1")) as image:
+            return "#{:02x}{:02x}{:02x}".format(*image.convert("RGB").getpixel((0, 0)))
+
+    def test_picture_has_the_color_of_the_fabric(self) -> None:
+        project = Project(id="p1", items=[self.rose()])
+        self.library.stitched("p1", self.service.result(project))
+        self.library.save("p1", project.to_dict())
+        light = self.corner()
+        # the page asks for no new stitches
+        project.fabric_color = "#1f2a44"
+        self.library.save("p1", project.to_dict())
+        dark = self.corner()
+        self.assertGreater(int(light[1:3], 16), 200)
+        self.assertLess(int(dark[1:3], 16), 60)
+        # also if the new stitches come from the cache, and before the first picture was drawn
+        project.fabric_color = "#e6e2d9"
+        self.library.stitched("p1", self.service.result(project))
+        self.library.save("p1", project.to_dict())
+        self.assertEqual(self.corner(), light)
+
+    def test_picture_is_only_drawn_when_something_has_changed(self) -> None:
+        project = Project(id="p1", items=[self.rose()])
+        self.library.stitched("p1", self.service.result(project))
+        self.library.save("p1", project.to_dict())
+        with patch.object(library_module, "picture_of", return_value=b"") as draw:
+            self.library.draw_pictures()
+            self.library.save("p1", {**project.to_dict(), "name": "Another name"})
+            self.library.draw_pictures()
+            self.library.picture("p1")
+        self.assertEqual(draw.call_count, 1)
+
+    def test_picture_is_drawn_later_if_the_disk_is_full(self) -> None:
+        project = Project(id="p1", items=[self.rose()])
+        self.library.save("p1", project.to_dict())
+        self.library.stitched("p1", self.service.result(project))
+        with patch.object(library_module, "write_atomically", side_effect=OSError(errno.ENOSPC, "full")), self.assertRaises(OSError):
+            self.library.draw_pictures()
+        self.library.draw_pictures()
+        self.assertTrue(self.file_of("p1", "png").exists())
+
+    def test_stitches_of_many_projects_are_not_kept(self) -> None:
+        for number in range(12):
+            project = Project(id=f"p{number}", items=[self.rose()])
+            self.library.stitched(project.id, self.service.result(project))
+            # every second one is only tried out
+            if number % 2:
+                self.library.save(project.id, project.to_dict())
+                self.library.draw_pictures()
+        self.assertLessEqual(len(self.library._stitched), library_module.MAX_WAITING_PICTURES)
+        self.assertIn("p11", self.library._stitched)
+        self.assertEqual(len(list(self.library.projects.glob("*.png"))), 6)
 
     def test_size_is_known_while_the_picture_is_drawn(self) -> None:
         project = Project(id="p1", items=[self.rose()])
@@ -363,6 +446,22 @@ class ExportTest(LibraryTest):
             made = self.export()
         self.assertFalse(made.safe_to_unplug)
         self.assertEqual(self.on_stick(), ["Emmas-bib.pes"])
+
+    def test_removed_before_it_was_ejected(self) -> None:
+        content = []
+
+        def remove(_drive: native.Drive, written: List[str]) -> bool:
+            content.append(Path(written[0]).read_bytes())
+            shutil.rmtree(self.stick)
+            return False
+
+        with patch.object(native, "clean_and_eject", remove), self.assertRaisesRegex(LibraryError, "removed too early.*once more"):
+            self.export()
+        # she does what the message says, and the file has survived
+        self.stick.mkdir()
+        (self.stick / "Emmas-bib.pes").write_bytes(content[0])
+        made = self.export()
+        self.assertEqual((made.file, made.safe_to_unplug), ("Emmas-bib.pes", True))
 
 
 class ReadProjectTest(FolderTest):
