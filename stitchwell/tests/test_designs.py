@@ -11,6 +11,7 @@ import pystitch
 
 from stitchwell.designs import Design, DesignError, load_design, readable_extensions
 
+from .appliques import circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 
@@ -65,6 +66,38 @@ class DesignsTest(FolderTest):
     def test_two_blocks_of_a_color_are_a_stop(self) -> None:
         design = self.load("a.pes", design_bytes(60, 40, ["#ed171f", "#ed171f", "#0a55a3"]))
         self.assertEqual([block.stop for block in design.blocks], [True, False, False])
+
+    def test_applique(self) -> None:
+        heart = np.array([(16 * np.sin(t) ** 3, -13 * np.cos(t) + 5 * np.cos(2 * t) + 2 * np.cos(3 * t)) for t in np.linspace(0, 2 * np.pi, 80)]) * 2
+        fill = np.array([(x if y % 2 else 20 - x, y * 0.4) for y in range(50) for x in range(0, 21, 4)], dtype=float) - 10
+        square = np.array([(-10, -10), (10, -10), (10, 10), (-10, 10), (-10, -10)], dtype=float)
+        leaves = [fill * 0.3 + center for center in circle(30, stitch=8)]
+        for name, applique, *steps in (
+                ("placement, tack-down, satin", True, [circle(35)], [circle(34)], [satin_circle(35, width=4)]),
+                ("piece which is cut before", True, [circle(35)], [satin_circle(35, width=4)]),
+                ("double line", True, [np.concatenate([heart, heart[::-1]])], [heart * 0.97]),
+                ("seam at the end", True, [heart], [fill], [heart]),
+                ("half a line", True, [heart[:40]], [heart[:40]]),
+                ("area and outline", False, [fill], [square]),
+                ("rings beside each other", False, [satin_circle(20)], [satin_circle(24)]),
+                ("lines beside each other", False, [circle(20)], [circle(24)]),
+                ("wreath", False, [circle(30)], leaves)):
+            with self.subTest(name=name):
+                content = steps_bytes([(color, runs) for color, runs in zip(("#000000", "#0a55a3", "#f64a8a"), steps)])
+                self.assertEqual(self.load("a.pes", content).applique, applique)
+        self.assertTrue(self.load("a.pes", design_bytes(60, 40, ["#ed171f", "#ed171f"])).applique)
+
+    def test_applique_steps_of_brother(self) -> None:
+        steps = [("#ff9900", [circle(35)]), ("#fff08d", [circle(35)]), ("#ffc8c8", [satin_circle(35)]), ("#000000", [satin_circle(3)])]
+        design = self.load("a.pes", steps_bytes(steps, [62, 63, 64, 20]))
+        self.assertEqual([block.applique for block in design.blocks], [62, 63, 64, 0])
+        self.assertEqual([block.name for block in design.blocks[:3]], ["Applique material", "Applique position", "Applique"])
+        # Other software uses these entries for normal colors.  This isn't an applique ...
+        flower = [("#ff9900", [satin_circle(20)]), ("#ffc8c8", [satin_circle(5)])]
+        self.assertEqual([block.applique for block in self.load("a.pes", steps_bytes(flower, [62, 64])).blocks], [0, 0])
+        # ... and in this one orange is a normal color
+        steps = [("#000000", [circle(35)]), ("#0a55a3", [circle(35)]), ("#ff9900", [satin_circle(35)])]
+        self.assertEqual([block.applique for block in self.load("a.pes", steps_bytes(steps, [20, 2, 62])).blocks], [0, 0, 0])
 
     def test_no_colors(self) -> None:
         colors = [f"#{value:02x}0000" for value in range(10, 90)]

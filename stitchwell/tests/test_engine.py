@@ -1,16 +1,21 @@
 import os
 import tempfile
-from typing import List
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 from unittest import TestCase
 
+import numpy as np
 import pystitch
 from shapely.geometry import box
 
 from stitchwell.artwork import Artwork, ArtShape
+from stitchwell.designs import _pec_colors
 from stitchwell.engine import Engine
-from stitchwell.machine import APPLIQUE_ENTRIES, assign_machine_threads, file_name, machine_threads
+from stitchwell.machine import APPLIQUE_ENTRIES, assign_machine_threads, block_threads, file_name, machine_threads, rgb
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
+
+from .appliques import circle, satin_circle, steps_bytes
 
 
 def write_design(path: str, blocks: List, size: int = 100, stop: bool = False) -> None:
@@ -39,6 +44,10 @@ class EngineTest(TestCase):
 
     def design(self, name: str, *args, **kwargs) -> Item:
         write_design(os.path.join(self.directory, name), *args, **kwargs)
+        return Item(type="design", file=name, name=name)
+
+    def applique(self, name: str, steps: List[Tuple[str, List[np.ndarray]]], indexes: Sequence[int] = ()) -> Item:
+        Path(self.directory, name).write_bytes(steps_bytes(steps, indexes))
         return Item(type="design", file=name, name=name)
 
     def colors(self, project: Project) -> List[str]:
@@ -101,6 +110,70 @@ class EngineTest(TestCase):
         blocks = self.service.preview(Project(items=[other, applique, name]))["blocks"]
         order = [run["item"] for block in blocks for run in block["runs"]]
         self.assertGreater(order.index(name.id), max(index for index, item in enumerate(order) if item == applique.id))
+
+    def test_applique_with_a_color_for_each_step(self) -> None:
+        # The eyes have the thread of the placement line, but they belong on top of the piece of fabric
+        bear = self.applique("bear.pes", [("#000000", [circle(35)]), ("#0a55a3", [circle(35)]), ("#f64a8a", [satin_circle(35)]),
+                                          ("#000000", [satin_circle(3, -12, -8), satin_circle(3, 12, -8)])])
+        self.assertEqual(self.colors(Project(items=[bear])), ["#000000", "#0a55a3", "#f64a8a", "#000000"])
+
+        name = Item(type="text", settings={"text": "Leo", "font": "venezia", "height": 15})
+        for items in ([bear, name], [name, bear]):
+            for sort_colors in (True, False):
+                with self.subTest(first=items[0].type, sort_colors=sort_colors):
+                    blocks = self.service.preview(Project(items=items, sort_colors=sort_colors))["blocks"]
+                    self.assertEqual([{run["item"] for run in block["runs"]} for block in blocks], [{bear.id}] * 3 + [{bear.id, name.id}])
+
+    def test_steps_of_an_applique_with_the_same_thread(self) -> None:
+        # The machine still has to stop, so the fabric can be laid down and cut
+        steps = [("#000000", [circle(35)]), ("#0a55a3", [circle(35)]), ("#f64a8a", [satin_circle(35)])]
+        bear = self.applique("bear.pes", steps)
+        red: Dict[str, Optional[str]] = {color: "#ff0000" for color, _runs in steps}
+        name = Item(type="text", settings={"text": "Leo", "font": "venezia", "height": 15}, y=60, colors={"#000000": "#ff0000"})
+        for colors, stops in ((red, [True, True, False]), ({"#0a55a3": "#f64a8a"}, [False, True, False])):
+            bear.colors = dict(colors)
+            blocks = self.service.preview(Project(items=[bear]))["blocks"]
+            self.assertEqual([block["stop"] for block in blocks], stops)
+            path = os.path.join(self.directory, "out.pes")
+            self.service.write(Project(items=[bear]), path)
+            pattern = pystitch.read(path)
+            self.assertEqual(pattern.count_color_changes() + pattern.count_stitch_commands(pystitch.STOP), 2)
+        bear.colors = red
+        self.assertEqual(len(self.service.preview(Project(items=[bear, name]))["blocks"]), 3)
+
+    def test_no_stop_if_the_thread_changes_anyway(self) -> None:
+        bear = self.applique("bear.pes", [("#000000", [circle(35)]), ("#0a55a3", [circle(35)])])
+        name = Item(type="text", settings={"text": "Leo", "font": "venezia", "height": 15}, y=60)
+        self.assertEqual(self.colors(Project(items=[bear, name])), ["#000000", "#0a55a3"])
+
+    def test_steps_of_brothers_software_keep_their_names(self) -> None:
+        bear = self.applique("bear.pes", [("#ff9900", [circle(35)]), ("#fff08d", [circle(35)]), ("#ffc8c8", [satin_circle(35)]),
+                                          ("#000000", [satin_circle(3)])], [62, 63, 64, 20])
+        # has the color of the first step
+        flower = self.design("flower.pes", [("#ff9900", 0)])
+        flower.y = 60
+        project = Project(items=[flower, bear])
+        path = os.path.join(self.directory, "out.pes")
+
+        def written() -> List[int]:
+            self.service.write(project, path)
+            return list(_pec_colors(Path(path).read_bytes()) or [])
+        blocks = self.service.result(project).blocks
+        entries = [block.applique for block in blocks]
+        self.assertEqual([entry for entry in entries if entry], [62, 63, 64])
+        self.assertEqual([thread.name for thread in block_threads(blocks) if thread.index in APPLIQUE_ENTRIES], list(APPLIQUE_ENTRIES.values()))
+        self.assertEqual([index for index in written() if index in APPLIQUE_ENTRIES], [62, 63, 64])
+        self.assertEqual(len(written()), 5)
+        # a thread which is chosen for a step is a normal thread
+        bear.colors = {"#ff9900": "#ed171f"}
+        self.assertEqual([index for index in written() if index in APPLIQUE_ENTRIES], [63, 64])
+
+    def test_frame_has_the_thread_of_the_letters(self) -> None:
+        item = Item(type="text", settings={"text": "ESM", "font": "venezia", "height": 20, "monogram": "classic", "frame": "circle"})
+        project = Project(items=[item])
+        for color in ("#000000", "#ff0000", "#00ff00"):
+            item.colors = {"#000000": color}
+            self.assertEqual(self.colors(project), [color])
 
     def test_file_has_the_size_and_colors_of_the_preview(self) -> None:
         item = self.design("a.pes", [("#ffc8c8", 0), ("#f3930a", 200)])
@@ -169,9 +242,19 @@ class MachineTest(TestCase):
         for color in colors:
             self.assertNotIn(assign_machine_threads([color])[color].index, APPLIQUE_ENTRIES)
 
+    def names(self, *colors: str) -> List[str]:
+        threads = assign_machine_threads([rgb(color) for color in colors])
+        return [threads[rgb(color)].name for color in colors]
+
     def test_different_colors_have_different_names(self) -> None:
-        colors = [(0, 0, 0), (1, 1, 1), (2, 2, 2)]
-        self.assertEqual(len({thread.index for thread in assign_machine_threads(colors).values()}), 3)
+        self.assertEqual(self.names("#ed171f", "#ff0000"), ["Red", "Vermilion"])
+        self.assertEqual(self.names("#459846", "#41a53f"), ["Moss Green", "Leaf Green"])
+
+    def test_no_color_has_a_wrong_name(self) -> None:
+        # There is only one white, so both have its name.  Nobody would look for warm gray.
+        self.assertEqual(self.names("#f0f0f0", "#ffffff", "#fdfdfd"), ["White"] * 3)
+        self.assertEqual(self.names("#000000", "#010101", "#020202"), ["Black"] * 3)
+        self.assertEqual(self.names("#ed171f", "#ff0000", "#cc0000"), ["Red", "Vermilion", "Red"])
 
     def test_file_names(self) -> None:
         for name, expected in {"Emma's gift #2": "Emmas-gift-2", "Zoë & Max": "Zoe-Max", "  ": "Design", "日本": "Design",

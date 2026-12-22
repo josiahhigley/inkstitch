@@ -57,6 +57,8 @@ TRAVEL_STITCH_MM = 2.0
 NORMAL_SATIN_SPACING = (0.2, 0.46)
 # Lines thinner than this disappear in the fabric
 MIN_SATIN_MM = 0.9
+# Letters of this height are readable on every fabric
+BIG_LETTERS_MM = 30
 # half a megabyte each
 KEPT_LETTERS = 250
 
@@ -173,7 +175,9 @@ def smallest_height(settings: TextSettings, fabric: Fabric) -> float:
     info = CIRCLE_FONT if settings.monogram == "circle" else get_font(settings.font)
     # the smaller letters of a classic monogram have to be readable too
     smaller = SIDE_LETTERS if settings.monogram == "classic" and len(initials(settings.text, "classic")) == 3 else 1.0
-    return round(info.min / smaller * fabric.min_letter_height / get_fabric("cotton").min_letter_height)
+    on_cotton = info.min / smaller
+    # fonts for big letters don't need more height on thick fabric, their smallest size comes from their decoration
+    return round(max(on_cotton, min(on_cotton * fabric.min_letter_height / get_fabric("cotton").min_letter_height, BIG_LETTERS_MM)))
 
 
 # -------------------------------------------------------------------------------------------------------------- layout

@@ -104,6 +104,13 @@ class FileTest(FolderTest):
         pattern = pystitch.read(str(path))
         self.assertEqual([thread.hex_color() for thread in pattern.threadlist], ["#ffc8c8", "#123456"])
 
+    def test_steps_of_an_applique(self) -> None:
+        line = [(0, 0), (20, 0)]
+        blocks = [MachineBlock("#ff9900", block("", line).runs, applique=62), MachineBlock("#fff08d", block("", line).runs, applique=63),
+                  block("#ff9900", line)]
+        self.assertEqual(read_pec(pes_bytes(blocks)).colors, [62, 63, 52])
+        self.assertEqual([result.applique for result in turned(blocks)], [62, 63, 0])
+
     def test_turned(self) -> None:
         [result] = turned([block("#000000", [(0, -10), (30, 0)])])
         self.assertEqual(result.runs[0].points.tolist(), [[10, 0], [0, 30]])

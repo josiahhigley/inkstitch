@@ -11,9 +11,10 @@ import numpy as np
 from stitchwell.checks import NO_COLORS, stiffness
 from stitchwell.fabrics import get_fabric
 from stitchwell.machine import MachineBlock, MachineRun
-from stitchwell.model import HOOPS, Item, Project
+from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
 
+from .appliques import circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 
@@ -42,10 +43,17 @@ class ChecksTest(FolderTest):
     def ids(self, *items: Item, **project: Any) -> List[str]:
         return [check["id"] for check in self.checks(*items, **project)]
 
+    def check(self, check_id: str, *items: Item, **project: Any) -> Dict[str, Any]:
+        return next(check for check in self.checks(*items, **project) if check["id"] == check_id)
+
     def fixed(self, check_id: str, *items: Item, **project: Any) -> List[str]:
         """What is left after using the fix."""
-        check = next(check for check in self.checks(*items, **project) if check["id"] == check_id)
+        check = self.check(check_id, *items, **project)
         self.assertTrue(check["fix"]["label"])
+        self.use(check, *items)
+        return self.ids(*items, **project)
+
+    def use(self, check: Dict[str, Any], *items: Item) -> None:
         by_id = {item.id: item for item in items}
         for change in check["fix"]["changes"]:
             item = by_id[change["item"]]
@@ -53,7 +61,16 @@ class ChecksTest(FolderTest):
                 item.settings[change["key"][9:]] = change["value"]
             else:
                 setattr(item, change["key"], change["value"])
-        return self.ids(*items, **project)
+
+    def use_all_fixes(self, *items: Item, **project: Any) -> List[str]:
+        """What is left when there is no fix any more."""
+        for _click in range(5):
+            checks = self.checks(*items, **project)
+            check = next((check for check in checks if check["fix"]), None)
+            if not check:
+                return [check["id"] for check in checks]
+            self.use(check, *items)
+        self.fail("The fixes of two messages undo each other.")
 
     def test_normal_design_has_no_message(self) -> None:
         self.assertEqual(self.ids(self.design(60, 60, ["#ed171f", "#0a55a3"], spacing=0.4)), [])
@@ -69,6 +86,52 @@ class ChecksTest(FolderTest):
         check = self.checks(self.design(150, 200), self.design(20, 20, name="b"))[0]
         self.assertEqual((check["id"], check["fix"]), ("too-large", None))
         self.assertEqual(self.checks(self.design(110, 90), hoop=HOOPS[1])[0]["id"], "too-large")
+
+    def test_a_little_too_large(self) -> None:
+        # not "It is 130 × 185 mm, the hoop has 130 × 180 mm"
+        self.assertIn("It is 130.4 × 170 mm", self.check("too-large", self.design(130.4, 170), hoop=Hoop(height=130))["detail"])
+
+    def test_what_is_made_to_fit_is_in_the_middle(self) -> None:
+        # most of the stitches are on the left, so the stitches of the turned item have another middle than the item
+        corner = np.array([[0, 0], [130, 0], [0, 140], [0, 0]], dtype=float)
+        content = steps_bytes([("#ed171f", [corner])])
+        (self.folder / "corner.pes").write_bytes(content)
+        item = Item(type="design", name="Rose", file="corner.pes", x=8, y=-3, rotation=40)
+        self.assertNotIn("outside", self.fixed("too-large", item))
+        left, top, right, bottom = self.service.preview(Project(items=[item]))["stats"]["bounds"]
+        self.assertLess(max(abs(left + right), abs(top + bottom)), 0.4)
+
+    def test_fixes_do_not_undo_each_other(self) -> None:
+        for name, height, fabric in (("chopin", 26, "towel"), ("montecarlo", 24, "towel"), ("alchemy", 40, "towel"), ("venezia", 20, "cap")):
+            text = Item(type="text", settings={"text": "Alexander Rose", "font": name, "height": height})
+            with self.subTest(font=name):
+                self.assertLessEqual(set(self.use_all_fixes(text, fabric=fabric)), {"small-text"})
+        for width, height, project in ((200, 200, {}), (150, 250, {}), (98, 130, {"hoop": HOOPS[1]}), (90, 90, {"fabric": "cap"})):
+            with self.subTest(size=(width, height)):
+                design = self.design(width, height)
+                self.assertLessEqual(set(self.use_all_fixes(design, **project)), {"resized", "stabilizer"})
+                self.assertIn("look for a smaller version", self.check("resized", design, **project)["detail"])
+
+    def test_no_room_for_bigger_letters(self) -> None:
+        text = Item(type="text", settings={"text": "Emma Rose", "font": "chopin", "height": 20})
+        check = self.check("small-text", text, fabric="towel")
+        self.assertIsNone(check["fix"])
+        self.assertIn("Write it in two lines", check["detail"])
+        text.settings["text"] = "Emma\nRose"
+        self.assertEqual(self.check("small-text", text, fabric="towel")["fix"]["label"], "Make it 30 mm")
+        # something else in the hoop needs the room
+        text.y = -60
+        self.assertIsNone(self.check("small-text", text, self.design(60, 100, item={"y": 40}), fabric="towel")["fix"])
+
+    def test_position(self) -> None:
+        check = self.check("off-center", self.design(30, 20, item={"x": -20, "y": -75}))
+        self.assertEqual((check["level"], check["fix"]["label"]), ("warning", "Center it"))
+        self.assertIn("20 mm left of and 75 mm above the middle", check["detail"])
+        self.assertEqual(self.check("off-center", self.design(30, 20, item={"y": 7}))["level"], "tip")
+        self.assertEqual(self.ids(self.design(30, 20, item={"y": 3})), [])
+        items = [self.design(30, 20, item={"x": -30}), self.design(20, 20, name="b", item={"x": 10, "y": 40})]
+        self.assertEqual(self.fixed("off-center", *items), [])
+        self.assertAlmostEqual(items[1].x - items[0].x, 40)
 
     def test_turned(self) -> None:
         for item in ({}, {"x": 5, "y": -3}, {"mirrored": True}):
@@ -108,6 +171,17 @@ class ChecksTest(FolderTest):
         self.assertNotIn("cap-height", self.ids(self.design(60, 44), fabric="cap"))
         self.assertNotIn("cap-height", self.fixed("cap-height", self.design(60, 48), fabric="cap"))
 
+    def test_name_on_a_cap(self) -> None:
+        # wide names lie on their side in the hoop: their height is what counts, before and after they are turned
+        name = Item(type="text", settings={"text": "Alexander", "font": "venezia", "height": 20})
+        self.assertEqual(self.ids(name, fabric="cap"), ["turned"])
+        self.assertEqual(self.fixed("turned", name, fabric="cap"), [])
+        wide = self.design(150, 48)
+        self.assertEqual(self.ids(wide, fabric="cap"), ["cap-height", "turned"])
+        self.assertIn("48 mm high", self.check("cap-height", wide, fabric="cap")["detail"])
+        self.assertEqual(self.fixed("turned", wide, fabric="cap"), ["cap-height"])
+        self.assertEqual(self.fixed("cap-height", wide, fabric="cap"), [])
+
     def test_stabilizer(self) -> None:
         item = self.design(90, 90, spacing=0.2)
         self.assertEqual(self.ids(item, fabric="cotton"), [])
@@ -133,6 +207,34 @@ class ChecksTest(FolderTest):
         item.colors = {"#ed171f": "#ed171f", "#e8181f": "#e8181f"}
         self.assertEqual(self.ids(item), [])
         self.assertEqual(self.ids(self.design(60, 60, ["#f64a8a", "#ed171f"])), [])
+
+    def test_one_thread_saves_as_much_as_promised(self) -> None:
+        # The second green of the flower shares the thread of the leaf, but it can't as soon as the first one does
+        leaf = self.design(20, 20, ["#3a9e3d"], item={"x": -40})
+        flower = self.design(20, 20, ["#459846", "#41a53f", "#f4191d"], name="Flower", item={"x": 40})
+
+        def thread_changes() -> int:
+            return self.service.preview(Project(items=[leaf, flower]))["stats"]["thread_changes"]
+        self.assertEqual(thread_changes(), 2)
+        self.assertIn("save a thread change", self.check("similar-colors", leaf, flower)["detail"])
+        self.assertEqual(self.fixed("similar-colors", leaf, flower), [])
+        self.assertEqual(thread_changes(), 1)
+        # The greens are above and below of red, so one thread for both saves nothing
+        flower = self.design(20, 20, ["#459846", "#f4191d", "#41a53f"], name="Flower", item={"x": 40})
+        self.assertEqual(self.ids(leaf, flower), [])
+
+    def test_similar_colors_of_an_applique_make_the_machine_stop(self) -> None:
+        steps = [("#f64a8a", [circle(35)]), ("#f0508c", [circle(35)]), ("#f64a8a", [satin_circle(35)])]
+        (self.folder / "bear.pes").write_bytes(steps_bytes(steps))
+        self.assertEqual(self.ids(Item(type="design", name="Bear", file="bear.pes")), [])
+
+    def test_many_stitches_in_one_place(self) -> None:
+        # 10 layers of 4 × 4 mm, and a thread which goes back and forth
+        eye = np.concatenate([rows(4, 4, 0.25).runs[0].points / 10] * 10)
+        nest = np.array([[index % 2, 0] for index in range(400)] + [[20, 0]], dtype=float)
+        for name, points in (("eye.pes", eye), ("nest.pes", nest)):
+            (self.folder / name).write_bytes(steps_bytes([("#ed171f", [points])]))
+            self.assertIn("density", self.ids(Item(type="design", name="Rex", file=name)))
 
     def test_density(self) -> None:
         self.assertEqual(self.ids(self.design(40, 40, ["#ed171f"], spacing=0.2)), [])

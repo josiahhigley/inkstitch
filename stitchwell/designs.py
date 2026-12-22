@@ -14,11 +14,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pystitch
+import shapely
 from lib.threads.similar import color_distance
 from pystitch import PesReader
-from pystitch.EmbThreadPec import get_thread_set
+from shapely.geometry import LineString
 
-from .machine import CORRECTED, RGB, machine_threads
+from .machine import APPLIQUE_ENTRIES, RGB, machine_table, machine_threads
 
 # pystitch counts in tenths of a millimeter
 UNITS_PER_MM = 10.0
@@ -26,6 +27,12 @@ UNITS_PER_MM = 10.0
 LONG_STITCH_UNITS = 160
 # Otherwise what has been read isn't a design
 MIN_SIZE_MM, MAX_SIZE_MM = 0.5, 1500
+
+# The line which shows where a piece of fabric goes is at least so long from one end to the other.  The stitches which hold the
+# fabric or cover its edge go along this line: they come back so close to it, and stay so close to it.
+MIN_PLACEMENT_LINE_MM = 15
+SAME_LINE_MM = 2.0
+ALONG_LINE_MM = 4.0
 
 # These are read by pystitch, but nobody embroiders with them
 OTHER_FILES = {"csv", "json", "edr", "col", "inf", "gcode", "g-code", "ngc", "nc", ".g", "plt", "iqp", "qcc"}
@@ -55,6 +62,8 @@ class DesignBlock:
     runs: List[Run] = field(default_factory=list)
     # The machine has to stop here although the thread stays the same.  Applique designs do this.
     stop: bool = False
+    # what the machine shows for this step of an applique instead of a thread, see APPLIQUE_ENTRIES
+    applique: int = 0
 
 
 @dataclass
@@ -64,6 +73,8 @@ class Design:
     blocks: List[DesignBlock]
     # False: the file has no colors and these have been invented
     has_colors: bool = True
+    # Between the steps a piece of fabric is laid down or cut.  This only works in the original order and with all stops.
+    applique: bool = False
 
     @property
     def stitches(self) -> int:
@@ -113,7 +124,11 @@ def _load_design(path: str, _modified: int) -> Design:
     # Two blocks of the same color after another: the designer wants the machine to stop in between.
     for block, next_block in zip(blocks, blocks[1:]):
         block.stop = block.color == next_block.color
-    return _centered(blocks, has_colors)
+    design = _centered(blocks, has_colors)
+    design.applique = any(block.stop for block in blocks) or _has_placement_line(blocks)
+    if design.applique and is_pes and has_colors:
+        _find_applique_steps(reader.steps, _pec_colors(content) or [])
+    return design
 
 
 def _read_pattern(path: str, pes: Optional[bytes]) -> pystitch.EmbPattern:
@@ -137,6 +152,45 @@ def _centered(blocks: List[DesignBlock], has_colors: bool) -> Design:
         for run in block.runs:
             run.points -= (low + high) / 2
     return Design(float(width), float(height), blocks, has_colors)
+
+
+# ---------------------------------------------------------------------------------------------------------- applique
+
+def _has_placement_line(blocks: Sequence[DesignBlock]) -> bool:
+    """An applique starts with a line which shows where the piece of fabric goes.  A later step follows the same line to hold it.
+
+    Most designers give each step its own color, so the machine stops.
+    """
+    steps = [np.array([LineString(run.points) for run in block.runs]) for block in blocks]
+    for index, step in enumerate(steps):
+        for line in filter(_is_thin, step):
+            along = line.buffer(ALONG_LINE_MM)
+            shapely.prepare(along)
+            for later_step in steps[index + 1:]:
+                again = shapely.union_all(later_step[shapely.contains(along, later_step)])
+                if shapely.dwithin(shapely.points(line.coords), again, SAME_LINE_MM).mean() > 0.95:
+                    return True
+    return False
+
+
+def _is_thin(line: LineString) -> bool:
+    """Only a line, no satin and no area."""
+    left, top, right, bottom = line.bounds
+    size = max(right - left, bottom - top)
+    # most areas have so many stitches that they don't need a closer look
+    if size < MIN_PLACEMENT_LINE_MM or line.length > 40 * size:
+        return False
+    covered = line.buffer(0.5, quad_segs=2)
+    return bool(covered.buffer(-0.8, quad_segs=2).area < 0.05 * covered.area)
+
+
+def _find_applique_steps(steps: Sequence[Tuple[int, DesignBlock]], indexes: Sequence[int]) -> None:
+    """Other software uses the entries of Brother's applique steps for orange, cream and pink areas.  Real ones start with lines."""
+    marked = [(indexes[number], block) for number, block in steps if indexes[number] in APPLIQUE_ENTRIES]
+    lines = [run for index, block in marked if APPLIQUE_ENTRIES[index] != "Applique" for run in block.runs]
+    if lines and all(_is_thin(LineString(run.points)) for run in lines):
+        for index, block in marked:
+            block.applique = index
 
 
 class _StepReader:
@@ -235,8 +289,9 @@ def _pes_threads(content: bytes) -> List[Tuple[str, str]]:
     even with threads which aren't used.  The colors for the machine tell which one is meant.
     """
     indexes = _pec_colors(content) or []
-    palette = _pec_palette()
-    pec = [palette[index % len(palette)] for index in indexes]
+    table = machine_table()
+    threads = [table.get(index % (len(table) + 1)) for index in indexes]
+    pec = [(thread.rgb, thread.name) if thread else ((0, 0, 0), "Unknown") for thread in threads]
     chart = _pes_chart(content)
     colors = pec
     if chart and pec:
@@ -261,19 +316,6 @@ def _match_threads(indexes: Sequence[int], distances: np.ndarray) -> List[int]:
     for step, number in order:
         matches.setdefault(indexes[step], number)
     return [matches[index] for index in indexes]
-
-
-@lru_cache(maxsize=1)
-def _pec_palette() -> List[Tuple[RGB, str]]:
-    names = {62: "Applique material", 63: "Applique position", 64: "Applique"}
-    palette: List[Tuple[RGB, str]] = []
-    for index, thread in enumerate(get_thread_set()):
-        if thread is None:
-            palette.append(((0, 0, 0), "Unknown"))
-        else:
-            color = (thread.get_red(), thread.get_green(), thread.get_blue())
-            palette.append(CORRECTED.get(index, (color, names.get(index, thread.description))))
-    return palette
 
 
 def _pes_chart(content: bytes) -> List[Tuple[RGB, str]]:

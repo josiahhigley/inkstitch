@@ -14,7 +14,7 @@ import logging
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import inkex
 import numpy as np
@@ -39,6 +39,7 @@ from . import lettering
 from .artwork import ArtShape, Artwork
 from .designs import Design, load_design
 from .fabrics import Fabric, get_fabric
+from .machine import APPLIQUE_TAG
 from .model import Item, Project, picture_settings, text_settings
 
 logger = logging.getLogger(__name__)
@@ -70,8 +71,12 @@ class Unit:
     groups: List[StitchGroup] = field(default_factory=list)
     # elements which have to be stitched to get the groups
     nodes: List[inkex.BaseElement] = field(default_factory=list)
-    # the machine has to stop after this unit
+    # The machine has to stop after this unit, before the next one of the same item: this is a step of an applique.
     stop: bool = False
+    # what the machine shows for this step instead of a thread, see APPLIQUE_ENTRIES
+    applique: int = 0
+    # the user has chosen the thread
+    chosen: bool = False
 
 
 @dataclass
@@ -99,6 +104,8 @@ class Stitched:
     project: Project
     plan: Optional[StitchPlan] = None
     items: Dict[str, StitchedItem] = field(default_factory=dict)
+    # everything in stitching order, see arrange
+    units: List[Unit] = field(default_factory=list)
 
 
 # Turns the picture of an item into artwork.  It is passed in, because it needs the uploaded files.
@@ -117,22 +124,16 @@ class Engine:
 
     def stitch(self, project: Project) -> Stitched:
         result = Stitched(project)
-        units: List[Unit] = []
         for item in project.items:
             if not item.hidden:
-                stitched_item = self.stitch_item(item, get_fabric(project.fabric))
-                result.items[item.id] = stitched_item
-                units += _place(stitched_item, item)
-
-        _share_threads(units, SHARE_DISTANCES.get(project.share_threads, 0.0))
-        units = _in_stitching_order(units, project.sort_colors)
+                result.items[item.id] = self.stitch_item(item, get_fabric(project.fabric))
+        result.units = arrange(project, result.items)
         groups: List[StitchGroup] = []
-        for unit in units:
-            for group in unit.groups:
-                group.color = Color(unit.color)
-            if groups and unit.groups and groups[-1].color == unit.groups[0].color:
-                _trim_if_far(groups[-1], unit.groups[0])
-            groups += unit.groups
+        for unit in result.units:
+            unit_groups = _placed_groups(unit)
+            if groups and groups[-1].color == unit_groups[0].color:
+                _trim_if_far(groups[-1], unit_groups[0])
+            groups += unit_groups
         if groups:
             result.plan = stitch_groups_to_stitch_plan(groups, collapse_len=TRIM_DISTANCE_MM, min_stitch_len=0.1)
         return result
@@ -165,7 +166,6 @@ class Engine:
                 unit.nodes = []
             if unit.groups:
                 last_group = unit.groups[-1]
-                last_group.stop_after = unit.stop
         result.units = [unit for unit in result.units if unit.groups]
         forget_elements()
         return result
@@ -208,30 +208,54 @@ def _new_group(transform: inkex.Transform) -> inkex.Group:
     return group
 
 
+def arrange(project: Project, items: Mapping[str, StitchedItem]) -> List[Unit]:
+    """The units of all items at their places, with their threads and in stitching order."""
+    units = [unit for item in project.items if item.id in items for unit in _place(items[item.id], item)]
+    _share_threads(units, SHARE_DISTANCES.get(project.share_threads, 0.0))
+    units = _in_stitching_order(_fabric_first(units), project.sort_colors)
+    _find_stops(units)
+    return units
+
+
+def count_thread_changes(units: Sequence[Unit]) -> int:
+    return sum(unit.stop or unit.color != next_unit.color for unit, next_unit in zip(units, units[1:]))
+
+
 def _place(stitched_item: StitchedItem, item: Item) -> List[Unit]:
-    """Copies of the units at the position and in the threads of the item."""
-    offset = Point(item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)
+    """The units at the position and in the threads of the item.  Their groups are still in the center of the hoop."""
     units = []
     for unit in stitched_item.units:
-        color = item.colors.get(unit.source_color, unit.color)
-        if color is None:
-            continue
-        groups = []
-        for group in unit.groups:
-            group_copy = copy(group)
-            group_copy.stitches = [stitch.offset(offset) for stitch in group.stitches]
-            group_copy.add_tag(ITEM_TAG + item.id)
-            groups.append(group_copy)
-        units.append(replace(unit, item=item, color=color.lower(), groups=groups,
-                             geometry=translate(unit.geometry, offset.x, offset.y)))
+        source = unit.source_color
+        if source == lettering.FRAME_COLOR and source not in item.colors and item.colors.get(lettering.TEXT_COLOR):
+            # a frame has the thread of the letters until it gets its own
+            source = lettering.TEXT_COLOR
+        chosen = source in item.colors
+        color = item.colors[source] if chosen else unit.color
+        if color is not None:
+            units.append(replace(unit, item=item, color=color.lower(), chosen=chosen, applique=0 if chosen else unit.applique,
+                                 geometry=translate(unit.geometry, item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)))
     return units
+
+
+def _placed_groups(unit: Unit) -> List[StitchGroup]:
+    offset = Point(unit.item.x * PIXELS_PER_MM, unit.item.y * PIXELS_PER_MM)
+    groups = []
+    for group in unit.groups:
+        group_copy = copy(group)
+        group_copy.color = Color(unit.color)
+        group_copy.stitches = [stitch.offset(offset) for stitch in group.stitches]
+        group_copy.add_tag(ITEM_TAG + unit.item.id)
+        if unit.applique:
+            group_copy.add_tag(f"{APPLIQUE_TAG}{unit.applique}")
+        groups.append(group_copy)
+    groups[-1].stop_after = unit.stop
+    return groups
 
 
 # --------------------------------------------------------------------------------------------------- items to units
 
 def _design_units(item: Item, design: Design, placement: inkex.Transform) -> List[Unit]:
     matrix = np.array(placement.matrix)
-    has_stops = any(block.stop for block in design.blocks)
     units = []
     for block in design.blocks:
         groups = []
@@ -243,18 +267,16 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
         lines = MultiLineString([[tuple(point) for point in group.stitches] for group in groups])
         # the area between the stitches is covered too
         geometry = lines.buffer(0.4 * PIXELS_PER_MM, quad_segs=1).simplify(0.1 * PIXELS_PER_MM)
-        if has_stops:
-            # An applique: a piece of fabric will cover everything inside of the lines
+        if design.applique:
+            # a piece of fabric will cover everything inside of the lines
             geometry = geometry.convex_hull
-        units.append(Unit(item, block.color, block.color, geometry, groups=groups, stop=block.stop))
+        units.append(Unit(item, block.color, block.color, geometry, groups=groups, stop=design.applique and block is not design.blocks[-1],
+                          applique=block.applique))
     return units
 
 
 def _text_units(item: Item, text: lettering.StitchedText) -> List[Unit]:
-    # a frame has the thread of the letters until it gets its own
-    letters = item.colors.get(lettering.TEXT_COLOR)
-    return [Unit(item, layer.color, letters if letters and layer.color == lettering.FRAME_COLOR else layer.thread, layer.shape, layer.groups)
-            for layer in text.layers]
+    return [Unit(item, layer.color, layer.thread, layer.shape, layer.groups) for layer in text.layers]
 
 
 def _shape_unit(item: Item, shape: ArtShape, group: inkex.Group, fabric: Fabric, angles: Dict[str, float]) -> Unit:
@@ -338,14 +360,25 @@ def rgb(color: str) -> Tuple[int, int, int]:
 
 def _share_threads(units: List[Unit], max_distance: float) -> None:
     """Use one thread for the similar reds of different designs.  Colors the user has chosen stay as they are."""
+    units = [unit for unit in units if not unit.applique]
     if max_distance <= 0:
         return
     replacements = shared_threads(((rgb(unit.color), unit.item.id) for unit in units), max_distance)
     for unit in units:
-        if unit.source_color not in unit.item.colors:
-            replacement = replacements.get(rgb(unit.color))
-            if replacement:
-                unit.color = "#%02x%02x%02x" % replacement
+        replacement = replacements.get(rgb(unit.color))
+        if replacement and not unit.chosen:
+            unit.color = "#%02x%02x%02x" % replacement
+
+
+def _fabric_first(units: List[Unit]) -> List[Unit]:
+    """What is stitched inside of an applique before it is made disappears below the piece of fabric.  So it comes after the applique,
+    even if it is further down in the project."""
+    for item_id in dict.fromkeys(unit.item.id for unit in units if unit.stop):
+        steps = [index for index, unit in enumerate(units) if unit.item.id == item_id]
+        hidden = [index for index in range(steps[0]) if any(units[step].geometry.contains(units[index].geometry) for step in steps)]
+        order = [index for index in range(steps[-1] + 1) if index not in hidden] + hidden
+        units = [units[index] for index in order] + units[steps[-1] + 1:]
+    return units
 
 
 def _in_stitching_order(units: List[Unit], sort_colors: bool) -> List[Unit]:
@@ -359,6 +392,18 @@ def _in_stitching_order(units: List[Unit], sort_colors: bool) -> List[Unit]:
     return [units[index] for index in order]
 
 
+def _find_stops(units: List[Unit]) -> None:
+    """The machine stops for another thread anyway.  Between steps of an applique with the same thread it has to be told."""
+    for index, unit in enumerate(units):
+        following = units[index + 1:]
+        if unit.stop:
+            next_step = next((number for number, other in enumerate(following) if other.item is unit.item), None)
+            unit.stop = next_step is not None and all(other.color == unit.color for other in following[:next_step + 1])
+        if following and (unit.applique or following[0].applique):
+            # the machine shows it as a step of its own
+            unit.stop = True
+
+
 def _must_follow(units: List[Unit]) -> List[Set[int]]:
     """For each unit the units which have to be stitched before, because it lies on top of them."""
     must_follow: List[Set[int]] = [set() for _unit in units]
@@ -369,15 +414,12 @@ def _must_follow(units: List[Unit]) -> List[Set[int]]:
             if other < index and dwithin(unit.geometry, units[other].geometry, tolerance):
                 must_follow[index].add(int(other))
 
-    # A stop is a step of an applique: what comes before and after has to stay there
+    # The steps of an applique stay in their order
     for index, unit in enumerate(units):
         if unit.stop:
-            for other, other_unit in enumerate(units):
-                if other_unit.item is unit.item:
-                    if other < index:
-                        must_follow[index].add(other)
-                    elif other > index:
-                        must_follow[other].add(index)
+            for later in range(index + 1, len(units)):
+                if units[later].item is unit.item:
+                    must_follow[later].add(index)
     return must_follow
 
 

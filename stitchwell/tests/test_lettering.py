@@ -223,6 +223,11 @@ class FabricTest(TestCase):
         self.assertEqual(18, smallest("cotton", text="ESM", monogram="classic"))
         self.assertEqual(CIRCLE_FONT.min, smallest("cotton", text="ESM", monogram="circle"))
 
+    def test_big_letters_are_readable_on_every_fabric(self) -> None:
+        for font in ("animals", "cherryforinkstitch", "emilio_20", "chopin"):
+            info = lettering.get_font(font)
+            self.assertEqual(max(info.min, 30), lettering.smallest_height(TextSettings(text="Em", font=font), get_fabric("towel")))
+
     def test_long_stitches_are_split(self) -> None:
         for fabric in ("cotton", "baby"):
             text = stitched("H", font=BLOCK, fabric=fabric, height=60)

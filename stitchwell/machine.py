@@ -17,7 +17,7 @@ to the same color.
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from io import BytesIO
 from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -25,7 +25,7 @@ from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 import pystitch
-from lib.stitch_plan import StitchPlan
+from lib.stitch_plan import Stitch, StitchPlan
 from lib.svg import PIXELS_PER_MM
 from lib.threads.similar import color_distance
 from pystitch import PesWriter
@@ -64,9 +64,15 @@ BOBBIN_M = 91.4
 # how the machine gets to the next place: just move, or cut the thread before
 JUMP, TRIM = 0x9000, 0xa000
 
+# A color only gets another thread than the closest one if that looks nearly as much like it (CIEDE2000)
+NEARLY_AS_CLOSE = 4.0
+
 # https://github.com/frno7/libpes/wiki/PEC-thread-palette
 CORRECTED: Dict[int, Tuple[RGB, str]] = {38: ((19, 74, 118), "Peacock Blue"), 42: ((254, 227, 197), "Linen")}
-APPLIQUE_ENTRIES = (62, 63, 64)
+# What the machine shows for the steps of an applique instead of a thread
+APPLIQUE_ENTRIES: Dict[int, str] = {62: "Applique material", 63: "Applique position", 64: "Applique"}
+# In a plan the stitches of such a step have a tag with its entry
+APPLIQUE_TAG = "applique:"
 # the numbers on the spools of Brother's embroidery thread, from the first entry of the table to the last
 SPOOL_NUMBERS = ("007 405 534 070 800 337 620 810 612 502 214 208 205 513 328 005 330 010 704 900 406 869 707 058 086 323 079 030 001 613 542 "
                  "019 126 812 348 339 509 415 817 399 517 307 085 808 804 607 843 807 333 519 107 209 017 507 614 515 124 206 420 202 027").split()
@@ -87,34 +93,40 @@ class MachineThread:
 
 
 @lru_cache(maxsize=1)
-def machine_threads() -> Tuple[MachineThread, ...]:
-    threads = []
+def machine_table() -> Dict[int, MachineThread]:
+    """Everything the machine can show for a block: threads and the steps of an applique."""
+    table = {}
     for index, thread in enumerate(get_thread_set()):
-        if thread is None or index in APPLIQUE_ENTRIES:
-            continue
-        rgb = (thread.get_red(), thread.get_green(), thread.get_blue())
-        name = thread.description
-        if index in CORRECTED:
-            rgb, name = CORRECTED[index]
-        threads.append(MachineThread(index, name, rgb, SPOOL_NUMBERS[index - 1]))
-    return tuple(threads)
+        if thread is not None:
+            rgb = (thread.get_red(), thread.get_green(), thread.get_blue())
+            rgb, name = CORRECTED.get(index, (rgb, APPLIQUE_ENTRIES.get(index, thread.description)))
+            table[index] = MachineThread(index, name, rgb, "" if index in APPLIQUE_ENTRIES else SPOOL_NUMBERS[index - 1])
+    return table
+
+
+@lru_cache(maxsize=1)
+def machine_threads() -> Tuple[MachineThread, ...]:
+    return tuple(thread for index, thread in machine_table().items() if index not in APPLIQUE_ENTRIES)
 
 
 def assign_machine_threads(colors: Sequence[RGB]) -> Dict[RGB, MachineThread]:
-    """Find the best entry for each color.  Different colors get different entries, so the steps can be told apart."""
+    """Find the best entry for each color.
+
+    Different colors get different entries, so the steps can be told apart, but never a wrong name: two whites are both white.
+    """
     unique = list(dict.fromkeys(colors))
     pairs = sorted(((color_distance(color, thread.rgb), order, thread.index, color, thread)
                     for order, color in enumerate(unique) for thread in machine_threads()), key=lambda pair: pair[:3])
+    closest: Dict[RGB, Tuple[float, MachineThread]] = {}
+    for distance, _order, _index, color, thread in pairs:
+        closest.setdefault(color, (distance, thread))
     result: Dict[RGB, MachineThread] = {}
     used = set()
-    for _distance, _order, index, color, thread in pairs:
-        if color not in result and index not in used:
+    for distance, _order, index, color, thread in pairs:
+        if color not in result and index not in used and distance <= closest[color][0] + NEARLY_AS_CLOSE:
             result[color] = thread
             used.add(index)
-    for _distance, _order, _index, color, thread in pairs:
-        # more colors than the machine has threads
-        result.setdefault(color, thread)
-    return result
+    return {color: result.get(color, closest[color][1]) for color in unique}
 
 
 @dataclass
@@ -141,6 +153,8 @@ class MachineBlock:
     runs: List[MachineRun] = field(default_factory=list)
     # the next block has the same thread
     stop: bool = False
+    # the entry of this step of an applique, see APPLIQUE_ENTRIES.  0: stitched with a thread like everything else
+    applique: int = 0
 
     @property
     def stitches(self) -> int:
@@ -167,6 +181,9 @@ def machine_blocks(plan: Optional[StitchPlan], tag: str = "") -> List[MachineBlo
 
     tag: stitches belong to what follows this text in one of their tags
     """
+    def tagged(stitch: Stitch, start: str) -> str:
+        return next((text[len(start):] for text in stitch.tags if text.startswith(start)), "")
+
     blocks: List[MachineBlock] = []
     for color_block in plan or []:
         color = color_block.color.to_hex_str().lower()
@@ -181,8 +198,10 @@ def machine_blocks(plan: Optional[StitchPlan], tag: str = "") -> List[MachineBlo
                     blocks[-1].stop = True
                     blocks.append(MachineBlock(color))
             else:
+                if not positions:
+                    blocks[-1].applique = int(tagged(stitch, APPLIQUE_TAG) or 0)
                 positions.append((stitch.x, stitch.y))
-                owners.append(next((text[len(tag):] for text in stitch.tags if text.startswith(tag)), "") if tag else "")
+                owners.append(tagged(stitch, tag) if tag else "")
         _finish_run(blocks[-1], positions, owners)
     blocks = [block for block in blocks if block.runs]
     for block, next_block in zip(blocks, blocks[1:] + [MachineBlock("")]):
@@ -246,8 +265,14 @@ def bounds(blocks: Sequence[MachineBlock]) -> Tuple[int, int, int, int]:
 
 def turned(blocks: Sequence[MachineBlock]) -> List[MachineBlock]:
     """The same design turned by 90 degrees to the right."""
-    return [MachineBlock(block.color, [MachineRun(np.stack([-run.points[:, 1], run.points[:, 0]], axis=1), run.owners) for run in block.runs],
-                         block.stop) for block in blocks]
+    return [replace(block, runs=[MachineRun(np.stack([-run.points[:, 1], run.points[:, 0]], axis=1), run.owners) for run in block.runs])
+            for block in blocks]
+
+
+def block_threads(blocks: Sequence[MachineBlock]) -> List[MachineThread]:
+    """What the machine shows for each block."""
+    assigned = assign_machine_threads([rgb(block.color) for block in blocks if not block.applique])
+    return [machine_table()[block.applique] if block.applique else assigned[rgb(block.color)] for block in blocks]
 
 
 # --------------------------------------------------------------------------------------------------------- the file
@@ -296,10 +321,8 @@ def pes_bytes(blocks: Sequence[MachineBlock], name: str = "") -> bytes:
 
 def _pattern(blocks: Sequence[MachineBlock]) -> pystitch.EmbPattern:
     pattern = pystitch.EmbPattern()
-    machine_names = assign_machine_threads([rgb(block.color) for block in blocks])
     position = [0, 0]
-    for index, block in enumerate(blocks):
-        thread = machine_names[rgb(block.color)]
+    for index, (block, thread) in enumerate(zip(blocks, block_threads(blocks))):
         pattern.add_thread({"color": block.color, "name": thread.name, "catalog": str(thread.index), "brand": "Brother"})
         if index:
             pattern.add_stitch_absolute(pystitch.COLOR_CHANGE, *position)
@@ -313,8 +336,7 @@ def _pattern(blocks: Sequence[MachineBlock]) -> pystitch.EmbPattern:
 
 
 def _write_pec(file: BinaryIO, blocks: Sequence[MachineBlock], name: str) -> List[int]:
-    assigned = assign_machine_threads([rgb(block.color) for block in blocks])
-    indexes = [assigned[rgb(block.color)].index for block in blocks]
+    indexes = [thread.index for thread in block_threads(blocks)]
     file.write(b"LA:" + file_name(name)[:16].ljust(16).encode() + b"\r" + b" " * 11 + b"\xff\xff\x00")
     file.write(bytes([ICON_SIZE[0] // 8, ICON_SIZE[1]]))
     file.write(b"    d \x00 \x00   " + bytes([len(indexes) - 1] + indexes))
