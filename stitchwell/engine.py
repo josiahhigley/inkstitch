@@ -28,6 +28,7 @@ from lib.svg.tags import INKSTITCH_ATTRIBS
 from lib.threads.similar import CLOSE_COLORS, SIMILAR_COLORS, shared_threads
 from lib.update import INKSTITCH_SVG_VERSION
 from lib.utils import Point
+from lib.utils.cache import forget_elements
 from lib.utils.threading import ExitThread
 from shapely import STRtree, box, dwithin, make_valid
 from shapely.affinity import affine_transform, translate
@@ -166,6 +167,7 @@ class Engine:
                 last_group = unit.groups[-1]
                 last_group.stop_after = unit.stop
         result.units = [unit for unit in result.units if unit.groups]
+        forget_elements()
         return result
 
     def _stitch_design(self, item: Item, _fabric: Fabric, result: StitchedItem) -> None:
