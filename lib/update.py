@@ -7,7 +7,6 @@ from inkex import addNS, errormsg
 
 from .commands import add_commands, ensure_symbol
 from .elements import EmbroideryElement, Stroke
-from .gui.request_update_svg_version import RequestUpdate
 from .i18n import _
 from .metadata import InkStitchMetadata
 from .svg import PIXELS_PER_MM
@@ -75,6 +74,8 @@ def automatic_version_update(document, file_version, INKSTITCH_SVG_VERSION, warn
     # make sure the user really wants to update
     if file_version == 0:
         if warn_unversioned:
+            # imported here because the stitch engine has to work without the GUI toolkit
+            from .gui.request_update_svg_version import RequestUpdate
             do_update = RequestUpdate()
             if do_update.cancelled is True:
                 return

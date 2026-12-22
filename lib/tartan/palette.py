@@ -7,14 +7,31 @@
 import re
 from typing import TYPE_CHECKING, List, cast
 
-import wx
 from inkex import Color, ColorError
 
 from ..threads import ThreadColor, ThreadPalette
 from .colors import string_to_color
 
+# The stitch engine has to work without the GUI toolkit, so wx is only imported where it is needed.
 if TYPE_CHECKING:
+    import wx
+
     from ..gui.tartan.stripe_panel import StripePanel
+
+
+class _NoGuiError(Exception):
+    pass
+
+
+def _color_to_html(color: str) -> str:
+    try:
+        import wx
+    except ImportError as error:
+        raise _NoGuiError() from error
+    try:
+        return wx.Colour(color).GetAsString(wx.C2S_HTML_SYNTAX)  # type: ignore[attr-defined]
+    except wx.PyNoAppError as error:  # type: ignore[attr-defined]
+        raise _NoGuiError() from error
 
 
 class Palette:
@@ -47,7 +64,7 @@ class Palette:
         self.symmetry = symmetry
         self.update_code()
 
-    def update_from_stripe_sizer(self, sizers: List[wx.BoxSizer], symmetry: bool = True, equal_warp_weft: bool = True) -> None:
+    def update_from_stripe_sizer(self, sizers: 'List[wx.BoxSizer]', symmetry: bool = True, equal_warp_weft: bool = True) -> None:
         """
         Update palette code from stripes (customize panel)
 
@@ -55,6 +72,8 @@ class Palette:
         :param symmetry: reflective sett (True) / repeating sett (False)
         :param equal_warp_weft: wether warp and weft are equal or not
         """
+        import wx
+
         self.symmetry = symmetry
         self.equal_warp_weft = equal_warp_weft
 
@@ -184,8 +203,8 @@ class Palette:
                 try:
                     # on macOS we need to run wxpython color method inside the app otherwise
                     # the color picker has issues in some cases to accept our input
-                    color = wx.Colour(color).GetAsString(wx.C2S_HTML_SYNTAX)  # type: ignore[attr-defined]
-                except wx.PyNoAppError:  # type: ignore[attr-defined]
+                    color = _color_to_html(color)
+                except _NoGuiError:
                     # however when we render an embroidery element we do not want to open wx.App
                     try:
                         color = str(Color(color).to_named())

@@ -28,7 +28,7 @@ class InxTest(TestCase):
             if getattr(extension, 'DEVELOPMENT_ONLY', False) or extension in (extensions.Input, extensions.Output):
                 continue
             with self.subTest(extension=extension.__name__):
-                self.assertIn(f"inkstitch_{extension.name()}.inx", inx_files)
+                self.assertIn(f"inkstitch_{extension.name()}.inx", inx_files)  # type: ignore[attr-defined]
 
     def test_menu_entries_start_their_extension(self) -> None:
         for name, inx in self._generate().items():
