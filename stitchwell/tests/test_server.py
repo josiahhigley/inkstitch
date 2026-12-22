@@ -228,9 +228,12 @@ class ContractTest(ServerTest):
     def test_stitch(self) -> None:
         preview = self.ok("POST", "/api/stitch", self.design())
         self.assertEqual(set(preview), {"blocks", "stats", "checks", "items"})
-        self.assertEqual(set(preview["blocks"][0]), {"color", "machine_name", "machine_color", "stop", "trims", "stitches", "runs"})
+        self.assertEqual(set(preview["blocks"][0]), {
+            "color", "machine_name", "machine_color", "stop", "trims", "stitches", "minutes", "thread_length", "runs"})
         self.assertEqual(set(preview["blocks"][0]["runs"][0]), {"item", "points"})
-        self.assertEqual(set(preview["stats"]), {"stitches", "width", "height", "thread_changes", "trims", "minutes", "bounds", "stiffness"})
+        self.assertEqual(set(preview["stats"]), {
+            "stitches", "width", "height", "thread_changes", "trims", "bounds", "stiffness", "minutes", "stitching_minutes", "changing_minutes",
+            "longest_minutes", "thread_length", "bobbin_length", "bobbins"})
         self.assertEqual(set(preview["items"]["item0"]), {"width", "height", "natural_width", "natural_height", "colors", "notes", "errors", "grade",
                                                           "advice", "background_removed"})
         self.assertEqual((preview["stats"]["width"], preview["stats"]["height"], preview["stats"]["thread_changes"]), (60, 80, 1))

@@ -18,7 +18,7 @@ to the same color.
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from io import BytesIO
 from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -49,6 +49,18 @@ MIN_STITCH_UNITS = 3
 # So many stitches at both ends of a run hold the thread
 LOCK_STITCHES = 6
 ICON_SIZE = (48, 38)
+# The machine slows down in curves and wide satin
+AVERAGE_SPEED = 0.8
+SECONDS_PER_TRIM = 8
+# Millimeters of thread for each stitch (through the fabric and back) and for each millimeter of its length (the upper thread
+# is pulled to the back).  With the usual stitches of 3 to 4 mm this gives 5 to 6 m and 2.3 m for 1000 stitches, like the
+# tables of Coats, Madeira and Bernina.
+TOP_THREAD = (0.8, 1.3)
+BOBBIN_THREAD = (0.5, 0.5)
+# what is cut off or hangs loose at both ends together
+THREAD_END_MM = 100
+# Brother's prewound bobbins for the PE900 have 100 yards
+BOBBIN_M = 91.4
 # how the machine gets to the next place: just move, or cut the thread before
 JUMP, TRIM = 0x9000, 0xa000
 
@@ -137,6 +149,17 @@ class MachineBlock:
     @property
     def trims(self) -> int:
         return max(len(self.runs) - 1, 0)
+
+    def minutes(self, speed: float) -> float:
+        """How long the machine works on this at so many stitches per minute."""
+        return self.stitches / (speed * AVERAGE_SPEED) + self.trims * SECONDS_PER_TRIM / 60
+
+    @cached_property
+    def thread_lengths(self) -> Tuple[float, float]:
+        """About how many meters of thread this needs from the spool and from the bobbin."""
+        path = sum(float(np.hypot(*np.diff(run.points, axis=0).T).sum()) for run in self.runs) / UNITS_PER_MM
+        top, bobbin = (self.stitches * per_stitch + path * per_mm for per_stitch, per_mm in (TOP_THREAD, BOBBIN_THREAD))
+        return (top + len(self.runs) * THREAD_END_MM) / 1000, (bobbin + len(self.runs) * THREAD_END_MM) / 1000
 
 
 def machine_blocks(plan: Optional[StitchPlan], tag: str = "") -> List[MachineBlock]:

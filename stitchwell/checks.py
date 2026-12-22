@@ -51,7 +51,16 @@ class Stats:
     height: float = 0.0
     thread_changes: int = 0
     trims: int = 0
+    # From the start to the last stitch: the needle and the trims, and a person who changes the thread
     minutes: int = 0
+    stitching_minutes: float = 0.0
+    changing_minutes: float = 0.0
+    # the longest time the machine works without somebody who changes the thread
+    longest_minutes: float = 0.0
+    # meters, and how much of a full bobbin that is
+    thread_length: float = 0.0
+    bobbin_length: float = 0.0
+    bobbins: float = 0.0
     bounds: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     # how the embroidery will feel: "soft", "medium" or "stiff"
     stiffness: str = "soft"

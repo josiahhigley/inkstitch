@@ -6,6 +6,7 @@
 // The quick review beside the hoop: fabric, size, threads, checks and the summary
 
 import {api} from './api.js';
+import {openDetails} from './details.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
 import {adjustPicture} from './flow.js';
@@ -27,7 +28,7 @@ const FABRIC_COLORS = [
 
 export function Panel() {
   const {editor} = app;
-  const steps = threadSteps(editor, fabricOf(editor.project).speed);
+  const steps = threadSteps(editor);
   const empty = !editor.project.items.length;
   compareChanges(editor);
   return h('aside', {class: 'panel', 'aria-label': 'Quick review', inert: app.player.active},
@@ -349,6 +350,8 @@ function Summary(steps) {
       (problems || warnings) > 0 && h('button', {
         type: 'button', class: classes('summary-checks', problems ? 'error' : 'warning'), onClick: () => document.getElementById('checks').scrollIntoView({behavior: 'smooth', block: 'start'}),
       }, icon(problems ? 'error' : 'warning', 14), problems ? `${problems} to fix` : `${warnings} to check`)),
-    h('dl', null, h('div', null, h('dt', null, 'Stitches'), h('dd', null, number(stats.stitches))), h('div', null, h('dt', null, 'Time'), h('dd', null, `about ${duration(stats.minutes)}`)),
-      h('div', {title: feel.text}, h('dt', null, 'Feel'), h('dd', {class: 'feel'}, h('span', {class: `feel-meter level-${feel.level}`, 'aria-hidden': 'true'}, h('i'), h('i'), h('i')), feel.word))));
+    h('button', {type: 'button', class: 'summary-facts', title: 'Time and thread in detail', 'aria-haspopup': 'dialog', onClick: (event) => openDetails(event.currentTarget)},
+      h('span', null, h('small', null, 'Stitches'), h('b', null, number(stats.stitches))), h('span', null, h('small', null, 'Time'), h('b', null, `about ${duration(stats.minutes)}`)),
+      h('span', {title: feel.text}, h('small', null, 'Feel'), h('b', {class: 'feel'}, h('span', {class: `feel-meter level-${feel.level}`, 'aria-hidden': 'true'}, h('i'), h('i'), h('i')), feel.word)),
+      icon('chevronRight', 16)));
 }

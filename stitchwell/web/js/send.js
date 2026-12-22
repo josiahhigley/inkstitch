@@ -6,13 +6,14 @@
 // From the hoop to the machine: USB stick, this Mac, the phone, and the color sheet on paper
 
 import {api} from './api.js';
+import {bobbinText, finishTime} from './details.js';
 import {classes, h} from './dom.js';
 import {icon} from './icons.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
 import {app, fabricOf, unit} from './state.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
-import {duration, number, plural, sizeText} from './util.js';
+import {duration, plural, sizeText} from './util.js';
 
 const COMPUTER = () => (app.info.platform === 'darwin' ? 'Mac' : 'computer');
 let send = null;
@@ -143,7 +144,7 @@ function SendDialog() {
   return [
     h('div', {class: 'send-picture'}, h(...sessionCanvas(editor, {below: 92})),
       h('div', {class: 'send-facts'}, h('b', null, plural(stats.thread_changes, 'thread change')),
-        h('span', null, `${sizeText(stats.width, stats.height, unit())}, ${number(stats.stitches)} stitches`), h('span', null, `about ${duration(stats.minutes)}, ${project.hoop.name} hoop`))),
+        h('span', null, `${sizeText(stats.width, stats.height, unit())}, ${project.hoop.name} hoop`), h('span', null, `About ${duration(stats.minutes)}, done around ${finishTime(stats.minutes)}`))),
     h('div', {class: 'send-main'}, {choose: ChooseView, done: DoneView, phone: PhoneView}[send.view]()),
   ];
 }
@@ -184,12 +185,12 @@ function AtTheMachine(first) {
   const {editor} = app;
   const fabric = fabricOf(editor.project);
   const [block] = editor.preview.blocks;
-  const changes = editor.preview.stats.thread_changes;
+  const {thread_changes: changes, bobbins} = editor.preview.stats;
   const words = (text) => text[0].toLowerCase() + text.slice(1);
   return h('ol', {class: 'steps'},
     h('li', null, h('p', null, h('b', null, `Hoop it with ${words(fabric.stabilizer)}. `), fabric.topping ? `Put ${words(fabric.topping).replace(' for small letters', '')} on top. ` : '', `Needle: ${fabric.needle}.`)),
     h('li', null, h('p', null, first)),
-    h('li', null, h('p', null, h('b', null, `Start with ${block.machine_name}. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next thread.` : 'It needs only this one thread.')));
+    h('li', null, h('p', null, h('b', null, `Start with ${block.machine_name}. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next thread.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)));
 }
 
 function DoneView() {

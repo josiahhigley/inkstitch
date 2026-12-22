@@ -108,6 +108,14 @@ class FileTest(FolderTest):
         [result] = turned([block("#000000", [(0, -10), (30, 0)])])
         self.assertEqual(result.runs[0].points.tolist(), [[10, 0], [0, 30]])
 
+    def test_thread_lengths(self) -> None:
+        # 1000 stitches of 3.5 mm: the tables of thread makers say 5 to 6 m and 2.3 m
+        stitches = block("#ed171f", [(index * 35, 0) for index in range(1000)])
+        top, bobbin = stitches.thread_lengths
+        self.assertTrue(5 < top < 6, top)
+        self.assertTrue(2.2 < bobbin < 2.5, bobbin)
+        self.assertAlmostEqual(stitches.minutes(650), 1000 / 650 / 0.8)
+
     def test_nothing_to_write(self) -> None:
         with self.assertRaises(ValueError):
             write_pes(str(self.folder / "a.pes"), [])

@@ -65,8 +65,11 @@ SVG files stay SVG for both, without scripts.
 
 ```
 {"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
+             "minutes": 1.2, "thread_length": meters,
              "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
- "stats": {"stitches", "width", "height", "thread_changes", "trims", "minutes", "bounds": [left, top, right, bottom],
+ "stats": {"stitches", "width", "height", "thread_changes", "trims", "bounds": [left, top, right, bottom],
+           "minutes": all together, "stitching_minutes", "changing_minutes", "longest_minutes": of one thread,
+           "thread_length", "bobbin_length": meters, "bobbins": 0.4 of a full one,
            "stiffness": "soft" | "medium" | "stiff"},           how the embroidery will feel on this fabric
  "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
              "fix": null | {"label", "changes": [{"item": id | null, "key": "width" | "settings.height", "value"}]}}],

@@ -8,11 +8,7 @@
 
 import {colorDistance} from './util.js';
 
-// The same numbers as in service.py
-const AVERAGE_SPEED = 0.8;
-const SECONDS_PER_TRIM = 8;
-
-export function threadSteps(session, speed = 600) {
+export function threadSteps(session) {
   const {preview, scene, project} = session;
   if (!preview) return [];
   const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
@@ -27,7 +23,7 @@ export function threadSteps(session, speed = 600) {
     const color = changed.length && changed.every((entry) => entry !== undefined && entry === changed[0]) ? changed[0] : block.color;
     const step = {
       index, block, uses, color, name: block.machine_name, stitches: block.stitches, stop: block.stop,
-      minutes: block.stitches / (speed * AVERAGE_SPEED) + block.trims * SECONDS_PER_TRIM / 60,
+      minutes: block.minutes, length: block.thread_length,
     };
     if (first.has(block.color)) step.sameAs = first.get(block.color);
     else first.set(block.color, index);

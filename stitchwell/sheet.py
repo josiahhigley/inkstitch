@@ -12,13 +12,14 @@ from base64 import b64encode
 from html import escape
 from typing import Any, Dict, List
 
-from .checks import must_be_turned
+from .checks import Stats, must_be_turned
 from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name, machine_threads
 from .service import Result, blocks_to_json
 
 MM_PER_INCH = 25.4
+METERS_PER_YARD = 0.9144
 # There is room for the threads next to a picture which isn't wider than this
 NARROW_MM = 134
 # what fits between the margins of A4 and US Letter
@@ -80,7 +81,7 @@ def color_sheet(result: Result) -> str:
     layout = ("wide" if wide else "") + (" compact" if len(blocks) > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
     threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks))}</ol>"
-    recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric)}</dl>"
+    recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats)}</dl>"
     left, side = ("", threads + recipe) if wide or len(blocks) <= MAX_ROWS_AND_RECIPE else (recipe, threads)
     turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
     changes = f"{stats.thread_changes} thread change{'' if stats.thread_changes == 1 else 's'}"
@@ -113,7 +114,7 @@ def _threads(blocks: List[Dict[str, Any]]) -> List[str]:
     previous: Dict[str, Any] = {}
     for index, block in enumerate(blocks):
         name = block["machine_name"]
-        detail = f"{block['stitches']:,}<span> stitches</span>"
+        detail = f"{block['stitches']:,}<span> stitches, {block['thread_length'] / METERS_PER_YARD:.0f} yd</span>"
         if previous.get("stop"):
             detail = "The machine stops before, the thread stays. " + detail
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
@@ -122,10 +123,16 @@ def _threads(blocks: List[Dict[str, Any]]) -> List[str]:
     return rows
 
 
-def _recipe(fabric: Fabric) -> str:
+def _recipe(fabric: Fabric, stats: Stats) -> str:
     rows = [("Stabilizer", fabric.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", fabric.hooping),
-            ("Speed", f"{fabric.speed} stitches per minute")]
+            ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
     return "".join(f"<dt>{name}</dt><dd>{escape(text)}</dd>" for name, text in rows if text)
+
+
+def _bobbin(bobbins: float) -> str:
+    if bobbins > 0.9:
+        return f"{bobbins:.1f} full ones"
+    return "less than 10% of a full one" if bobbins < 0.1 else f"about {round(bobbins * 20) * 5}% of a full one"
 
 
 def _size(width: float, height: float) -> str:

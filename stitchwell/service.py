@@ -24,17 +24,14 @@ from .artwork import Artwork
 from .designs import DesignError, load_design
 from .engine import ITEM_TAG, Engine, Stitched, StitchedItem, Unit
 from .fabrics import Fabric, get_fabric
-from .machine import UNITS_PER_MM, MachineBlock, assign_machine_threads, bounds, machine_blocks, rgb, turned, write_pes
+from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, assign_machine_threads, bounds, machine_blocks, rgb, turned, write_pes
 from .model import Item, PictureSettings, Project, picture_settings, text_settings
 from .uploads import prepared_picture
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
-# The machine slows down in curves and wide satin
-AVERAGE_SPEED = 0.8
 MINUTES_PER_THREAD_CHANGE = 1.5
-SECONDS_PER_TRIM = 8
 # share of the time for a picture which is needed to find its shapes
 CONVERSION_SHARE = 0.6
 
@@ -134,8 +131,9 @@ class Service:
 
     def preview(self, project: Project) -> Dict[str, Any]:
         result = self.result(project)
+        speed = get_fabric(project.fabric).speed
         return {
-            "blocks": blocks_to_json(result.blocks),
+            "blocks": [{**data, "minutes": round(block.minutes(speed), 2)} for data, block in zip(blocks_to_json(result.blocks), result.blocks)],
             "stats": asdict(result.stats),
             "checks": [asdict(check) for check in result.checks],
             "items": {item_id: {
@@ -465,6 +463,7 @@ def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
         result.append({
             "color": block.color, "machine_name": thread.name, "machine_color": thread.color,
             "stop": block.stop, "trims": block.trims, "stitches": block.stitches,
+            "thread_length": round(block.thread_lengths[0], 1),
             "runs": [{"item": owner or None, "points": (points.ravel() / UNITS_PER_MM).tolist()}
                      for run in block.runs for owner, points in run.pieces()],
         })
@@ -481,7 +480,11 @@ def _stats(blocks: List[MachineBlock], fabric: Fabric) -> checks.Stats:
     stats.width, stats.height = (right - left) / UNITS_PER_MM, (bottom - top) / UNITS_PER_MM
     stats.thread_changes = max(len(blocks) - 1, 0)
     stats.trims = sum(block.trims for block in blocks)
-    stats.minutes = max(1, round(stats.stitches / (fabric.speed * AVERAGE_SPEED) + stats.thread_changes * MINUTES_PER_THREAD_CHANGE
-                                 + stats.trims * SECONDS_PER_TRIM / 60))
+    minutes = [block.minutes(fabric.speed) for block in blocks]
+    stats.stitching_minutes, stats.longest_minutes = round(sum(minutes), 1), round(max(minutes), 1)
+    stats.changing_minutes = stats.thread_changes * MINUTES_PER_THREAD_CHANGE
+    stats.minutes = max(1, round(sum(minutes) + stats.changing_minutes))
+    top, bobbin = (sum(lengths) for lengths in zip(*(block.thread_lengths for block in blocks)))
+    stats.thread_length, stats.bobbin_length, stats.bobbins = round(top, 1), round(bobbin, 1), round(bobbin / BOBBIN_M, 2)
     stats.stiffness = checks.stiffness(blocks, fabric)
     return stats

@@ -11,7 +11,7 @@ import {icon} from './icons.js';
 import {pictureSettings} from './session.js';
 import {app} from './state.js';
 import {Button, Segmented, Slider, Swatch, Switch} from './ui.js';
-import {clamp, copy, round} from './util.js';
+import {clamp, copy, duration, plural, round} from './util.js';
 
 const STYLES = [
   ['filled', 'Filled', 'Areas of thread, best for clip art'],
@@ -96,7 +96,7 @@ export function SetupScreen() {
           h('section', {class: 'panel-section'},
             Slider({label: 'Thread colors', value: settings.color_count, min: 2, max: 12, text: String(settings.color_count), ...slide('color_count')}),
             h('div', {class: 'color-row', 'aria-label': `${colors.length} threads`}, colors.map((color) => Swatch({color, size: 20})),
-              colors.length > 0 && h('span', null, colors.length === 1 ? 'No thread changes' : `${session.preview.stats.thread_changes} thread changes`)),
+              colors.length > 0 && h('span', null, colors.length === 1 ? 'No thread changes' : `${plural(session.preview.stats.thread_changes, 'thread change')}`, `, ${duration(session.preview.stats.minutes)}`)),
             Slider({label: 'Detail', value: settings.detail, min: 0, max: 1, step: 0.1, ends: ['Simple', 'Detailed'], ...slide('detail')})),
           h('section', {class: 'panel-section'},
             Switch({label: 'Leave out the background', checked: removed, onChange: (checked) => set({background: checked ? 'remove' : 'keep'})}),
