@@ -35,7 +35,7 @@ SMALL_SPOT, LARGE_SPOT = 7.0, 45.0
 # lines of the hatching which are closer than this are connected (mm)
 CONNECT_MM = 2.4
 
-# isolated lines are only worth it if they are longer than this (mm)
+# isolated hatching is only worth it if it is longer than this (mm) in a picture of 100 cm²
 SHORTEST = 24.0
 
 
@@ -76,7 +76,7 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
             lines = [Line(maker.to_mm(line * ppm / seen.ppm)) for line in layer.lines] + (outline if layer is rim else [])
             if layer is not layers[-1]:
                 where = cv2.resize(layer.where.astype(np.uint8), (thin.shape[1], thin.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-                _add(result, [chain for chain in connected(lines, CONNECT_MM, where, maker) if size_of(chain) > SHORTEST], layer.color, fabric)
+                _add(result, _without_strays(connected(lines, CONNECT_MM, where, maker), outline, result), layer.color, fabric)
     else:
         filled &= dark
         thin = (thin | edge_of(dark, ppm)) & ~filled
@@ -88,6 +88,13 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     # the lines are on top, with the same thread as the darkest tone
     drawing = connected(lines + ink_lines(thin, dots, seen.flow, maker, 1.2), CONNECT_MM, hidden, maker)
     _add(result, worth_a_cut(drawing, SMALLEST_INK), ink, fabric)
+
+
+def _without_strays(found: List[List[Step]], outline: List[Line], result: Artwork) -> List[List[Step]]:
+    """Lines of the outline always stay: without them an ear is missing."""
+    shortest = SHORTEST * min(1.0, (result.width * result.height / 1e4) ** 0.5)
+    important = {id(line) for line in outline}
+    return [chain for chain in found if size_of(chain) > shortest or any(isinstance(step, tuple) and id(step[0]) in important for step in chain)]
 
 
 def _add(result: Artwork, found: List[List[Step]], color: np.ndarray, fabric: Fabric) -> None:

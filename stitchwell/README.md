@@ -15,7 +15,8 @@ The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES 
 | `fabrics.py` | settings for each fabric |
 | `engine.py` | project → stitches in the order with the fewest thread changes |
 | `machine.py` | thread colors, limits and files of the machine |
-| `checks.py` | the quick review: problems in plain words, with fixes |
+| `checks.py` | the quick review: problems in plain words, with fixes; the stabilizer and the place on the machine |
+| `applique.py` | what has to be done with the fabric when the machine stops |
 | `render.py` | realistic pictures of stitches |
 | `progress.py` | what slow code tells the user meanwhile |
 | `service.py` | everything above as functions which return JSON |
@@ -45,6 +46,7 @@ Programs on the same computer can: they are able to read the token from the page
  "fabrics": [{"id", "name", "stabilizer", "topping", "needle", "hooping", "min_letter_height", "color", ...}],
  "threads": [{"name", "number", "color"}],            the 61 Brother colors
  "picture_extensions": ["jpg", ...], "design_extensions": ["pes", ...],
+ "min_size": 1, "max_size": 400,                      mm, for the width of an item or the height of its letters
  "settings": {...}}                                   free-form JSON the page keeps, PUT /api/settings to save
 ```
 
@@ -67,18 +69,25 @@ SVG files stay SVG for both, without scripts.
 ```
 {"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
              "minutes": 1.2, "thread_length": meters,
+             "hint": "Lay the fabric over this line" | "",      what to do when the machine stops after it, for appliques
              "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
  "stats": {"stitches", "width", "height", "thread_changes", "trims", "bounds": [left, top, right, bottom],
            "minutes": all together, "stitching_minutes", "changing_minutes", "longest_minutes": of one thread,
            "thread_length", "bobbin_length": meters, "bobbins": 0.4 of a full one,
-           "stiffness": "soft" | "medium" | "stiff"},           how the embroidery will feel on this fabric
+           "stiffness": "soft" | "medium" | "stiff",            how the embroidery will feel on this fabric
+           "stabilizer": "Tear-away, medium, two layers",       for this fabric and so many stitches
+           "offset": [right, down] | null},                     mm to move it with the arrows of the machine, which starts in the
+                                                                middle; [0, 0] if it is there, null if there is no room for it
  "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
              "fix": null | {"label", "changes": [{"item": id | null, "key": "width" | "settings.height", "value"}]}}],
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
 ```
 
-An item with an impossible size (less than 1 or more than 400 mm wide, for text the height of its capital letters) only has an error in
+`machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
+The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.
+
+An item with an impossible size (see `min_size` and `max_size`, for text it is the height of its capital letters) only has an error in
 `items`. The other items are stitched, and the project can be saved.
 
 A newer request for the same project cancels the older one, which gets status 409.  What both need, for example the conversion of

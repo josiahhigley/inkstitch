@@ -15,9 +15,9 @@ import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {openSend} from './send.js';
 import {itemName, pictureSettings} from './session.js';
-import {app, fabricOf, setSetting, stabilizerOf, threadOf, unit} from './state.js';
+import {app, fabricOf, setSetting, stabilizerOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
-import {hiddenColors, stiffness, threadSteps, usesOf} from './threads.js';
+import {hiddenColors, isThread, stiffness, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
 import {debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plural, sizeText} from './util.js';
 
@@ -105,8 +105,6 @@ function resizeBy(factor) {
   }
 }
 
-const measure = (items) => (items.length === 1 ? app.editor.scene.box(items[0]) : app.editor.scene.around(items));
-
 // Whether somebody may want this size, or has made a mistake
 function isSensible({width, height}, factor) {
   const {hoop} = app.editor.project;
@@ -118,7 +116,7 @@ function isSensible({width, height}, factor) {
 function resizeTo(side, wanted) {
   const {editor} = app;
   const items = editor.targets;
-  const size = measure(items);
+  const size = editor.scene.size(items);
   if (isSensible(size, wanted / size[side])) {
     dismiss('size');
     resizeBy(wanted / size[side]);
@@ -143,7 +141,7 @@ function SizeSection() {
   const items = editor.targets;
   const shown = unit();
   const heading = editor.selected.length === 1 ? `Size of “${itemName(editor.selected[0])}”` : editor.selected.length ? `Size of ${editor.selected.length} items` : 'Size';
-  const size = measure(items);
+  const size = editor.scene.size(items);
   const single = items.length === 1 ? items[0] : null;
   const field = (label, side, value = size[side]) => Field({
     label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal',
@@ -256,8 +254,8 @@ export function recolor(uses, color) {
 
 function ThreadRow(steps, step, position, selected) {
   const {editor} = app;
-  const name = step.color === step.block.color ? step.name : threadOf(step.color)?.name || step.name;
-  const others = steps.filter((other) => other.color !== step.color && other.sameAs === undefined);
+  const {name} = step;
+  const others = steps.filter((other) => other.color !== step.color && other.sameAs === undefined && isThread(other.name));
   const again = step.sameAs !== undefined && steps.findIndex((other) => other.index === step.sameAs) + 1;
   const dim = selected && !step.uses.some((use) => selected.has(use.item));
   const target = threadDrag?.moved && threadDrag.over === step.index;
@@ -269,11 +267,11 @@ function ThreadRow(steps, step, position, selected) {
     {label: 'Change thread…', action: () => pick(anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`))},
     {label: 'Don’t stitch this color', action: () => recolor(usesOf(steps, step), null)},
     ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
-      label: threadOf(other.color)?.name || other.name, color: other.color, action: () => recolor(usesOf(steps, step), other.color),
+      label: other.name, color: other.color, action: () => recolor(usesOf(steps, step), other.color),
     }))] : []),
   ], name);
   return h('li', {
-    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
+    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', step.hint && 'has-hint', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
     onPointerenter: () => !threadDrag && light(step.index),
     onPointerdown: (event) => {
       if (event.button || event.target.closest('.thread-more')) return;
@@ -283,10 +281,10 @@ function ThreadRow(steps, step, position, selected) {
     onContextmenu: (event) => { event.preventDefault(); menu({x: event.clientX, y: event.clientY}); },
   },
   h('button', {
-    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
+    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
     onFocus: () => light(step.index), onBlur: () => light(-1),
   }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
-  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : again ? `Same thread as ${again}` : step.stop ? 'The machine stops after this' : `${number(step.stitches)} stitches`)),
+  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : `${number(step.stitches)} stitches`))),
   h('span', {class: 'thread-time'}, duration(step.minutes))),
   IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
 }

@@ -15,7 +15,7 @@ import {sessionCanvas} from './snapshot.js';
 import {app, setSetting, threadOf, unit} from './state.js';
 import {ThreadPicker, resetPicker} from './threadpicker.js';
 import {Button, closeDialog, openDialog, openPopover, Segmented, SewingLine, Slider, toast} from './ui.js';
-import {clamp, copy, debounce, inches, inUnit, newId, round, sizeText} from './util.js';
+import {clamp, copy, debounce, inches, inUnit, newId, round, shorten, sizeText} from './util.js';
 
 const STYLE_NAMES = {
   script: 'Script', block: 'Block', bold: 'Bold', serif: 'Serif', fun: 'Fun', small: 'Small', monogram: 'Monogram', outline: 'Outline', kids: 'Kids', classic: 'Classic',
@@ -415,7 +415,7 @@ function usedThreads() {
 function FontList(fonts, settings) {
   const styles = [...new Set(fonts.flatMap((font) => font.styles || []))].filter((style) => style !== 'monogram');
   const chips = [['all', 'All'], ...(fonts.some((font) => font.monogram) ? [['monogram', 'Monogram']] : []), ...styles.map((style) => [style, STYLE_NAMES[style] || style[0].toUpperCase() + style.slice(1)])];
-  const text = (draft.sample.split('\n')[0].trim() || (draft.mode === 'monogram' ? 'ABC' : 'Emma')).slice(0, 18);
+  const text = shorten(draft.sample.split('\n')[0].trim() || (draft.mode === 'monogram' ? 'ABC' : 'Emma'), 18);
   const words = draft.search.trim().toLowerCase();
   const shown = fonts.filter((font) => (draft.filter === 'all' || (draft.filter === 'monogram' ? font.monogram : font.styles?.includes(draft.filter))) && font.name.toLowerCase().includes(words));
   const range = (font) => (unit() === 'mm' ? `${Math.round(font.min)}–${Math.round(font.max)} mm` : `${inches(font.min)}–${inches(font.max)} in`);

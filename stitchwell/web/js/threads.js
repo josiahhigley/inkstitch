@@ -6,13 +6,18 @@
 // What the panel tells about threads: the steps at the machine, which colors of which items they come from, and how stiff
 // the result will be.
 
+import {app, threadOf} from './state.js';
 import {colorDistance} from './util.js';
+
+// The steps of an applique from Brother's software have names of their own, even if something else has the same color,
+// and nobody can look for a thread with such a name
+export const isThread = (name) => app.info.threads.some((thread) => thread.name === name);
+const sameThread = (block, other) => block.color === other.color && block.machine_name === other.machine_name;
 
 export function threadSteps(session) {
   const {preview, scene, project} = session;
   if (!preview) return [];
   const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
-  const first = new Map();
   const steps = preview.blocks.map((block, index) => {
     const uses = [];
     for (const id of new Set(block.runs.map((run) => run.item))) {
@@ -21,13 +26,12 @@ export function threadSteps(session) {
     }
     const changed = uses.map(({item}) => scene.changes?.get(item)?.get(block.color));
     const color = changed.length && changed.every((entry) => entry !== undefined && entry === changed[0]) ? changed[0] : block.color;
-    const step = {
-      index, block, uses, color, name: block.machine_name, stitches: block.stitches, stop: block.stop,
-      minutes: block.minutes, length: block.thread_length,
+    const first = preview.blocks.findIndex((other) => sameThread(other, block));
+    return {
+      index, block, uses, color, hint: block.hint, sameAs: first < index ? first : undefined,
+      name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
+      stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
-    if (first.has(block.color)) step.sameAs = first.get(block.color);
-    else first.set(block.color, index);
-    return step;
   });
   return steps.filter((step) => step.uses.length && step.color !== null);
 }
@@ -39,7 +43,7 @@ export function hiddenColors(project) {
 
 // All places where the thread of a step is used, also in other steps
 export function usesOf(steps, step, only = null) {
-  const uses = steps.filter((other) => other.block.color === step.block.color).flatMap((other) => other.uses);
+  const uses = steps.filter((other) => sameThread(other.block, step.block)).flatMap((other) => other.uses);
   const unique = new Map(uses.map((use) => [`${use.item} ${use.source}`, use]));
   return [...unique.values()].filter((use) => !only || only.has(use.item));
 }

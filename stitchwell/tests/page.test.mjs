@@ -34,6 +34,9 @@ const {Panel} = await load('panel');
 const {openSend} = await load('send');
 const {openLettering} = await load('lettering');
 const {duplicateProject, goHome, openFiles} = await load('flow');
+const {PlayerBar} = await load('canvas');
+const {Player} = await load('player');
+const {api} = await load('api');
 const {StartScreen} = await load('start');
 const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
@@ -42,7 +45,7 @@ const {closeDialog, openDialog} = await load('ui');
 // ------------------------------------------------------------------------------------------------------------ helpers
 
 const FABRICS = [{id: 'cotton', name: 'Cotton (woven)', color: '#e6e2d9', stabilizer: 'Tear-away, medium', topping: '', needle: '75/11 embroidery', hooping: 'Hoop it.', tip: ''},
-  {id: 'tshirt', name: 'T-shirt', color: '#c9ccd1', stabilizer: 'Cut-away, 2 layers', topping: '', needle: '75/11 ballpoint', hooping: 'Hoop it.', tip: ''}];
+  {id: 'tshirt', name: 'T-shirt', color: '#c9ccd1', stabilizer: 'Cut-away, two layers', topping: '', needle: '75/11 ballpoint', hooping: 'Hoop it.', tip: ''}];
 const THREADS = [['Black', '#000000', '900'], ['Red', '#ed171f', '800'], ['Teal Green', '#008777', '534']].map(([name, color, number]) => ({name, color, number}));
 const FONT = {id: 'script', name: 'Script', min: 10, max: 80, size: 20, styles: ['script'], colors: 1};
 
@@ -84,14 +87,14 @@ function info(item, width = 40, height = 20, colors = ['#000000']) {
   return {width, height, natural_width: width, natural_height: height, colors, notes: [], errors: [], center: [0, 0], x: item.x, y: item.y};
 }
 
-function stitchesFor(project, {checks = [], bounds = [-20, -10, 20, 10]} = {}) {
+function stitchesFor(project, {checks = [], bounds = [-20, -10, 20, 10], blocks = [], ...stats} = {}) {
   const [left, top, right, bottom] = bounds;
   return {
     checks, items: Object.fromEntries(project.items.map((item) => [item.id, info(item, right - left, bottom - top)])),
-    blocks: [{color: '#000000', machine_name: 'Black', stitches: 900, minutes: 2, runs: []}],
+    blocks: blocks.length ? blocks : [{color: '#000000', machine_name: 'Black', stitches: 900, minutes: 2, hint: '', runs: []}],
     stats: {
       width: right - left, height: bottom - top, bounds, stitches: 900, thread_changes: 0, minutes: 2, stitching_minutes: 2, changing_minutes: 0, longest_minutes: 2, trims: 0,
-      thread_length: 3, bobbin_length: 1, bobbins: 0.1, stiffness: 'soft',
+      thread_length: 3, bobbin_length: 1, bobbins: 0.1, stiffness: 'soft', stabilizer: 'Tear-away, medium', offset: [0, 0], ...stats,
     },
   };
 }
@@ -125,7 +128,7 @@ beforeEach(() => {
     'POST /api/stitch': (project) => stitchesFor(project),
   };
   Object.assign(app, {
-    info: {fabrics: FABRICS, threads: THREADS, hoops: [], platform: 'darwin'}, settings: {unit: 'in'}, editor: null, setup: null, opening: null, projects: [], deleted: [], fonts: [FONT], toasts: [],
+    info: {fabrics: FABRICS, threads: THREADS, hoops: [], platform: 'darwin', min_size: 1, max_size: 400}, settings: {unit: 'in'}, editor: null, setup: null, opening: null, projects: [], deleted: [], fonts: [FONT], toasts: [],
     player: {active: false}, screen: 'start', stage: {draw: nothing, attach: nothing, setTool: nothing, root: element(), resizeLimits: () => ({low: 0, high: Infinity})}, update: nothing,
   });
 });
@@ -211,6 +214,16 @@ test('a normal size is used', () => {
   assert.deepEqual(app.toasts, []);
 });
 
+test('what lies on its side is as wide as it looks', () => {
+  const editor = open();
+  assert.equal(widthField().props.value, '1.57');
+  editor.turn(editor.project.items, 90);
+  assert.equal(widthField().props.value, '0.79');
+  assert.match(textOf(Panel()), /20 × 40 mm/);
+  typeInto(widthField(), '1');
+  assert.equal(editor.project.items[0].settings.height, 25.4);
+});
+
 test('no size is ever too big for the server', () => {
   const editor = open();
   const [item] = editor.project.items;
@@ -240,14 +253,64 @@ test('the hoop has the same rules as the checks', () => {
 
 // ----------------------------------------------------------------------------------------------------------- stabilizer
 
-test('the panel names as many layers of stabilizer as the check', () => {
-  const stabilizer = (fabric, title) => {
-    open({fabric}, {checks: title ? [{id: 'stabilizer', level: 'tip', title, detail: '', item: null, fix: null}] : []});
-    return textOf(all(Panel(), ({type}) => type === 'dl')).match(/Stabilizer (.*) Needle/)[1];
-  };
-  assert.equal(stabilizer('cotton'), 'Tear-away, medium');
-  assert.equal(stabilizer('cotton', 'Use two layers of stabilizer'), 'Tear-away, medium, two layers');
-  assert.equal(stabilizer('tshirt', 'Use three layers of stabilizer'), 'Cut-away, three layers');
+test('the panel and the steps at the machine name the stabilizer as the server does', async () => {
+  const shown = () => textOf(all(Panel(), ({type}) => type === 'dl')).match(/Stabilizer (.*) Needle/)[1];
+  answers['POST /api/export'] = () => ({file: 'Mia.pes', place: 'Downloads', safe_to_unplug: false, note: ''});
+  const editor = open({}, {stabilizer: 'Tear-away, medium, two layers'});
+  assert.equal(shown(), 'Tear-away, medium, two layers');
+  openSend();
+  click(dialog(), 'Save');
+  await until(() => /At the machine/.test(textOf(dialog())));
+  assert.match(textOf(dialog()), /Hoop it with tear-away, medium, two layers\./);
+  closeDialog();
+  // the stitches for the new fabric are not there yet
+  editor.change('Change fabric', (project) => { project.fabric = 'tshirt'; });
+  assert.equal(shown(), 'Cut-away, two layers');
+});
+
+// ------------------------------------------------------------------------------------------------- steps of an applique
+
+const block = (color, machine_name, item, values = {}) => ({color, machine_name, stitches: 90, minutes: 1, thread_length: 1, stop: false, hint: '', runs: [{item, points: [0, 0, 9, 0, 9, 9]}], ...values});
+
+function openApplique(names) {
+  const item = newItem('design', {name: 'Bear', file: 'bear.pes'});
+  const blocks = [block('#000000', names[0], item.id, {hint: 'Lay the fabric over this line', stop: true}),
+    block('#000000', names[1], item.id, {hint: 'Trim the fabric close to the stitches'}), block('#ed171f', 'Red', item.id), block('#000000', 'Black', item.id)];
+  const project = {...newProject(), items: [item]};
+  const editor = open(project, {blocks, thread_changes: 3});
+  Object.assign(editor.preview.items[item.id], {colors: ['#000000', '#ed171f']});
+  editor.scene.load(editor.preview, project);
+  editor.scene.sync(project);
+  return editor;
+}
+
+const threadRows = () => byClass(Panel(), 'thread-text').map((row) => textOf(row));
+
+test('what has to be done at a stop is more important than which thread it is', () => {
+  openApplique(['Black', 'Black']);
+  assert.deepEqual(threadRows(), ['Black Lay the fabric over this line', 'Black Trim the fabric close to the stitches', 'Red 90 stitches', 'Black Same thread as 1']);
+});
+
+test('the steps of Brother’s software have the names which the machine shows', () => {
+  openApplique(['Applique position', 'Applique']);
+  assert.deepEqual(threadRows(), ['Applique position Lay the fabric over this line', 'Applique Trim the fabric close to the stitches', 'Red 90 stitches', 'Black 90 stitches']);
+  // nobody has a thread which is called “Applique position”
+  click(Panel(), 'More for Red');
+  assert.deepEqual(app.popover.menu.filter((entry) => entry.color).map(({label}) => label), ['Black']);
+  openSend();
+  click(dialog(), 'Show how');
+  assert.match(textOf(dialog()), /The machine calls the first step “Applique position”\. The machine stops 3 times for the next step\./);
+  closeDialog();
+});
+
+test('the steps at the machine say what to do with the fabric', async () => {
+  answers['POST /api/export'] = () => ({file: 'Bear.pes', place: 'Downloads', safe_to_unplug: false, note: ''});
+  openApplique(['Black', 'Black']);
+  openSend();
+  click(dialog(), 'Save');
+  await until(() => /At the machine/.test(textOf(dialog())));
+  assert.match(textOf(dialog()), /Start with Black\. The machine stops 3 times for the next step\./);
+  assert.match(textOf(byClass(dialog(), 'stops')), /^Thread 1 Lay the fabric over this line Thread 2 Trim the fabric close to the stitches$/);
 });
 
 // ---------------------------------------------------------------------------------------------------- send to the machine
@@ -259,6 +322,30 @@ test('warnings are shown before saving, but they do not stop it', () => {
   openSend();
   assert.match(textOf(byClass(dialog(), 'warning')), /35% smaller/);
   assert.ok(!button(dialog(), 'Save').props.disabled);
+});
+
+test('the send dialog tells how to get to the same place in the hoop', async () => {
+  answers['POST /api/export'] = () => ({file: 'Mia.pes', place: 'Downloads', safe_to_unplug: false, note: ''});
+  const fix = {label: 'Center it', changes: []};
+  const said = async (offset, unit) => {
+    app.settings.unit = unit;
+    open({}, {offset, checks: offset?.some(Boolean) ? [{...WARNING, id: 'off-center', title: 'The machine stitches it in the middle', detail: 'Here it is 30 mm above it.', fix}] : []});
+    openSend();
+    const before = textOf(byClass(dialog(), 'warning'));
+    click(dialog(), 'Save');
+    await until(() => /At the machine/.test(textOf(dialog())));
+    const after = textOf(byClass(dialog(), 'steps'));
+    closeDialog();
+    return [before, after];
+  };
+  for (const [offset, unit, words] of [[[-10, -30.4], 'in', '1.2 in up and 0.4 in left'], [[-10, -30.4], 'mm', '30 mm up and 10 mm left'], [[0, 40], 'in', '1.6 in down'], [[12.5, 0], 'mm', '13 mm right']]) {
+    const [before, after] = await said(offset, unit);
+    assert.match(before, new RegExp(`On the machine it starts in the middle Move it ${words} with the arrows on its screen. Center it$`));
+    assert.doesNotMatch(before, /30 mm above/);
+    assert.match(after, new RegExp(`On the machine it starts in the middle. Move it ${words} with the arrows on its screen.`));
+  }
+  assert.match((await said(null, 'in'))[1], /There is no room to move it to the same place as here\. Hoop your fabric so that/);
+  assert.doesNotMatch((await said([0, 0], 'in')).join(), /in the middle/);
 });
 
 test('errors and old stitches stop saving', () => {
@@ -290,6 +377,33 @@ test('the project is called like its text, until it gets a name of its own', () 
   assert.equal(editor.project.name, 'Bib');
 });
 
+test('long names are not cut in the middle of an emoji', () => {
+  const editor = open();
+  const [item] = editor.project.items;
+  const family = '👩‍👩‍👧';
+  editor.rename(item, `${'a'.repeat(79)}👶🏽b`);
+  assert.equal(editor.project.items[0].name, `${'a'.repeat(79)}👶🏽`);
+  editor.editText(item.id, {name: '', settings: {text: `${'a'.repeat(59)}${family}b`, font: 'script', height: 20}});
+  editor.change('Delete', (project) => { Object.assign(project, {items: [], name: 'Untitled'}); });
+  editor.addItems([newItem('text', {settings: {text: `${'a'.repeat(59)}${family}b`}})], 'Add');
+  assert.equal(editor.project.name, `${'a'.repeat(59)}${family}`);
+});
+
+test('the player counts as many stitches as the panel', () => {
+  const editor = openApplique(['Black', 'Black']);
+  editor.preview.stats.stitches = 360;
+  const player = app.player = new Player({...app.stage, coverBottom: nothing}, nothing);
+  player.open(editor);
+  player.pause();
+  // two lines for each thread
+  assert.equal(player.total, 8);
+  assert.match(textOf(PlayerBar()), /Stitch 0 of 360/);
+  player.seek(2);
+  assert.match(textOf(PlayerBar()), /Thread 2 of 4 Stitch 90 of 360/);
+  player.seek(8);
+  assert.match(textOf(PlayerBar()), /Stitch 360 of 360/);
+});
+
 // ---------------------------------------------------------------------------------------------------- names and monograms
 
 test('the threads for the letters and the frame of a monogram have names', async () => {
@@ -310,6 +424,14 @@ test('the threads for the letters and the frame of a monogram have names', async
   assert.deepEqual(await show({'#000000': '#008777', '#000001': '#ed171f'}), ['Letters: Teal Green', 'Frame: Red']);
   // the server must not give the frame the thread of the letters, or it could not be shown in another one
   assert.deepEqual(sent('POST /api/stitch').at(-1).body.items[0].colors, {'#000001': '#000001'});
+});
+
+test('the fonts show the beginning of a text with emoji', async () => {
+  const editor = open();
+  const text = `${'a'.repeat(17)}👶👶`;
+  openLettering({item: {...editor.project.items[0], settings: {text, font: 'script', height: 20}}});
+  const [image] = all(dialog(), ({type}) => type === 'img');
+  assert.equal(image.props['data-source'], api.fontSampleUrl('script', `${'a'.repeat(17)}👶`));
 });
 
 test('a file does not throw away what is typed just now', async () => {

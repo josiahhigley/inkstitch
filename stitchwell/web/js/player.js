@@ -54,6 +54,15 @@ export class Player {
     return index;
   }
 
+  // The number of the stitch, counted like everywhere else.  What is drawn are the lines from one stitch to the next, a few less.
+  get stitch() {
+    const {scene: {blockStarts}, preview: {blocks}} = this.session;
+    const {block} = this;
+    const before = blocks.slice(0, block).reduce((sum, {stitches}) => sum + stitches, 0);
+    const lines = blockStarts[block + 1] - blockStarts[block];
+    return Math.round(before + blocks[block].stitches * (this.position - blockStarts[block]) / Math.max(lines, 1));
+  }
+
   play() {
     if (this.position >= this.total) this.position = 0;
     this.playing = true;

@@ -190,6 +190,10 @@ class ContractTest(ServerTest):
         self.assertEqual((len(info["threads"]), set(info["threads"][0])), (61, {"name", "number", "color"}))
         self.assertLessEqual({"jpg", "png", "heic", "svg"}, set(info["picture_extensions"]))
         self.assertLessEqual({"pes", "dst", "jef", "exp"}, set(info["design_extensions"]))
+        self.assertEqual((info["min_size"], info["max_size"]), (1, 400))
+        # as in the results
+        stabilizers = {fabric["id"]: fabric["stabilizer"] for fabric in info["fabrics"]}
+        self.assertEqual((stabilizers["cotton"], stabilizers["towel"]), ("Tear-away, medium", "Tear-away, medium, two layers"))
         self.ok("PUT", "/api/settings", {"fabric": "towel"})
         self.assertEqual(self.ok("GET", "/api/app")["settings"], {"fabric": "towel"})
 
@@ -229,11 +233,11 @@ class ContractTest(ServerTest):
         preview = self.ok("POST", "/api/stitch", self.design())
         self.assertEqual(set(preview), {"blocks", "stats", "checks", "items"})
         self.assertEqual(set(preview["blocks"][0]), {
-            "color", "machine_name", "machine_color", "stop", "trims", "stitches", "minutes", "thread_length", "runs"})
+            "color", "machine_name", "machine_color", "stop", "trims", "stitches", "minutes", "thread_length", "hint", "runs"})
         self.assertEqual(set(preview["blocks"][0]["runs"][0]), {"item", "points"})
         self.assertEqual(set(preview["stats"]), {
             "stitches", "width", "height", "thread_changes", "trims", "bounds", "stiffness", "minutes", "stitching_minutes", "changing_minutes",
-            "longest_minutes", "thread_length", "bobbin_length", "bobbins"})
+            "longest_minutes", "thread_length", "bobbin_length", "bobbins", "stabilizer", "offset"})
         self.assertEqual(set(preview["items"]["item0"]), {"width", "height", "natural_width", "natural_height", "colors", "notes", "errors", "grade",
                                                           "advice", "background_removed"})
         self.assertEqual((preview["stats"]["width"], preview["stats"]["height"], preview["stats"]["thread_changes"]), (60, 80, 1))

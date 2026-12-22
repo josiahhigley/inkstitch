@@ -30,7 +30,7 @@ STIFF = "This gets a lot of stitches and may feel stiff. Make it smaller, or try
 STIFF_PHOTO = "Covering the whole photo takes a lot of stitches and gets stiff. The style \"Sketch\" is much lighter and often looks better."
 USE_SKETCH = "A photo loses a lot when it is filled with thread. Try the style \"Sketch\", or use a simple drawing instead."
 BUSY = "There is a lot going on in this photo for its size. Crop closer to what matters most, or make it bigger."
-UNCLEAR = "This photo has little light and shadow to draw with. A brighter photo, taken in daylight, will look much better."
+UNCLEAR = "This photo is too dark to show much. A brighter photo, taken in daylight, will look much better."
 SMALL_FACE = "The face is only {:.0f} mm high, too small for eyes and a smile. Crop closer to the face, or make the picture bigger."
 OUTLINE_IS_LITTLE = "Only a few clear lines were found in this photo. The style \"Sketch\" shows more of it."
 
@@ -44,12 +44,16 @@ class Measures:
     colors: float
     # small areas and lines on 100 cm²
     pieces: float
+    # everything which starts somewhere else, large or small, on 100 cm²
+    starts: float
     # an estimate
     stitches: float
     # height of the biggest face in mm, 0: none
     face: float
     # 0...1: how much of the photo is full of small things
     busy: float
+    # 0...100: the brightest places of the picture
+    light: float
 
 
 def measure(picture: Picture, result: Artwork, fabric: Fabric) -> Measures:
@@ -59,13 +63,15 @@ def measure(picture: Picture, result: Artwork, fabric: Fabric) -> Measures:
     details, tones = (_alike(_band(seen[..., 0], where, *sizes), _band(drawn[..., 0], where, *sizes), where) for sizes in ((0.5, 2.0), (1.5, 9.0)))
     soft = [cv2.GaussianBlur(image, (0, 0), 1.0 * PIXELS_PER_MM) for image in (seen, drawn)]
     colors = float(np.linalg.norm((soft[0] - soft[1])[thread], axis=1).mean()) if thread.any() else 100.0
-    pieces = sum(_pieces_of(shape) for shape in result.shapes) / (result.width * result.height) * 1e4
+    per_area = 1e4 / (result.width * result.height)
+    pieces = sum(_pieces_of(shape) for shape in result.shapes) * per_area
+    starts = sum(max(1, _pieces_of(shape)) for shape in result.shapes) * per_area
     stitches = sum(_stitches_of(shape, fabric) for shape in result.shapes)
     texture = np.sqrt(cv2.GaussianBlur(_band(seen[..., 0], where, 0.3, 1.5) ** 2, (0, 0), 2 * PIXELS_PER_MM))
     # an outline leaves most of a face empty
     face = _height_of_face(seen, _hull(thread)) if picture.kind == "photo" else 0.0
     busy = float((texture[where] > 4).mean()) if where.any() else 0.0
-    return Measures(details, tones, colors, pieces, stitches, face, busy)
+    return Measures(details, tones, colors, pieces, starts, stitches, face, busy, float(np.percentile(seen[..., 0], 98)))
 
 
 def _hull(mask: np.ndarray) -> np.ndarray:
@@ -175,6 +181,8 @@ def judge(picture: Picture, result: Artwork, settings: PictureSettings, fabric: 
         problems = _of_photo(found, fabric)
     else:
         problems = _of_sketch(found, settings)
+    if picture.kind == "photo" and found.light < 50:
+        problems.append((1, UNCLEAR))
     # an outline has thread only where things are busy, so this says nothing about it
     if photo.ROUND_FRAME in result.notes and settings.style != "outline" and found.busy > 0.8:
         problems.append((1, BUSY))
@@ -206,9 +214,10 @@ def _of_photo(found: Measures, fabric: Fabric) -> List[Problem]:
 def _of_sketch(found: Measures, settings: PictureSettings) -> List[Problem]:
     if settings.style == "outline":
         # there are no tones, and not everything has an edge
-        problems = [(_level(-found.details, -0.3, -0.15), OUTLINE_IS_LITTLE), (_level(found.pieces, 62, 110), BUSY)]
+        problems = [(_level(-found.details, -0.3, -0.15), OUTLINE_IS_LITTLE), (_level(found.starts, 75, 110), BUSY)]
     else:
         unlike = BUSY if found.busy > 0.6 else UNCLEAR
-        problems = [(_level(-found.details, -0.42, -0.25), unlike), (_level(-found.tones, -0.62, -0.4), unlike), (_level(found.pieces, 66, 85), BUSY)]
+        problems = [(_level(-found.details, -0.42, -0.25), unlike), (_level(-found.tones, -0.62, -0.4), unlike),
+                    (_level(found.starts, 90, 120), BUSY)]
     problems.append((int(12 < found.face < 26), SMALL_FACE.format(found.face)))
     return [problem for problem in problems if problem[0]]

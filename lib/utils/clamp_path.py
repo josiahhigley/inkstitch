@@ -1,3 +1,5 @@
+import numpy as np
+from shapely import get_coordinates
 from shapely.errors import GEOSException
 from shapely.geometry import LineString, MultiPolygon
 from shapely.geometry import Point as ShapelyPoint
@@ -47,7 +49,7 @@ def fix_starting_point(border_pieces):
         # as the starting point of the first segment.  That means it's also
         # the ending point of the last segment.  Reconnecting is super simple:
         return [border_pieces[1],
-                LineString(border_pieces[2].coords[:] + border_pieces[0].coords[1:])]
+                LineString(np.concatenate((get_coordinates(border_pieces[2]), get_coordinates(border_pieces[0])[1:])))]
     else:
         # We probably cut exactly at the starting point.
         return border_pieces
@@ -62,7 +64,7 @@ def adjust_line_end(line, end):
     if line_end.distance(end) < line_start.distance(end):
         return line
     else:
-        return LineString(line.coords[::-1])
+        return line.reverse()
 
 
 def find_border(polygon, point):
@@ -91,13 +93,33 @@ def clamp_fully_external_path(path, polygon):
     return adjust_line_end(shorter, start)
 
 
-def clamp_path_to_polygon(path, polygon, max_stitch_length=0, check_distance=True):
+def prepare_polygon(polygon):
+    """What clamp_path_to_polygon() needs to know about the polygon.  None: this polygon can't be used."""
+
+    # contains() checks can fail without the buffer.
+    try:
+        return polygon.boundary, prep(polygon.buffer(1e-9))
+    except GEOSException:
+        # Buffering seems to fail when coordinate values are very high (shape is way off from the canvas)
+        # However, the output results seem to be better, when we do not try to continue clamping
+        # For an example fle see issue https://github.com/inkstitch/inkstitch/issues/4219
+        return None
+
+
+def clamp_path_to_polygon(path, polygon, max_stitch_length=0, check_distance=True, prepared_polygon=None):
     """Constrain a path to a Polygon.
 
     The path is expected to have at least some part inside the Polygon.
 
     Description: https://gis.stackexchange.com/questions/428848/clamp-linestring-to-polygon
+
+    prepared_polygon: the result of prepare_polygon(polygon), saves time if there are many paths
     """
+
+    prepared_polygon = prepared_polygon or prepare_polygon(polygon)
+    if prepared_polygon is None:
+        return path
+    boundary, buffered_polygon = prepared_polygon
 
     start = path[0]
     end = path[-1]
@@ -105,17 +127,8 @@ def clamp_path_to_polygon(path, polygon, max_stitch_length=0, check_distance=Tru
     # This splits the path at the points where it intersects with the polygon
     # border and returns the pieces in the same order as the original path.
     try:
-        split_path = ensure_geometry_collection(LineString(path).difference(polygon.boundary))
+        split_path = ensure_geometry_collection(LineString(path).difference(boundary))
     except FloatingPointError:
-        return path
-
-    # contains() checks can fail without the buffer.
-    try:
-        buffered_polygon = prep(polygon.buffer(1e-9))
-    except GEOSException:
-        # Buffering seems to fail when coordinate values are very high (shape is way off from the canvas)
-        # However, the output results seem to be better, when we do not try to continue clamping
-        # For an example fle see issue https://github.com/inkstitch/inkstitch/issues/4219
         return path
 
     if len(split_path.geoms) == 1 and buffered_polygon.contains(split_path.geoms[0]):

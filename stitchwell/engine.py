@@ -20,7 +20,7 @@ import inkex
 import numpy as np
 from inkex import Color
 from lib.color_order import color_sorted_order
-from lib.elements import SatinColumn, Stroke, nodes_to_elements
+from lib.elements import nodes_to_elements
 from lib.stitch_plan import StitchPlan, stitch_groups_to_stitch_plan
 from lib.stitch_plan.stitch_group import StitchGroup
 from lib.svg import PIXELS_PER_MM
@@ -30,22 +30,19 @@ from lib.update import INKSTITCH_SVG_VERSION
 from lib.utils import Point
 from lib.utils.cache import forget_elements
 from lib.utils.threading import ExitThread
-from shapely import STRtree, box, dwithin, make_valid
 from shapely.affinity import affine_transform, translate
-from shapely.geometry import MultiLineString, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from . import lettering
 from .artwork import ArtShape, Artwork
 from .designs import Design, load_design
 from .fabrics import Fabric, get_fabric
+from .layers import OVERLAP_MM, shapes_below, with_fewer_thread_changes
 from .machine import APPLIQUE_TAG
 from .model import Item, Project, picture_settings, text_settings
 
 logger = logging.getLogger(__name__)
 
-# Units closer together than this are treated as stitched on top of each other
-OVERLAP_MM = 0.5
 # Cut the thread if it would travel further than this on top of the fabric
 TRIM_DISTANCE_MM = 3.0
 # Every stitch knows its item by a tag
@@ -191,7 +188,7 @@ class Engine:
         result.grade, result.advice = artwork.grade, artwork.advice
         result.background_removed = artwork.background_removed
         angles = picture_settings(item).angles
-        result.units = [_shape_unit(item, shape, group, fabric, angles) for shape in artwork.shapes]
+        result.units = [_shape_unit(item, shape, group, fabric, angles) for shape in with_fewer_thread_changes(artwork.shapes)]
 
 
 def _placement(item: Item) -> inkex.Transform:
@@ -264,9 +261,7 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
             groups.append(StitchGroup(color=Color(block.color), stitches=[Point(x, y) for x, y in points],
                                       trim_after=run.trim))
         groups[-1].trim_after = False
-        lines = MultiLineString([[tuple(point) for point in group.stitches] for group in groups])
-        # the area between the stitches is covered too
-        geometry = lines.buffer(0.4 * PIXELS_PER_MM, quad_segs=1).simplify(0.1 * PIXELS_PER_MM)
+        geometry = affine_transform(block.area, [*matrix[:, :2].ravel(), *matrix[:, 2]])
         if design.applique:
             # a piece of fabric will cover everything inside of the lines
             geometry = geometry.convex_hull
@@ -328,30 +323,6 @@ def _satin_params(fabric: Fabric, params: Mapping[str, object]) -> Dict[str, obj
             'pull_compensation_mm': fabric.pull_compensation}
 
 
-def _set_default(node: inkex.BaseElement, name: str, value: object) -> None:
-    if node.get(INKSTITCH_ATTRIBS[name]) is None:
-        node.set(INKSTITCH_ATTRIBS[name], str(value))
-
-
-def _element_geometry(element) -> BaseGeometry:
-    try:
-        if isinstance(element, SatinColumn):
-            rails = element.line_string_rails
-            return make_valid(Polygon(list(rails[0].coords) + list(reversed(rails[1].coords))))
-        if isinstance(element, Stroke):
-            return element.as_multi_line_string().buffer(max(element.stroke_width, 0.4 * PIXELS_PER_MM) / 2)
-        return element.shape
-    except Exception:
-        # good enough to find out what lies on top of what
-        bounds = element.node.bounding_box(element.node.getparent().composed_transform())
-        return box(bounds.left, bounds.top, bounds.right, bounds.bottom)
-
-
-def _hex(color) -> str:
-    rgb = Color(color or 'black').to('rgb')
-    return "#%02x%02x%02x" % tuple(int(channel) for channel in list(rgb)[:3])
-
-
 # ------------------------------------------------------------------------------------------------- threads and order
 
 def rgb(color: str) -> Tuple[int, int, int]:
@@ -406,14 +377,7 @@ def _find_stops(units: List[Unit]) -> None:
 
 def _must_follow(units: List[Unit]) -> List[Set[int]]:
     """For each unit the units which have to be stitched before, because it lies on top of them."""
-    must_follow: List[Set[int]] = [set() for _unit in units]
-    tolerance = OVERLAP_MM * PIXELS_PER_MM
-    tree = STRtree([unit.geometry for unit in units])
-    for index, unit in enumerate(units):
-        for other in tree.query(unit.geometry, predicate='dwithin', distance=tolerance):
-            if other < index and dwithin(unit.geometry, units[other].geometry, tolerance):
-                must_follow[index].add(int(other))
-
+    must_follow = shapes_below([unit.geometry for unit in units], OVERLAP_MM * PIXELS_PER_MM)
     # The steps of an applique stay in their order
     for index, unit in enumerate(units):
         if unit.stop:

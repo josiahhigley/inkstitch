@@ -41,11 +41,9 @@ export function setSetting(name, value) {
 
 export const unit = () => (app.settings.unit === 'mm' ? 'mm' : 'in');
 export const fabricOf = (project) => app.info.fabrics.find((fabric) => fabric.id === project.fabric) || app.info.fabrics[0];
-// What has to be below the fabric.  Many stitches need more of it than usual, then a check says how much.
-export function stabilizerOf({project, preview}) {
-  const {stabilizer} = fabricOf(project);
-  const layers = preview?.checks.find((check) => check.id === 'stabilizer')?.title.match(/(two|three) layers/);
-  return layers ? `${stabilizer.replace(/, \d layers$/, '')}, ${layers[0]}` : stabilizer;
+// What has to be below the fabric.  Many stitches need more of it than usual, but the stitches may still be those for another fabric.
+export function stabilizerOf({project, preview, scene}) {
+  return (preview && scene.project.fabric === project.fabric && preview.stats.stabilizer) || fabricOf(project).stabilizer;
 }
 
 export const threadOf = (color) => app.info.threads.find((thread) => thread.color.toLowerCase() === color.toLowerCase());

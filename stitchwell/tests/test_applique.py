@@ -1,0 +1,134 @@
+# Authors: see git history
+#
+# Copyright (c) 2026 Authors
+# Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+import hashlib
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from stitchwell.applique import CUT_OUT, PLACE, TRIM, UNKNOWN
+from stitchwell.model import Item, Project
+from stitchwell.service import Service
+
+from .appliques import circle, satin_circle, steps_bytes
+from .helpers import FolderTest, design_bytes
+
+BLACK, BLUE, PINK, GREEN = "#000000", "#0a55a3", "#f64a8a", "#237f3a"
+LINE, SATIN, EYES = circle(35), satin_circle(35), satin_circle(3)
+Steps = List[Tuple[str, List[np.ndarray]]]
+
+
+def zigzag(radius: float, x: float = 0.0) -> np.ndarray:
+    """An open one, which only holds the fabric."""
+    points = circle(radius, stitch=2.0)
+    return points * (1 + np.where(np.arange(len(points)) % 2, 1, -1) * 1.5 / radius)[:, None] + (x, 0)
+
+
+class HintTest(FolderTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.service = Service(str(self.folder))
+
+    def design(self, steps: Steps, indexes: Sequence[int] = (), name: str = "bear", **item: object) -> Item:
+        content = steps_bytes(steps, indexes)
+        # like uploads.py, the same name is always the same file
+        file = f"{hashlib.sha256(content).hexdigest()[:32]}.pes"
+        (self.folder / file).write_bytes(content)
+        return Item(type="design", file=file, name=name, **item)  # type: ignore[arg-type]
+
+    def hints(self, *items: Item) -> List[str]:
+        return [block["hint"] for block in self.service.preview(Project(items=list(items)))["blocks"]]
+
+    def test_steps_with_colors_of_their_own(self) -> None:
+        for hold in (LINE, circle(34), zigzag(35)):
+            bear = self.design([(BLACK, [LINE]), (BLUE, [hold]), (PINK, [SATIN]), (BLACK, [EYES])])
+            self.assertEqual(self.hints(bear), [PLACE, TRIM, "", ""])
+            for changes in ({"width": 60.0}, {"rotation": 30.0, "x": 12.0}, {"mirrored": True}):
+                with self.subTest(changes=changes):
+                    self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (BLUE, [hold]), (PINK, [SATIN])], **changes)), [PLACE, TRIM, ""])
+
+    def test_steps_with_the_same_thread(self) -> None:
+        self.assertEqual(self.hints(self.design([(PINK, [LINE]), (PINK, [LINE]), (PINK, [SATIN])])), [PLACE, TRIM, ""])
+
+    def test_piece_which_is_cut_before(self) -> None:
+        self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (PINK, [SATIN]), (BLUE, [EYES])])), [PLACE, "", ""])
+
+    def test_two_pieces(self) -> None:
+        def ear(line: np.ndarray) -> np.ndarray:
+            return line * 0.4 + (52, 0)
+
+        together = self.design([(BLACK, [LINE, ear(LINE)]), (BLUE, [LINE, ear(LINE)]), (PINK, [SATIN, ear(SATIN)])])
+        self.assertEqual(self.hints(together), [PLACE, TRIM, ""])
+        after = self.design([(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN]), (BLACK, [ear(LINE)]), (BLUE, [ear(LINE)]), (PINK, [ear(SATIN)])])
+        self.assertEqual(self.hints(after), [PLACE, TRIM, "", PLACE, TRIM, ""])
+        # the thread which holds the first piece also shows where the second one goes
+        mixed = self.design([(BLACK, [LINE]), (BLUE, [LINE, ear(LINE)]), (GREEN, [ear(LINE)]), (PINK, [SATIN, ear(SATIN)])])
+        self.assertEqual(self.hints(mixed), [PLACE, UNKNOWN, TRIM, ""])
+
+    def test_many_pieces(self) -> None:
+        # like the letters of a name
+        places = [(x, y) for y in (-40, 0, 40) for x in (-45, -15, 15, 45)]
+        for hold in (circle(12), zigzag(12)):
+            steps = [(color, [line + place for place in places]) for color, line in ((BLACK, circle(12)), (BLUE, hold), (PINK, satin_circle(12)))]
+            self.assertEqual(self.hints(self.design(steps)), [PLACE, TRIM, ""])
+
+    def test_more_lines_than_pieces_of_fabric(self) -> None:
+        lines = [np.stack([np.linspace(-60, 60, 20), np.full(20, y)], axis=1) for y in np.linspace(-80, 80, 400)]
+        started = time.monotonic()
+        self.assertEqual(self.hints(self.design([(BLACK, lines), (BLUE, lines), (PINK, lines)])), ["", "", ""])
+        self.assertLess(time.monotonic() - started, 5)
+        # what comes before is still known
+        bear = [(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN])]
+        self.assertEqual(self.hints(self.design([*bear, (GREEN, lines), (BLACK, lines)]))[:3], [PLACE, TRIM, ""])
+
+    def test_only_what_is_certain(self) -> None:
+        arc = LINE[:44]
+        for name, steps, hints in (
+                ("nothing covers the edge", [(BLACK, [LINE]), (BLUE, [LINE])], [UNKNOWN, ""]),
+                ("two layers", [(BLACK, [LINE]), (BLUE, [LINE]), (GREEN, [LINE]), (PINK, [SATIN])], [PLACE, UNKNOWN, UNKNOWN, ""]),
+                ("open line", [(BLACK, [arc]), (BLUE, [arc]), (PINK, [satin_circle(35)[:272]])], [UNKNOWN, UNKNOWN, ""]),
+                ("a stop for another reason", [(BLACK, [LINE]), (BLACK, [EYES]), (PINK, [SATIN])], [UNKNOWN, "", ""])):
+            with self.subTest(name=name):
+                self.assertEqual(self.hints(self.design(steps)), hints)
+
+    def test_normal_designs_have_no_hint(self) -> None:
+        (self.folder / "rose.pes").write_bytes(design_bytes(60, 60, [BLACK, PINK, BLUE], spacing=0.4))
+        rings = self.design([(BLACK, [satin_circle(20)]), (PINK, [satin_circle(24)]), (BLUE, [circle(30)])], name="rings")
+        for item in (Item(type="design", file="rose.pes"), rings, Item(type="text", settings={"text": "Emma", "height": 20})):
+            self.assertEqual(set(self.hints(item)), {""})
+
+    def test_steps_of_brothers_software(self) -> None:
+        steps = [("#ff9900", [LINE]), ("#fff08d", [LINE]), ("#ffc8c8", [SATIN]), (BLACK, [EYES])]
+        self.assertEqual(self.hints(self.design(steps, [62, 63, 64, 20])), [CUT_OUT, PLACE, "", ""])
+        self.assertEqual(self.hints(self.design(steps[1:], [63, 64, 20])), [PLACE, "", ""])
+        # this could be the line for the piece or for its place
+        self.assertEqual(self.hints(self.design([steps[0], *steps[2:]], [62, 64, 20])), [UNKNOWN, "", ""])
+
+    def test_steps_of_brothers_software_with_other_threads(self) -> None:
+        """The machine shows the thread then, but there is the same to do."""
+        steps = [("#ff9900", [LINE]), ("#fff08d", [LINE]), ("#ffc8c8", [SATIN]), (BLACK, [EYES])]
+        material, place, _satin, _eyes = colors = [color for color, _lines in steps]
+        cases: List[Tuple[Dict[str, Optional[str]], List[str]]] = [
+            ({material: BLUE}, [CUT_OUT, PLACE, "", ""]), ({place: BLUE}, [CUT_OUT, PLACE, "", ""]),
+            ({color: BLUE for color in colors}, [CUT_OUT, PLACE, UNKNOWN, ""]),
+            ({material: None}, [PLACE, "", ""]), ({material: BLUE, place: None}, [UNKNOWN, "", ""])]
+        for chosen, hints in cases:
+            with self.subTest(chosen=chosen):
+                bear = self.design(steps, [62, 63, 64, 20])
+                bear.colors = chosen
+                self.assertEqual(self.hints(bear), hints)
+
+    def test_two_designs(self) -> None:
+        bear = self.design([(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN])], width=50, y=-40)
+        fish = self.design([(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN])], width=50, y=40, name="fish")
+        self.assertEqual(self.hints(bear, fish), [PLACE, TRIM, ""])
+        name = Item(type="text", settings={"text": "Leo", "font": "venezia", "height": 15}, y=30)
+        self.assertEqual(self.hints(bear, name)[:3], [PLACE, TRIM, ""])
+
+    def test_step_which_is_left_out(self) -> None:
+        bear = self.design([(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN])])
+        bear.colors = {BLUE: None}
+        self.assertEqual(self.hints(bear), [PLACE, ""])

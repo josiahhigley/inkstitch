@@ -65,6 +65,10 @@ class Stats:
     bounds: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     # how the embroidery will feel: "soft", "medium" or "stiff"
     stiffness: str = "soft"
+    # what has to be below the fabric
+    stabilizer: str = ""
+    # how far it has to be moved on the machine, see offset_on_machine
+    offset: Optional[List[float]] = field(default_factory=lambda: [0.0, 0.0])
 
 
 # Density is measured in squares with this side length
@@ -87,6 +91,13 @@ SIZE_TOLERANCE_MM = 0.05
 # even if nothing has been moved: some pictures have more background on one side.
 OFF_CENTER_MM = 5.0
 FAR_OFF_CENTER_MM = 10.0
+# Less than 0.05 in, which would be shown as 0.0 in
+TINY_MOVE_MM = 1.3
+# Nobody wants to have the design on its side for a few millimeters more
+WORTH_TURNING = 1.05
+# What fabrics.py says about fabrics which always need more than one layer
+TWO_LAYERS = ", 2 layers"
+LAYERS = {2: "two layers", 3: "three layers"}
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 
@@ -245,8 +256,9 @@ def _hoop_checks(stitched: Stitched, stats: Stats) -> List[Check]:
 
 def _too_large(stitched: Stitched, stats: Stats) -> Check:
     hoop, width, height = stitched.project.hoop, stats.width, stats.height
-    factor = max(min(hoop.width / width, hoop.height / height), min(hoop.width / height, hoop.height / width)) * 0.97
-    fix = _scale_fix(stitched, stats, factor, "Make it fit")
+    upright, sideways = min(hoop.width / width, hoop.height / height), min(hoop.width / height, hoop.height / width)
+    turn = sideways > WORTH_TURNING * upright
+    fix = _scale_fix(stitched, stats, 0.97 * (sideways if turn else upright), "Make it fit", turn)
     return Check("too-large", "error", "Too big for the hoop",
                  f"It is {round(width, 1):g} × {round(height, 1):g} mm, the hoop has {hoop.width:.0f} × {hoop.height:.0f} mm."
                  + ("" if fix else " Make some of it smaller or move it closer together."), fix=fix)
@@ -268,13 +280,35 @@ def _position_checks(stitched: Stitched, stats: Stats) -> List[Check]:
     distance = max(abs(x), abs(y))
     if distance <= (OFF_CENTER_MM if any(item.x or item.y for item in stitched.project.items) else FAR_OFF_CENTER_MM):
         return []
-    distances = [f"{abs(value):.0f} mm {directions[value > 0]}" for value, directions in ((x, ("left of", "right of")), (y, ("above", "below")))
-                 if abs(value) >= 1]
+    distances = [f"{whole_mm(value)} mm {directions[value > 0]}"
+                 for value, directions in zip(stats.offset or (), (("left of", "right of"), ("above", "below"))) if value]
     level = "warning" if distance > FAR_OFF_CENTER_MM else "tip"
     return [Check("off-center", level, "The machine stitches it in the middle of the hoop",
-                  f"Here it is {' and '.join(distances)} the middle, but the machine doesn't know that. "
-                  "Hoop your fabric so that the middle of the hoop is where the middle of the design should be.",
+                  f"Here it is {' and '.join(distances)} the middle, but the machine doesn't know that. Move it there with the arrows on its screen, "
+                  "or hoop your fabric so that the middle of the hoop is where the middle of the design should be.",
                   fix=Fix("Center it", _centered(stitched, stats)))]
+
+
+def whole_mm(value: float) -> int:
+    """Without the direction, and rounded like toFixed(0) on the page: 12.5 is 13"""
+    return int(abs(value) + 0.5)
+
+
+def offset_on_machine(hoop: Hoop, stats: Stats) -> Optional[List[float]]:
+    """How far the design has to be moved with the arrows of the machine until it is at the place it has here: mm to the right and down.
+
+    None: the machine has no room for that, because the hoop is turned there."""
+    x, y = _middle(stats)
+    left, top, right, bottom = stats.bounds
+    if must_be_turned(hoop, stats):
+        # like machine.turned
+        x, y = -y, x
+        left, top, right, bottom = -bottom, left, -top, right
+    if max(abs(x), abs(y)) <= OFF_CENTER_MM:
+        return [0.0, 0.0]
+    if not _is_inside((left, top, right, bottom), hoop):
+        return None
+    return [round(value, 1) if abs(value) >= TINY_MOVE_MM else 0.0 for value in (x, y)]
 
 
 def _centered(stitched: Stitched, stats: Stats) -> List[Dict[str, Any]]:
@@ -290,7 +324,7 @@ def _turned(stitched: Stitched, stats: Stats) -> List[Dict[str, Any]]:
              _change(item, "x", round(y - item.y, 2)), _change(item, "y", round(item.x - x, 2)))]
 
 
-def _scale_fix(stitched: Stitched, stats: Stats, factor: float, label: str) -> Optional[Fix]:
+def _scale_fix(stitched: Stitched, stats: Stats, factor: float, label: str, turn: bool = False) -> Optional[Fix]:
     """Only for a single item: the parts of a bigger design shouldn't change behind the back of the user."""
     items = [item for item in stitched.project.items if not item.hidden]
     if len(items) != 1:
@@ -298,17 +332,32 @@ def _scale_fix(stitched: Stitched, stats: Stats, factor: float, label: str) -> O
     item = items[0]
     key, value = ("settings.height", text_settings(item).height) if item.type == "text" else \
         ("width", item.width or stitched.items[item.id].size[0])
-    x, y = _middle(stats)
-    return Fix(label, [_change(item, key, round(value * factor, 1)), _change(item, "x", round((item.x - x) * factor, 2)),
-                       _change(item, "y", round((item.y - y) * factor, 2))])
+    placed = [change for change in (_turned if turn else _centered)(stitched, stats) if change["item"] == item.id]
+    for change in placed:
+        if change["key"] in ("x", "y"):
+            change["value"] = round(change["value"] * factor, 2)
+    return Fix(label, [_change(item, key, round(value * factor, 1)), *placed])
+
+
+def _layers(fabric: Fabric, stitches: int) -> int:
+    usual = 2 if fabric.stabilizer.endswith(TWO_LAYERS) else 1
+    if stitches <= fabric.many_stitches:
+        return usual
+    return 3 if usual == 2 or stitches > 2.5 * fabric.many_stitches else 2
+
+
+def stabilizer(fabric: Fabric, stitches: int = 0) -> str:
+    """What has to be below the fabric.  Many stitches need more of it than usual."""
+    layers = LAYERS.get(_layers(fabric, stitches))
+    kind = fabric.stabilizer.removesuffix(TWO_LAYERS)
+    return f"{kind}, {layers}" if layers else kind
 
 
 def _stabilizer_checks(stats: Stats, fabric: Fabric) -> List[Check]:
     if stats.stitches <= fabric.many_stitches:
         return []
-    several = "layers" in fabric.stabilizer
     kind = fabric.stabilizer.split(",")[0].lower()
-    more = "three layers" if several or stats.stitches > 2.5 * fabric.many_stitches else "two layers"
+    more = LAYERS[_layers(fabric, stats.stitches)]
     return [Check("stabilizer", "tip", f"Use {more} of stabilizer",
                   f"{stats.stitches:,} stitches pull a lot on this fabric ({fabric.name}). With {more} of {kind} it stays flat.")]
 
@@ -368,9 +417,11 @@ def _stitch_checks(blocks: Sequence[MachineBlock]) -> List[Check]:
 def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
     """Two threads which look the same are one thread change too many."""
     amounts: Dict[str, int] = {}
-    for block in blocks:
+    names: Dict[str, str] = {}
+    for block, thread in zip(blocks, machine.block_threads(blocks)):
         if not block.applique:
             amounts[block.color] = amounts.get(block.color, 0) + block.stitches
+            names[block.color] = thread.name
     chosen = {unit.color for unit in stitched.units if unit.chosen}
     pairs: List[Tuple[float, str, str]] = []
     for first, second in combinations(amounts, 2):
@@ -383,7 +434,7 @@ def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Ch
         colors = _with_one_thread(stitched, {first, second}, keep)
         saved = count_thread_changes(stitched.units) - _thread_changes_with(stitched, colors)
         if saved > 0:
-            name = machine.assign_machine_threads([machine.rgb(keep)])[machine.rgb(keep)].name.lower()
+            name = names[keep].lower()
             less_work = "a thread change" if saved == 1 else f"{saved} thread changes"
             changes = [_change(item, "colors", colors[item.id]) for item in stitched.project.items if item.id in colors]
             return [Check("similar-colors", "tip", "Two threads look almost the same", f"Use one {name} for both and save {less_work}.",

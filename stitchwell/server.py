@@ -27,12 +27,13 @@ from lib.utils.threading import ExitThread
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from . import lettering, native
+from .checks import stabilizer
 from .designs import readable_extensions
 from .fabrics import FABRICS
 from .library import Export, InTrash, Library, LibraryError, NotFound, export, read_project
 from .machine import machine_threads
 from .model import HOOPS
-from .service import Service
+from .service import MAX_SIZE_MM, MIN_SIZE_MM, Service
 from .sheet import color_sheet
 from .uploads import PICTURE_EXTENSIONS, UploadError
 
@@ -222,9 +223,10 @@ def _add_page(app: Flask, server: Backend) -> None:
         return jsonify({
             "name": NAME, "version": VERSION, "platform": sys.platform,
             "hoops": [{"id": hoop.id, "name": hoop.name, "width": hoop.width, "height": hoop.height} for hoop in HOOPS],
-            "fabrics": [fabric.to_dict() for fabric in FABRICS],
+            "fabrics": [{**fabric.to_dict(), "stabilizer": stabilizer(fabric)} for fabric in FABRICS],
             "threads": [{"name": thread.name, "number": thread.number, "color": thread.color} for thread in machine_threads()],
             "picture_extensions": PICTURE_EXTENSIONS, "design_extensions": readable_extensions(),
+            "min_size": MIN_SIZE_MM, "max_size": MAX_SIZE_MM,
             "settings": server.library.settings(),
         })
 

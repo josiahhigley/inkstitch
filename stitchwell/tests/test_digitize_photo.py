@@ -153,6 +153,18 @@ class PhotoTest(TestCase):
         self.assertEqual("poor", artwork.grade)
         self.assertTrue(artwork.advice.endswith("."))
 
+    def test_dark_photo_is_never_good(self) -> None:
+        cv2.imwrite(self.path("dark"), (pet_photo(noise=10)[..., ::-1] * 0.3).astype(np.uint8))
+        self.assertNotEqual("good", self.convert("dark", style="sketch", color_count=3).grade)
+
+    def test_small_sketch_keeps_the_ears(self) -> None:
+        """Short lines are left out, but never a piece of the outline."""
+        artwork = digitize(self.path("pet"), 45, PictureSettings(style="sketch", color_count=3), COTTON)
+        thread = unary_union([shape.geometry for shape in artwork.shapes])
+        scale = artwork.height / (450 - 70)
+        for x in (-95 * scale, 95 * scale):
+            self.assertGreater(thread.intersection(Point(x, -artwork.height / 2 + 3).buffer(4)).area, 1.5)
+
     def test_grade_measures_what_is_lost(self) -> None:
         path = self.path("pet")
         picture = read_picture(path, WIDTH, None)

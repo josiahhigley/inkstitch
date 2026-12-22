@@ -10,9 +10,9 @@ The picture has the real size, so it can be cut out and laid on the fabric to fi
 
 from base64 import b64encode
 from html import escape
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from .checks import Stats, must_be_turned
+from .checks import Stats, must_be_turned, whole_mm
 from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name, machine_threads
@@ -63,8 +63,10 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads small { color: #57534c; font-size: 8pt; line-height: 1.25; display: block; }
 .compact .threads li { padding: 0.5mm 0; }
 .compact .threads .swatch { height: 4.5mm; }
-.compact .threads li div { display: flex; flex: 1; justify-content: space-between; align-items: baseline; gap: 2mm; }
+.compact .threads li div { display: flex; flex: 1; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 2mm; }
 .compact .threads small span { display: none; }
+.threads small.hint { color: #1f1d1a; font-weight: 600; }
+.compact .threads small.hint { flex-basis: 100%; }
 .fabric { display: grid; grid-template-columns: auto 1fr; gap: 0.8mm 3mm; margin: 0; }
 .wide .fabric { grid-template-columns: auto 1fr auto 1fr; }
 .fabric dt { color: #57534c; } .fabric dd { margin: 0; }
@@ -77,12 +79,13 @@ def color_sheet(result: Result) -> str:
     project, stats = result.stitched.project, result.stats
     fabric = get_fabric(project.fabric)
     blocks = blocks_to_json(result.blocks)
+    rows = len(blocks) + sum(1 for hint in result.hints if hint)
     wide = stats.width + 2 * PICTURE_MARGIN_MM > NARROW_MM
-    layout = ("wide" if wide else "") + (" compact" if len(blocks) > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
+    layout = ("wide" if wide else "") + (" compact" if rows > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
-    threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks))}</ol>"
+    threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks, result.hints))}</ol>"
     recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats)}</dl>"
-    left, side = ("", threads + recipe) if wide or len(blocks) <= MAX_ROWS_AND_RECIPE else (recipe, threads)
+    left, side = ("", threads + recipe) if wide or rows <= MAX_ROWS_AND_RECIPE else (recipe, threads)
     turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
     changes = f"{stats.thread_changes} thread change{'' if stats.thread_changes == 1 else 's'}"
     return f"""<!doctype html>
@@ -108,25 +111,41 @@ def _picture(result: Result) -> str:
             f'<img alt="" src="data:image/png;base64,{b64encode(image).decode()}">{marks}</div>')
 
 
-def _threads(blocks: List[Dict[str, Any]]) -> List[str]:
+def _threads(blocks: List[Dict[str, Any]], hints: List[str]) -> List[str]:
     numbers = {thread.name: thread.number for thread in machine_threads()}
     rows = []
     previous: Dict[str, Any] = {}
-    for index, block in enumerate(blocks):
+    for index, (block, hint) in enumerate(zip(blocks, hints)):
         name = block["machine_name"]
-        detail = f"{block['stitches']:,}<span> stitches, {block['thread_length'] / METERS_PER_YARD:.0f} yd</span>"
+        detail = f"{block['stitches']:,}<span> stitches, {_yards(block['thread_length'])}</span>"
         if previous.get("stop"):
-            detail = "The machine stops before, the thread stays. " + detail
+            detail = "<span>Same thread. </span>" + detail
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
-                    f'<div><b>{escape(name)} {numbers.get(name, "")}</b><small>{detail}</small></div></li>')
+                    f'<div><b>{escape(name)} {numbers.get(name, "")}</b><small>{detail}</small>'
+                    + (f'<small class="hint">{hint}</small>' if hint else "") + '</div></li>')
         previous = block
     return rows
 
 
 def _recipe(fabric: Fabric, stats: Stats) -> str:
-    rows = [("Stabilizer", fabric.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", fabric.hooping),
-            ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
+    rows = [("Stabilizer", stats.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", fabric.hooping),
+            ("Position", _position(stats.offset)), ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
     return "".join(f"<dt>{name}</dt><dd>{escape(text)}</dd>" for name, text in rows if text)
+
+
+def _position(offset: Optional[List[float]]) -> str:
+    """The same words as in positionText in send.js"""
+    if offset is None:
+        return ("It starts in the middle, and there is no room to move it. "
+                "Hoop the fabric so that the middle of the design is in the middle of the hoop.")
+    moves = [f"{whole_mm(value)} mm ({abs(value) / MM_PER_INCH:.1f} in) {words[value > 0]}"
+             for value, words in ((offset[1], ("up", "down")), (offset[0], ("left", "right"))) if value]
+    return f"It starts in the middle. Move it {' and '.join(moves)} with the arrows on the screen of the machine." if moves else ""
+
+
+def _yards(meters: float) -> str:
+    yards = max(meters / METERS_PER_YARD, 0.1)
+    return f"{yards:.1f} yd" if yards < 10 else f"{yards:.0f} yd"
 
 
 def _bobbin(bobbins: float) -> str:
@@ -140,7 +159,11 @@ def _size(width: float, height: float) -> str:
 
 
 def _duration(minutes: int) -> str:
-    return f"{minutes} minutes" if minutes < 90 else f"{minutes / 60:.1f} hours"
+    """Rounded like in the app"""
+    if minutes < 60:
+        return f"{minutes} minute{'' if minutes == 1 else 's'}"
+    hours, rest = divmod(round(minutes / 5) * 5, 60)
+    return f"{hours} hour{'' if hours == 1 else 's'}" + (f" {rest} minutes" if rest else "")
 
 
 def _lower(name: str) -> str:

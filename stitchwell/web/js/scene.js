@@ -233,6 +233,13 @@ export class Scene {
       center: world((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2), known: Boolean(known)};
   }
 
+  // The width and height which somebody sees, also of something which lies on its side
+  size(items) {
+    if (items.length !== 1) return this.around(items);
+    const {width, height} = this.box(items[0]);
+    return items[0].rotation % 180 === 90 ? {width: height, height: width} : {width, height};
+  }
+
   // The upright rectangle around several items
   around(items) {
     const corners = items.flatMap((item) => this.box(item).corners);

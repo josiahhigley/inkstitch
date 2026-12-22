@@ -16,10 +16,12 @@ SCRIPTS = TESTS.parent / "web" / "js"
 NODE = shutil.which("node")
 
 
-@skipUnless(NODE, "Node.js is not installed")
+# On GitHub nobody would see that these tests don't run any more
+@skipUnless(NODE or os.environ.get("CI"), "Node.js is not installed")
 class PageTest(FolderTest):
     def test_page(self) -> None:
         """All tests in page.test.mjs"""
+        self.assertTrue(NODE, "Node.js is not installed")
         shutil.copytree(SCRIPTS, self.folder / "js")
         # the server says that these files are modules, Node only knows it from here
         (self.folder / "package.json").write_text('{"type": "module"}')

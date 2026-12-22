@@ -3,13 +3,14 @@
 # Copyright (c) 2026 Authors
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
+import time
 from typing import List, Sequence, Tuple
 from unittest import mock
 
 import numpy as np
 import pystitch
 
-from stitchwell.designs import Design, DesignError, load_design, readable_extensions
+from stitchwell.designs import Design, DesignError, StitchMap, load_design, readable_extensions
 
 from .appliques import circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
@@ -98,6 +99,32 @@ class DesignsTest(FolderTest):
         # ... and in this one orange is a normal color
         steps = [("#000000", [circle(35)]), ("#0a55a3", [circle(35)]), ("#ff9900", [satin_circle(35)])]
         self.assertEqual([block.applique for block in self.load("a.pes", steps_bytes(steps, [20, 2, 62])).blocks], [0, 0, 0])
+
+    def test_many_stitches_on_top_of_each_other(self) -> None:
+        # buffer() of shapely needs gigabytes for the first one with only 400 stitches
+        count = 20000
+        turn = np.linspace(0, 26 * np.pi, count)
+        spiral = np.stack([turn * np.cos(turn), turn * np.sin(turn)], axis=1)
+        nest = np.concatenate([np.stack([np.arange(count) % 2, np.zeros(count)], axis=1), [(20, 0)]])
+        spot = np.concatenate([np.random.default_rng(1).normal(0, 0.1, (count, 2)), [(20, 0)]])
+        for name, applique, *steps in (("nest", False, nest[-400:], nest[-400:] + (0, 5)), ("two nests", False, nest, nest), ("spot", False, spot, spot),
+                                       ("spiral", True, spiral, spiral)):
+            with self.subTest(name=name):
+                content = steps_bytes([("#000000", [steps[0]]), ("#0a55a3", [steps[1]])])
+                start = time.monotonic()
+                design = self.load("a.pes", content)
+                self.assertTrue(all(block.area.is_valid and block.area.area > 5 for block in design.blocks))
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertEqual(design.applique, applique)
+
+    def test_covered_area(self) -> None:
+        square = np.array([(0, 0), (20, 0), (20, 10), (0, 10), (0, 0)], dtype=float)
+        stitches = StitchMap([square, square[:2] + (0, 30)], 1.0)
+        np.testing.assert_allclose(stitches.distances(np.array([(5, 0), (5, 0.6), (5, 30.7), (90, 90)])), [0, 0.6, 0.7, np.inf], atol=0.01)
+        area = stitches.area(0.4)
+        self.assertAlmostEqual(area.area, 60 * 0.8 + 20 * 0.8, delta=2)
+        # the square has a hole
+        self.assertEqual(sorted(len(polygon.interiors) for polygon in area.geoms), [0, 1])
 
     def test_no_colors(self) -> None:
         colors = [f"#{value:02x}0000" for value in range(10, 90)]

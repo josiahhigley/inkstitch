@@ -12,8 +12,9 @@ import {icon} from './icons.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
 import {app, fabricOf, stabilizerOf, unit} from './state.js';
+import {isThread} from './threads.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
-import {duration, plural, sizeText} from './util.js';
+import {duration, MM_PER_INCH, plural, sizeText} from './util.js';
 
 const COMPUTER = () => (app.info.platform === 'darwin' ? 'Mac' : 'computer');
 let send = null;
@@ -160,10 +161,27 @@ function SendDialog() {
   ];
 }
 
+// Where it lies in the hoop isn't in the file: the machine puts everything into the middle.  sheet.py says the same.
+function positionText() {
+  const {offset} = app.editor.preview.stats;
+  if (!offset) return 'There is no room to move it to the same place as here. Hoop your fabric so that the middle of the design is in the middle of the hoop.';
+  const shown = unit();
+  const distance = (mm) => (shown === 'mm' ? Math.abs(mm).toFixed(0) : (Math.abs(mm) / MM_PER_INCH).toFixed(1));
+  const moves = [[offset[1], 'up', 'down'], [offset[0], 'left', 'right']].filter(([mm]) => mm)
+    .map(([mm, before, after]) => `${distance(mm)} ${shown} ${mm < 0 ? before : after}`);
+  return moves.length ? `Move it ${moves.join(' and ')} with the arrows on its screen.` : '';
+}
+
+const IN_THE_MIDDLE = 'On the machine it starts in the middle';
+
 function ChooseView() {
   const {editor} = app;
   const [errors, warnings] = ['error', 'warning'].map((level) => editor.preview.checks.filter((check) => check.level === level));
   const blocked = errors.length > 0 || !editor.current;
+  // the same with numbers in her unit
+  const position = !errors.length && positionText();
+  const known = position ? [...warnings.filter(({id}) => id !== 'off-center'),
+    {id: 'position', level: 'tip', title: IN_THE_MIDDLE, detail: position, item: null, fix: editor.preview.checks.find(({id}) => id === 'off-center')?.fix}] : warnings;
   const {drives, busy} = send;
   const file = machineName(send.name);
   const row = (id, name, title, text, action, onClick) => h('li', {key: id, class: 'way'}, icon(name, 24), h('div', null, h('b', null, title), h('span', null, text)),
@@ -173,7 +191,7 @@ function ChooseView() {
     editor.problem && h('div', {class: 'send-checks error', role: 'alert'}, h('p', null, 'The stitches could not be updated:'), h('p', null, editor.problem),
       Button({label: 'Try again', small: true, onClick: () => editor.stitch(true)})),
     errors.length > 0 && h('div', {class: 'send-checks error'}, h('p', null, errors.length === 1 ? 'One thing has to be fixed first:' : 'A few things have to be fixed first:'), CheckList(errors)),
-    warnings.length > 0 && h('div', {class: 'send-checks warning'}, h('p', null, 'Good to know before you stitch:'), CheckList(warnings)),
+    known.length > 0 && h('div', {class: 'send-checks warning'}, h('p', null, 'Good to know before you stitch:'), CheckList(known)),
     h('label', {class: 'field big'}, h('span', null, 'Name'), h('input', {
       type: 'text', value: send.name, placeholder: 'Emma bib', maxlength: 60, 'data-first': true, autocomplete: 'off', spellcheck: 'false', onInput: (event) => { send.name = event.target.value; app.update(); },
     }), h('small', null, `The machine shows it as “${file}”`)),
@@ -198,13 +216,26 @@ const freeText = (megabytes) => (megabytes >= 1000 ? `${(megabytes / 1000).toFix
 function AtTheMachine(first) {
   const {editor} = app;
   const fabric = fabricOf(editor.project);
-  const [block] = editor.preview.blocks;
+  const {blocks} = editor.preview;
   const {thread_changes: changes, bobbins} = editor.preview.stats;
   const words = (text) => text[0].toLowerCase() + text.slice(1);
+  const position = positionText();
+  const {machine_name: start} = blocks[0];
+  const next = blocks.some((block) => block.hint) ? 'step' : 'thread';
   return h('ol', {class: 'steps'},
     h('li', null, h('p', null, h('b', null, `Hoop it with ${words(stabilizerOf(editor))}. `), fabric.topping ? `Put ${words(fabric.topping).replace(' for small letters', '')} on top. ` : '', `Needle: ${fabric.needle}.`)),
     h('li', null, h('p', null, first)),
-    h('li', null, h('p', null, h('b', null, `Start with ${block.machine_name}. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next thread.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)));
+    position && h('li', null, h('p', null, h('b', null, `${IN_THE_MIDDLE}. `), position)),
+    h('li', null, h('p', null, h('b', null, isThread(start) ? `Start with ${start}. ` : `The machine calls the first step “${start}”. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${next}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),
+    blocks.some((block) => block.hint) && h('li', null, h('div', null, h('p', null, h('b', null, 'Watch out for these stops:')), StopHints(blocks))));
+}
+
+// The stops at which there is something to do with the fabric
+function StopHints(blocks) {
+  const numbers = new Map();
+  blocks.forEach(({hint}, index) => hint && numbers.set(hint, [...(numbers.get(hint) || []), index + 1]));
+  const list = (values) => (values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0]);
+  return h('ul', {class: 'stops'}, [...numbers].map(([hint, threads]) => h('li', {key: hint}, h('span', null, `Thread ${list(threads)}`), h('span', null, hint))));
 }
 
 function DoneView() {

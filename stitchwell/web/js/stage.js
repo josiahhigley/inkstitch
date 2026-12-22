@@ -939,7 +939,8 @@ export class Stage {
 
     if (action?.moved) {
       const {unit} = this;
-      const text = action.type === 'turn' ? `${Math.round(action.degrees)}°` : `${inUnit(frame.width, unit)} × ${inUnit(frame.height, unit)} ${unit}`;
+      const {width, height} = this.session.scene.size(frame.items);
+      const text = action.type === 'turn' ? `${Math.round(action.degrees)}°` : `${inUnit(width, unit)} × ${inUnit(height, unit)} ${unit}`;
       const bottom = Math.max(...corners.map(([, y]) => y));
       const middle = corners.reduce((sum, [x]) => sum + x, 0) / 4;
       this.paintLabel(action.over ? `${text}   Limit for purchased designs` : text, middle, Math.min(bottom + 24, this.size.height - 18));

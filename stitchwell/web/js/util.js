@@ -7,6 +7,8 @@ export const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 export const round = (value, digits = 2) => Number(value.toFixed(digits));
 export const copy = (value) => JSON.parse(JSON.stringify(value));
 export const newId = (length = 10) => Array.from(crypto.getRandomValues(new Uint8Array(length)), (byte) => (byte % 16).toString(16)).join('');
+// The first characters of a text.  An emoji has several units, and half of one can't even be sent to the server.
+export const shorten = (text, count) => [...new Intl.Segmenter().segment(text)].slice(0, count).map(({segment}) => segment).join('');
 export const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 export const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 

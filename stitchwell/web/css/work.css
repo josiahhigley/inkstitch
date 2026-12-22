@@ -215,6 +215,9 @@
 .thread-list { margin: 0 -8px; }
 .thread { position: relative; display: flex; align-items: center; height: 42px; border-radius: 9px; }
 .thread:hover { background: var(--sunken); }
+.thread.has-hint { height: auto; min-height: 42px; }
+.thread.has-hint .thread-main { padding-block: 4px; }
+.thread.has-hint .thread-text span { white-space: normal; }
 .thread.dim .thread-main { opacity: 0.4; }
 .thread-main { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; height: 100%; padding: 0 8px; border-radius: 9px; }
 .thread-number { flex: none; width: 16px; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }

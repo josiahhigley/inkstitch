@@ -4,13 +4,13 @@
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
 import hashlib
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from stitchwell.checks import NO_COLORS, stiffness
+from stitchwell.checks import NO_COLORS, TINY_MOVE_MM, stiffness
 from stitchwell.fabrics import get_fabric
-from stitchwell.machine import MachineBlock, MachineRun
+from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
 
@@ -87,6 +87,28 @@ class ChecksTest(FolderTest):
         self.assertEqual((check["id"], check["fix"]), ("too-large", None))
         self.assertEqual(self.checks(self.design(110, 90), hoop=HOOPS[1])[0]["id"], "too-large")
 
+    def test_make_it_fit_also_turns_it(self) -> None:
+        for width, height, item, rotation in ((200, 140, {"x": 20, "y": -5}, 90), (140, 260, {"rotation": 270}, 0), (140, 200, {}, 0),
+                                              # only a little larger if it lies on its side
+                                              (188, 185, {}, 0)):
+            with self.subTest(size=(width, height)):
+                design = self.design(width, height, item=item)
+                before = self.service.preview(Project(items=[design]))["stats"]
+                self.assertNotIn("turned", self.fixed("too-large", design))
+                self.assertEqual(design.rotation, rotation)
+                after = self.service.preview(Project(items=[design]))["stats"]
+                turned = rotation != item.get("rotation", 0)
+                self.assertEqual(after["width"] < after["height"], (before["width"] < before["height"]) != turned)
+                self.assertGreater(max(after["width"] / 130, after["height"] / 180), 0.96)
+                self.assertLess(max(abs(after["bounds"][0] + after["bounds"][2]), abs(after["bounds"][1] + after["bounds"][3])), 0.4)
+        name = Item(type="text", settings={"text": "Alexander", "font": "venezia", "height": 60})
+        self.assertNotIn("turned", self.fixed("too-large", name))
+        self.assertEqual(name.rotation, 90)
+        # a square hoop has no better side
+        design = self.design(150, 110)
+        self.fixed("too-large", design, hoop=HOOPS[1])
+        self.assertEqual(design.rotation, 0)
+
     def test_a_little_too_large(self) -> None:
         # not "It is 130 × 185 mm, the hoop has 130 × 180 mm"
         self.assertIn("It is 130.4 × 170 mm", self.check("too-large", self.design(130.4, 170), hoop=Hoop(height=130))["detail"])
@@ -127,11 +149,37 @@ class ChecksTest(FolderTest):
         check = self.check("off-center", self.design(30, 20, item={"x": -20, "y": -75}))
         self.assertEqual((check["level"], check["fix"]["label"]), ("warning", "Center it"))
         self.assertIn("20 mm left of and 75 mm above the middle", check["detail"])
+        # rounded like in the page and on the sheet
+        self.assertIn("it is 13 mm right of the middle", self.check("off-center", self.design(30, 20, item={"x": 12.5, "y": 1}))["detail"])
         self.assertEqual(self.check("off-center", self.design(30, 20, item={"y": 7}))["level"], "tip")
         self.assertEqual(self.ids(self.design(30, 20, item={"y": 3})), [])
         items = [self.design(30, 20, item={"x": -30}), self.design(20, 20, name="b", item={"x": 10, "y": 40})]
         self.assertEqual(self.fixed("off-center", *items), [])
         self.assertAlmostEqual(items[1].x - items[0].x, 40)
+
+    def test_same_place_on_the_machine(self) -> None:
+        def offset(width: float, height: float, x: float, y: float) -> Optional[List[float]]:
+            project = Project(items=[self.design(width, height, item={"x": x, "y": y})])
+            stats = self.service.preview(project)["stats"]
+            if stats["offset"] and any(stats["offset"]):
+                # Move what is really in the file: it has to be at the same place, seen from the top of the design
+                left, top, right, bottom = bounds(self.service.blocks_for_machine(project))
+                middle = [(left + right) / 20, (top + bottom) / 20]
+                for value, expected in zip(stats["offset"], middle):
+                    self.assertAlmostEqual(value, expected, delta=0.1 if value else TINY_MOVE_MM)
+            return stats["offset"]
+
+        self.assertEqual(offset(30, 20, -10, -30), [-10, -30])
+        self.assertEqual(offset(30, 20, 4, -5), [0, 0])
+        self.assertEqual(offset(30, 20, 0, 5.4), [0, 5.4])
+        # nobody has to move it by 0.0 in
+        self.assertEqual(offset(30, 20, 1.2, 20), [0, 20])
+        # It is written turned to the right: what is further to the right here is further down there, and what is higher is on the right
+        self.assertEqual(offset(140, 60, 0, -20), [20, 0])
+        self.assertEqual(offset(140, 60, 15, 0), [0, 15])
+        self.assertEqual(offset(140, 60, 3, -4), [0, 0])
+        # there it is only 180 mm long
+        self.assertIsNone(offset(170, 60, 20, 0))
 
     def test_turned(self) -> None:
         for item in ({}, {"x": 5, "y": -3}, {"mirrored": True}):
@@ -189,6 +237,19 @@ class ChecksTest(FolderTest):
         self.assertEqual(check["level"], "tip")
         self.assertIn("layers of iron-on mesh", check["detail"])
 
+    def test_same_stabilizer_everywhere(self) -> None:
+        few, many = self.design(30, 30), self.design(90, 90, spacing=0.2)
+        for fabric, item, name, layers in (("cotton", few, "Tear-away, medium", ""), ("towel", few, "Tear-away, medium, two layers", ""),
+                                           ("baby", many, "Iron-on mesh cut-away, two layers", "two layers"),
+                                           ("tshirt", many, "Cut-away, medium", ""), ("silk", many, "Tear-away, light, three layers", "three layers"),
+                                           ("performance", many, "Mesh cut-away, three layers", "three layers")):
+            with self.subTest(fabric=fabric, item=item.file):
+                preview = self.service.preview(Project(items=[item], fabric=fabric))
+                self.assertEqual(preview["stats"]["stabilizer"], name)
+                titles = [check["title"] for check in preview["checks"] if check["id"] == "stabilizer"]
+                self.assertEqual(titles, [f"Use {layers} of stabilizer"] if layers else [])
+        self.assertEqual(self.service.preview(Project(fabric="linen"))["stats"]["stabilizer"], "Tear-away, two layers")
+
     def test_no_colors(self) -> None:
         item = self.design(60, 60, ["#ed171f", "#0a55a3"], extension="dst")
         [check] = self.checks(item)
@@ -207,6 +268,13 @@ class ChecksTest(FolderTest):
         item.colors = {"#ed171f": "#ed171f", "#e8181f": "#e8181f"}
         self.assertEqual(self.ids(item), [])
         self.assertEqual(self.ids(self.design(60, 60, ["#f64a8a", "#ed171f"])), [])
+
+    def test_similar_threads_have_the_names_from_the_list(self) -> None:
+        # the closest thread for both of them alone is Magenta, but two threads need two names
+        (self.folder / "plum.pes").write_bytes(steps_bytes([("#9a0f89", [satin_circle(25)]), ("#a0128d", [satin_circle(10)])]))
+        preview = self.service.preview(Project(items=[Item(type="design", name="Plum", file="plum.pes")]))
+        self.assertEqual([block["machine_name"] for block in preview["blocks"]], ["Royal Purple", "Magenta"])
+        self.assertIn("Use one royal purple for both", preview["checks"][0]["detail"])
 
     def test_one_thread_saves_as_much_as_promised(self) -> None:
         # The second green of the flower shares the thread of the leaf, but it can't as soon as the first one does

@@ -14,7 +14,7 @@ import {itemName} from './session.js';
 import {chooseFiles} from './start.js';
 import {app} from './state.js';
 import {Button, IconButton, openMenu, toast} from './ui.js';
-import {clamp, isMac} from './util.js';
+import {clamp, isMac, shorten} from './util.js';
 
 const ROW = 46;
 const keys = isMac ? {command: '⌘', shift: '⇧', option: '⌥'} : {command: 'Ctrl+', shift: 'Shift+', option: 'Alt+'};
@@ -57,7 +57,7 @@ function Toolbar() {
   const redo = editor.future[editor.future.length - 1];
   const name = (input) => {
     const value = input.value.trim();
-    if (value && value !== editor.project.name) editor.change('Rename', (project) => { project.name = value.slice(0, 80); }, {when: 'no'});
+    if (value && value !== editor.project.name) editor.change('Rename', (project) => { project.name = shorten(value, 80); }, {when: 'no'});
     delete input.dataset.typing;
     input.value = editor.project.name;
   };

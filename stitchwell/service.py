@@ -19,12 +19,12 @@ from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, TypeV
 
 from lib.utils.threading import ExitThread, check_stop_flag
 
-from . import checks, digitize
+from . import applique, checks, digitize
 from .artwork import Artwork
 from .designs import DesignError, load_design
 from .engine import ITEM_TAG, Engine, Stitched, StitchedItem, Unit
 from .fabrics import Fabric, get_fabric
-from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, assign_machine_threads, bounds, machine_blocks, rgb, turned, write_pes
+from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, block_threads, bounds, machine_blocks, turned, write_pes
 from .model import Item, PictureSettings, Project, picture_settings, text_settings
 from .uploads import prepared_picture
 
@@ -52,6 +52,8 @@ class Result:
     """What has been found out about a project."""
     stitched: Stitched
     blocks: List[MachineBlock]
+    # for each block what has to be done when the machine stops after it, or ""
+    hints: List[str]
     stats: checks.Stats
     checks: List[checks.Check]
 
@@ -134,8 +136,9 @@ class Service:
         if result is None:
             stitched = self.stitch(project)
             blocks = machine_blocks(stitched.plan, ITEM_TAG)
-            stats = _stats(blocks, get_fabric(project.fabric))
-            result = Result(stitched, blocks, stats, checks.run_checks(stitched, stats, blocks))
+            stats = _stats(blocks, project)
+            hints = applique.stop_hints(blocks, _applique_steps(stitched))
+            result = Result(stitched, blocks, hints, stats, checks.run_checks(stitched, stats, blocks))
             self._results.put(key, result)
         # Another project may have the same stitches, or this one had another name
         return replace(result, stitched=replace(result.stitched, project=project))
@@ -144,7 +147,8 @@ class Service:
         result = self.result(project)
         speed = get_fabric(project.fabric).speed
         return {
-            "blocks": [{**data, "minutes": round(block.minutes(speed), 2)} for data, block in zip(blocks_to_json(result.blocks), result.blocks)],
+            "blocks": [{**data, "minutes": round(block.minutes(speed), 2), "hint": hint}
+                       for data, block, hint in zip(blocks_to_json(result.blocks), result.blocks, result.hints)],
             "stats": asdict(result.stats),
             "checks": [asdict(check) for check in result.checks],
             "items": {item_id: {
@@ -481,10 +485,8 @@ def _without_angles(settings: PictureSettings) -> PictureSettings:
 
 def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
     """One block for each thread or stop.  Points are [x, y, x, y, ...] in mm."""
-    names = assign_machine_threads([rgb(block.color) for block in blocks])
     result = []
-    for block in blocks:
-        thread = names[rgb(block.color)]
+    for block, thread in zip(blocks, block_threads(blocks)):
         result.append({
             "color": block.color, "machine_name": thread.name, "machine_color": thread.color,
             "stop": block.stop, "trims": block.trims, "stitches": block.stitches,
@@ -495,8 +497,19 @@ def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
     return result
 
 
-def _stats(blocks: List[MachineBlock], fabric: Fabric) -> checks.Stats:
-    stats = checks.Stats()
+def _applique_steps(stitched: Stitched) -> Dict[str, List[int]]:
+    """For each item which is an applique the entries of the steps which are stitched."""
+    steps = {}
+    for item in stitched.project.items:
+        units = stitched.items[item.id].units if item.id in stitched.items else []
+        if any(unit.stop for unit in units):
+            steps[item.id] = [unit.applique for unit in units if item.colors.get(unit.source_color, unit.color) is not None]
+    return steps
+
+
+def _stats(blocks: List[MachineBlock], project: Project) -> checks.Stats:
+    fabric = get_fabric(project.fabric)
+    stats = checks.Stats(stabilizer=checks.stabilizer(fabric))
     if not blocks:
         return stats
     left, top, right, bottom = bounds(blocks)
@@ -512,4 +525,6 @@ def _stats(blocks: List[MachineBlock], fabric: Fabric) -> checks.Stats:
     top, bobbin = (sum(lengths) for lengths in zip(*(block.thread_lengths for block in blocks)))
     stats.thread_length, stats.bobbin_length, stats.bobbins = round(top, 1), round(bobbin, 1), round(bobbin / BOBBIN_M, 2)
     stats.stiffness = checks.stiffness(blocks, fabric)
+    stats.stabilizer = checks.stabilizer(fabric, stats.stitches)
+    stats.offset = checks.offset_on_machine(project.hoop, stats)
     return stats

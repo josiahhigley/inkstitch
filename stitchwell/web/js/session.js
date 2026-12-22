@@ -8,15 +8,14 @@
 
 import {api, isOutdated} from './api.js';
 import {Scene} from './scene.js';
-import {clamp, copy, debounce, newId, round} from './util.js';
+import {app} from './state.js';
+import {clamp, copy, debounce, newId, round, shorten} from './util.js';
 
 const UNDO_STEPS = 300;
 // Browsers may give up waiting for an answer after a minute, slow computers need longer for a big picture
 const PATIENCE = 40;
 // Seconds until the next try when a project could not be saved
 const RETRY = 3;
-// The server stitches nothing bigger, see MAX_SIZE_MM in service.py
-const MAX_SIZE = 400;
 
 // What decides about the stitches.  Names are part of it, because they are used in the checks.
 const stitchKey = ({fabric, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, hoop, sort, share, items]);
@@ -39,7 +38,7 @@ export const textSettings = (item) => ({text: '', font: '', height: 20, letter_s
 export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
 
 // A project is called like the first thing in it, until somebody gives it another name
-const projectName = (item) => itemName(item).slice(0, 60);
+const projectName = (item) => shorten(itemName(item), 60);
 export const copyName = (name) => `${name} copy`;
 
 export class Session {
@@ -353,7 +352,7 @@ export class Editor extends Session {
   }
 
   rename(item, name) {
-    this.edit('Rename', [item], (target) => { target.name = name.trim().slice(0, 80); });
+    this.edit('Rename', [item], (target) => { target.name = shorten(name.trim(), 80); });
   }
 
   nudge(dx, dy) {
@@ -384,8 +383,9 @@ export class Editor extends Session {
   // Around the point x, y
   scale(item, factor, x, y) {
     const info = this.scene.known.get(item.id)?.info || this.scene.preview.items[item.id];
-    if (item.type === 'text') item.settings.height = round(clamp(textSettings(item).height * factor, 1, MAX_SIZE));
-    else item.width = round(clamp((item.width || info?.natural_width || info?.width || this.scene.hints.get(item.id)?.width || 100) * factor, 1, MAX_SIZE));
+    const sized = (size) => round(clamp(size * factor, app.info.min_size, app.info.max_size));
+    if (item.type === 'text') item.settings.height = sized(textSettings(item).height);
+    else item.width = sized(item.width || info?.natural_width || info?.width || this.scene.hints.get(item.id)?.width || 100);
     item.x = round(x + (item.x - x) * factor);
     item.y = round(y + (item.y - y) * factor);
   }

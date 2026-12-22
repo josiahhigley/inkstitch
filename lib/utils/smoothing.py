@@ -61,4 +61,4 @@ def smooth_path(path, smoothness: float = 1.0, iterations: int = 5):
     start = [Point(* path[0])]
     end = [Point(* path[-1])]
 
-    return start + [Point(*coord) for coord in points_np] + end
+    return start + [Point(x, y) for x, y in points_np.tolist()] + end
