@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .color import to_lab
+from .masks import convex_hull
 from .svg import draw_svg
 
 try:
@@ -23,8 +24,10 @@ except ImportError:
 
 # Everything is measured on a picture of this size.  0.1 mm is more than thread can show.
 WORKING_SIZE = 1000
-# this share of the pixels has one of six colors
-FEW_COLORS = 0.6
+# Enlarging a small picture more than this only makes its edges blurry
+LARGEST_ENLARGEMENT = 2.3
+# Only a computer uses six colors for that much of a picture
+MANY_EXACT_COLORS = 0.6
 MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM = 6.0, 16.0
 
 
@@ -44,6 +47,10 @@ class Picture:
     original_size: int = 0
     notes: List[str] = field(default_factory=list)
     vector: bool = False
+    # every color is the one which was meant, unlike in JPEG files and photos
+    exact: bool = False
+    # the color (Lab) of a background which is not stitched
+    plain: Optional[np.ndarray] = None
 
     @property
     def size(self) -> tuple[int, int]:
@@ -75,19 +82,18 @@ def read_picture(path: str, width: float, crop: Optional[List[float]]) -> Pictur
     rgba = _crop(rgba, crop)
     width = width or min(natural_width, 100.0)
     height = width * rgba.shape[0] / rgba.shape[1]
-    pixels_per_mm = float(np.clip(WORKING_SIZE / max(width, height), MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM))
     original_size = max(rgba.shape[:2])
+    pixels_per_mm = float(np.clip(min(WORKING_SIZE, LARGEST_ENLARGEMENT * original_size) / max(width, height), MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM))
     opaque = _transparency(rgba)
     rgb = _resize(rgba[..., :3], (max(8, round(width * pixels_per_mm)), max(8, round(height * pixels_per_mm))))
     if opaque is not None:
         opaque = cv2.resize(opaque, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_AREA if rgb.shape[0] < opaque.shape[0]
                             else cv2.INTER_CUBIC) > 0.5
-    simple = _has_few_colors(rgba)
+    counts = _count_colors(rgba)
     picture = Picture(rgb, to_lab(rgb), opaque, rgb.shape[1] / width, width, height, original_size=original_size, notes=notes)
     picture.vector = path.lower().endswith((".svg", ".svgz"))
-    picture.kind = "flat" if picture.vector else find_kind(picture)
-    if simple and picture.kind == "photo":
-        picture.kind = "flat"
+    picture.exact = picture.vector or counts.exact > MANY_EXACT_COLORS
+    picture.kind = "flat" if picture.vector else find_kind(picture, counts)
     return picture
 
 
@@ -136,50 +142,89 @@ def _resize(rgb: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return cv2.resize(cv2.bilateralFilter(rgb, 5, 22, 1.6), size, interpolation=cv2.INTER_CUBIC)
 
 
-def _has_few_colors(rgba: np.ndarray) -> bool:
-    """Logos and screenshots.  The most common color doesn't count, there are also photos on plain white."""
+@dataclass
+class ColorCounts:
+    """How often the most common colors are found, 0...1.
+
+    Computers draw with exactly the same color everywhere.  A camera never does, not even for white paper.
+    """
+    # of all pixels
+    first: float
+    # The next six colors, as a part of what doesn't have the first one: there are also photos on plain white
+    exact: float
+    # The same, but colors which are nearly equal count as one
+    similar: float
+
+    @property
+    def plain(self) -> bool:
+        """Most likely the background was filled by a computer."""
+        return self.first > 0.12
+
+
+def _count_colors(rgba: np.ndarray) -> ColorCounts:
     step = max(1, max(rgba.shape[:2]) // 700)
     pixels = rgba[::step, ::step].reshape(-1, 4)
-    red, green, blue = pixels[pixels[:, 3] > 200, :3].astype(np.int32).T >> 3
-    if not len(red):
-        return True
-    counts = np.sort(np.bincount((red << 10) + (green << 5) + blue))[::-1]
-    rest = counts[1:].sum()
-    return bool(rest == 0 or counts[1:7].sum() > FEW_COLORS * rest)
+    pixels = pixels[pixels[:, 3] > 200, :3]
+    if not len(pixels):
+        return ColorCounts(1.0, 1.0, 1.0)
+    # a dark photo has few colors because there are not many numbers for them
+    brightest = max(float(np.percentile(pixels, 98)), 1.0)
+    bright = np.minimum(pixels * (255 / brightest), 255).astype(np.uint8)
+    first, exact = _most_common(pixels, 0)
+    return ColorCounts(first * min(1.0, brightest / 200), exact * min(1.0, brightest / 200), _most_common(bright, 3)[1])
 
 
-def find_kind(picture: Picture) -> str:
+def _most_common(pixels: np.ndarray, bits: int) -> tuple[float, float]:
+    """The share of the most common color, and the one of the next six in the rest.  bits: how many of the last ones are ignored."""
+    red, green, blue = pixels.astype(np.int32).T >> bits
+    counts = np.sort(np.bincount((red << 16) + (green << 8) + blue))[::-1]
+    rest = int(counts[1:].sum())
+    return float(counts[0] / len(pixels)), float(counts[1:7].sum() / rest) if rest else 1.0
+
+
+def find_kind(picture: Picture, counts: ColorCounts) -> str:
     """Clip art has areas without any structure.  A photo has some everywhere, even in the sky."""
     small = cv2.resize(picture.lab, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
     window = np.ones((5, 5), dtype=np.uint8)
     contrast = np.linalg.norm(cv2.dilate(small, window) - cv2.erode(small, window), axis=2)
+    lightness = small[..., 0]
     if picture.opaque is not None:
-        contrast = contrast[cv2.resize(picture.opaque.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0]
-    if not contrast.size:
+        visible = cv2.resize(picture.opaque.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        contrast, lightness = contrast[visible], lightness[visible]
+    if picture.exact or not contrast.size:
         return "flat"
+    # in a dark photo everything has less contrast
+    contrast = contrast * min(max(90 / max(float(np.percentile(lightness, 98)), 1.0), 1.0), 4.0)
     flat, strong = (contrast < 2.5).mean(), (contrast > 25).mean()
-    if flat > 0.6 or (flat > 0.35 and (contrast < 5).mean() > 0.75):
-        return "drawing" if _is_paper(picture, uneven=True) else "flat"
-    if strong < 0.16 and _is_paper(picture):
+    is_flat = flat > 0.6 or (flat > 0.35 and (contrast < 5).mean() > 0.75)
+    if (is_flat or strong < 0.2) and _is_paper(picture, counts, is_flat):
         return "drawing"
+    if is_flat or counts.similar > 0.6 or (counts.plain and counts.similar > 0.22):
+        return "flat"
     return "photo"
 
 
-def _is_paper(picture: Picture, uneven: bool = False) -> bool:
+def _is_paper(picture: Picture, counts: ColorCounts, only_uneven: bool) -> bool:
     """Most of the picture has the same pale color, except for shadows, and what is on it is thin.
 
-    uneven: only if there are shadows, which a scan or clip art doesn't have.
+    only_uneven: only if there are shadows, which a scan or clip art doesn't have.
     """
     lab = cv2.resize(picture.lab, None, fx=0.4, fy=0.4, interpolation=cv2.INTER_AREA)
     size = max(lab.shape[:2])
     window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size // 25 * 2 + 1,) * 2)
     lightness = lab[..., 0]
     paper = np.asarray(cv2.morphologyEx(cv2.medianBlur(lightness, 5), cv2.MORPH_CLOSE, window), dtype=np.float32)
-    ink = paper - lightness
     middle = np.median(np.asarray(lab, dtype=float).reshape(-1, 3), axis=0)
-    if uneven:
-        dark = paper < 0.6 * middle[0]
-        if dark.mean() > 0.01 or np.ptp(np.percentile(paper, [10, 90])) < 6:
-            return False
+    if np.hypot(*middle[1:]) > 25 or middle[0] < 45 or (only_uneven and np.ptp(np.percentile(paper, [10, 90])) < 2):
+        return False
+    # a sheet on a dark table is still a sheet
+    bright = paper > 0.6 * middle[0]
+    sheet = convex_hull(bright)
+    if bright[sheet].mean() < 0.9:
+        return False
+    # shadows have a soft edge, pale areas of clip art have a hard one
+    steps = cv2.dilate(paper, np.ones((3, 3), dtype=np.uint8)) - cv2.erode(paper, np.ones((3, 3), dtype=np.uint8))
+    if counts.plain and (steps > 5).mean() > 0.004:
+        return False
     pale = np.hypot(*(lab[..., 1:] - middle[1:]).transpose(2, 0, 1)) < 12
-    return bool(np.hypot(*middle[1:]) < 25 and middle[0] > 45 and (pale & (ink < 8)).mean() > 0.8)
+    return bool((pale & (paper - lightness < 8))[sheet].mean() > 0.72)

@@ -5,7 +5,7 @@
 
 """What somebody who draws from a photo looks at: where edges run, dark lines, and calm areas without texture."""
 
-from typing import Tuple
+from typing import Tuple, Union
 
 import cv2
 import numpy as np
@@ -20,8 +20,13 @@ def _grid(size: Tuple[int, ...]) -> Tuple[np.ndarray, np.ndarray]:
     return x, y
 
 
-def directions(lab: np.ndarray, sigma: float, wide: float = 0.0) -> np.ndarray:
-    """Along the edges, one direction (x, y) for each pixel.  wide: calm places take over the direction of what is this far away."""
+def directions(lab: np.ndarray, sigma: float, wide: float = 0.0, slant: Union[float, np.ndarray] = 0.0) -> np.ndarray:
+    """Along the edges, one direction (x, y) for each pixel.
+
+    wide: calm places take over the direction of what is this far away.
+    slant: how much everything leans towards the direction of a pen in the right hand.  Without it plain areas have no common direction.
+    One number, or one for each pixel.
+    """
     smooth = cv2.GaussianBlur(lab, (0, 0), max(0.6, 0.35 * sigma))
     dx, dy = cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1)
     tensor = np.stack([(dx * dx).sum(axis=2), (dy * dy).sum(axis=2), (dx * dy).sum(axis=2)], axis=2)
@@ -31,6 +36,9 @@ def directions(lab: np.ndarray, sigma: float, wide: float = 0.0) -> np.ndarray:
     if wide:
         for factor, weight in ((0.35, 0.3), (1.0, 0.1)):
             total += weight * cv2.GaussianBlur(tensor, (0, 0), wide * factor)
+    if np.any(slant):
+        # from the lower left to the upper right
+        total += np.asarray(slant, dtype=np.float32)[..., None] * np.array([0.8, 0.2, 0.4], dtype=np.float32)
     angle = 0.5 * np.arctan2(2 * total[..., 2], total[..., 0] - total[..., 1]) + np.pi / 2
     return np.stack([np.cos(angle), np.sin(angle)], axis=2).astype(np.float32)
 

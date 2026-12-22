@@ -10,10 +10,11 @@ stitches and cover them with satin on the way back.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from shapely.ops import unary_union
 
 from ..artwork import ArtShape
 from .curves import find_corners, fit_ellipse, lengths, resample, smooth_closed_line, smooth_open_line, smooth_values, straighten, with_end
@@ -22,6 +23,8 @@ from .shapes import Maker
 from .skeleton import Graph, center_lines, direction_from, radius_at
 
 STEP_MM = 0.2
+# Nobody sees that one line is this much wider than another one
+ALIKE, ALIKE_BY_HAND = 1.15, 1.6
 
 
 @dataclass
@@ -48,6 +51,10 @@ class Strand:
     def length(self) -> float:
         return float(lengths(self.points)[-1])
 
+    @property
+    def width(self) -> float:
+        return float(np.median(self.widths))
+
     def turned(self) -> 'Strand':
         last = len(self.points) - 1
         return Strand(self.points[::-1], self.widths[::-1], [(last - index, node) for index, node in reversed(self.stops)], self.satin,
@@ -69,9 +76,9 @@ class LineArt:
     free: Dict[int, bool] = field(default_factory=dict)
 
 
-def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5, satin_from: float = 0.55,
-                  solid: Optional[np.ndarray] = None, hand_drawn: bool = False) -> List[LineArt]:
-    """satin_from: lines are made of satin if they are at least this wide, compared with the narrowest satin the fabric allows.
+def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5, solid: Optional[np.ndarray] = None,
+                  hand_drawn: bool = False) -> List[LineArt]:
+    """All lines are satin, see choose_kinds.
 
     solid: areas and lines of the same color.  Lines reach a little into the areas, so that they hold together.
     hand_drawn: lines are not meant to be straight, round or even.
@@ -94,30 +101,33 @@ def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5, sa
         art = LineArt(group, {node: count == 1 for node, count in ends.items()})
         for strand in group:
             _extend_to_tips(strand, art, whole, ppm)
-            # long lines of a drawing are the important ones
-            weight = (strand.length / (15 * ppm)) ** 0.2 if hand_drawn else 1.0
-            strand.satin = weight * float(np.median(strand.widths)) / ppm >= satin_from * maker.fabric.min_satin_width
         result.append(art)
     strands = [strand for art in result for strand in art.strands]
     if hand_drawn:
         _lively_widths(strands, ppm)
     else:
         _same_widths(strands, ppm)
-        _same_kind(strands)
     return result
 
 
-def _same_kind(strands: List[Strand]) -> None:
-    """Letters of a word are all bold or all thin."""
+def choose_kinds(arts: Sequence[LineArt], narrowest: float, hand_drawn: bool = False) -> None:
+    """Satin for wide lines, single stitches for thin ones.  Lines which look equally thick get the same kind, in all colors.
+
+    narrowest: the width from which on lines are satin, in pixels.
+    """
+    strands = sorted((strand for art in arts for strand in art.strands), key=lambda strand: strand.width)
     if not strands:
         return
-    widths, sizes = np.array([float(np.median(strand.widths)) for strand in strands]), np.array([strand.length for strand in strands])
-    order = np.argsort(widths)
-    typical = widths[order][int(np.searchsorted(np.cumsum(sizes[order]), sizes.sum() / 2))]
-    alike = [strand for strand, width in zip(strands, widths) if 0.7 * typical < width < 1.4 * typical]
-    bold = sum(strand.length if strand.satin else -strand.length for strand in alike) > 0
-    for strand in alike:
-        strand.satin = bold
+    # lines which are only a little wider than others belong to them
+    groups = [[strands[0]]]
+    for strand in strands[1:]:
+        if strand.width > (ALIKE_BY_HAND if hand_drawn else ALIKE) * groups[-1][-1].width:
+            groups.append([])
+        groups[-1].append(strand)
+    for group in groups:
+        satin = sum(strand.length if strand.width >= narrowest else -strand.length for strand in group) > 0
+        for strand in group:
+            strand.satin = satin
 
 
 def _lively_widths(strands: List[Strand], ppm: float) -> None:
@@ -516,6 +526,14 @@ def stitch_lines(art: LineArt, color: str, maker: Maker) -> List[ArtShape]:
     _follow(tour, first if art.free.get(first.stops[0][1]) or not art.free.get(first.stops[-1][1]) else first.turned())
     _finish_walk(tour)
     return tour.shapes
+
+
+def without_double_underlay(lines: Sequence[ArtShape], areas: Sequence[ArtShape]) -> None:
+    """The stitches of an area hold the lines on top of it well enough.  More of them would only make it stiff."""
+    below = unary_union([area.geometry.buffer(0) for area in areas])
+    for line in lines:
+        if line.role == "satin" and line.geometry.intersection(below).area > 0.6 * line.geometry.area:
+            line.params.update(contour_underlay="false", zigzag_underlay="false")
 
 
 def _first_strand(art: LineArt) -> Strand:

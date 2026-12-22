@@ -17,6 +17,8 @@ from .picture import Picture
 
 # Two threads which are more similar than this look like a mistake
 SAME_COLOR = 8.0
+# Everything which differs more from the background than this belongs to the picture, in files with exact colors and in JPEG files
+LIKE_BACKGROUND, LIKE_BLURRY_BACKGROUND = 2.5, 4.0
 
 
 def find_colors(picture: Picture, visible: np.ndarray, count: int, fixed: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
@@ -25,14 +27,30 @@ def find_colors(picture: Picture, visible: np.ndarray, count: int, fixed: Option
     sure = visible & ~edges.any
     if not sure.any():
         sure = visible
-    # the colors of vector files are meant like that
-    same = 0.7 * SAME_COLOR if picture.vector else SAME_COLOR
-    colors, areas = groups(picture.lab[sure], picture.pixels_per_mm ** 2, same)
-    colors, areas = _drop_halos(picture, sure, colors, areas)
-    colors = merge_colors(colors, areas, count, fixed, same, mix=not picture.vector)
+    # exact colors are meant like that
+    same = 0.7 * SAME_COLOR if picture.exact else SAME_COLOR
+    pixels = picture.lab[sure if fixed is None else sure & ~_like_background(picture, fixed, same)]
+    if len(pixels):
+        colors, areas = groups(pixels, picture.pixels_per_mm ** 2, same)
+        colors, areas = _drop_halos(picture, sure, colors, areas, fixed)
+        colors = merge_colors(colors, areas, count - (fixed is not None), same, mix=not picture.exact)
+    else:
+        colors = np.zeros((0, 3))
+    if fixed is not None:
+        colors = np.vstack([colors, fixed])
     labels = _assign(picture, visible, sure, colors, edges)
     labels = remove_stripes(labels, colors, picture.pixels(0.35))
     return colors, labels
+
+
+def _like_background(picture: Picture, color: np.ndarray, same: float) -> np.ndarray:
+    """A pale area is not a part of the background: it would be a hole."""
+    off = difference(picture.lab, color)
+    if picture.exact:
+        return off < LIKE_BACKGROUND
+    # Around everything in a JPEG file there are pale shadows
+    pale = (off > LIKE_BLURRY_BACKGROUND) & (off < same)
+    return off < same if not pale.any() else (off < same) & ~opened(pale, picture.pixels(max(0.8, 5 * picture.grain)))
 
 
 def thicken_hairlines(picture: Picture) -> np.ndarray:
@@ -51,6 +69,9 @@ def thicken_hairlines(picture: Picture) -> np.ndarray:
     # the darkest places have the best color
     around = np.ones((2 * round(2.0 * ppm) + 1,) * 2, dtype=np.uint8)
     middle = hairs & (lightness <= cv2.erode(lightness, around) + 3)
+    if not middle.any():
+        # every hair lies next to something darker
+        return depth > 18
     _distance, nearest = cv2.distanceTransformWithLabels((~middle).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL)
     colors = np.zeros((nearest.max() + 1, 3), dtype=np.float32)
     colors[nearest[middle]] = picture.lab[middle]
@@ -100,15 +121,17 @@ def _beside(edges: Edges, distance: float) -> Tuple[np.ndarray, np.ndarray]:
     return x + edges.x * distance, y + edges.y * distance
 
 
-def _drop_halos(picture: Picture, sure: np.ndarray, colors: np.ndarray, areas: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _drop_halos(picture: Picture, sure: np.ndarray, colors: np.ndarray, areas: np.ndarray,
+                fixed: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
     """JPEG files have pale shadows around everything.  Such a color has no solid area and is similar to a color which has one."""
-    labels = np.where(sure, _closest(picture.lab, colors)[0], NOTHING)
-    solid = np.array([opened(labels == index, picture.pixels(0.3)).sum() for index in range(len(colors))]) / picture.pixels_per_mm ** 2
+    everything = colors if fixed is None else np.vstack([colors, fixed])
+    labels = np.where(sure, _closest(picture.lab, everything)[0], NOTHING)
+    solid = np.array([opened(labels == index, picture.pixels(0.3)).sum() for index in range(len(everything))]) / picture.pixels_per_mm ** 2
     keep = np.ones(len(colors), dtype=bool)
     for index in range(len(colors)):
-        others = (solid > max(3 * solid[index], 1.0)) & (np.arange(len(colors)) != index)
+        others = (solid > max(3 * solid[index], 1.0)) & (np.arange(len(everything)) != index)
         if solid[index] < 0.3 * areas[index] and others.any():
-            distances = difference(colors[others], colors[index])
+            distances = difference(everything[others], colors[index])
             keep[index] = distances.min() > 18
     return (colors[keep], areas[keep]) if keep.any() else (colors, areas)
 
@@ -148,16 +171,13 @@ def groups(colors: np.ndarray, pixels_per_mm2: float, same: float = SAME_COLOR) 
     return np.array(found), np.array(areas)
 
 
-def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, fixed: Optional[np.ndarray] = None, same: float = SAME_COLOR,
-                 lightness: float = 1.0, mix: bool = True) -> np.ndarray:
+def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, same: float = SAME_COLOR, lightness: float = 1.0,
+                 mix: bool = True) -> np.ndarray:
     """Merge the pair which is missed least until there are few enough.  Small but striking colors survive.
 
     lightness: how much differences between dark and bright count.  mix: False if the colors which stay must not change.
     """
     colors, areas = np.array(colors, dtype=float), np.array(areas, dtype=float)
-    locked: np.ndarray = np.zeros(len(colors), dtype=bool)
-    if fixed is not None:
-        colors, areas, locked = np.vstack([colors, fixed]), np.append(areas, areas.sum()), np.append(locked, True)
     while len(colors) > 1:
         distances = difference(colors[:, None], colors[None], lightness)
         np.fill_diagonal(distances, np.inf)
@@ -169,15 +189,13 @@ def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, fixed: Optio
         if too_similar.any():
             costs = np.where(too_similar, costs, np.inf)
         first, second = np.unravel_index(int(np.argmin(costs)), costs.shape)
-        keep, drop = (first, second) if locked[first] or (areas[first] >= areas[second] and not locked[second]) else (second, first)
-        if mix and not locked[keep] and areas[drop] > 0.25 * areas[keep]:
+        keep, drop = (first, second) if areas[first] >= areas[second] else (second, first)
+        if mix and areas[drop] > 0.25 * areas[keep]:
             colors[keep] = np.average(colors[[keep, drop]], axis=0, weights=areas[[keep, drop]])
         areas[keep] += areas[drop]
         rest = np.arange(len(colors)) != drop
-        colors, areas, locked = colors[rest], areas[rest], locked[rest]
-    if fixed is None:
-        colors = colors[np.argsort(-areas)]
-    return colors
+        colors, areas = colors[rest], areas[rest]
+    return colors[np.argsort(-areas)]
 
 
 def _assign(picture: Picture, visible: np.ndarray, sure: np.ndarray, colors: np.ndarray, edges: Edges) -> np.ndarray:

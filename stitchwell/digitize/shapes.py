@@ -5,17 +5,19 @@
 
 """From pixels to the shapes which the stitch engine understands."""
 
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from shapely import make_valid
+from shapely.affinity import affine_transform
 from shapely.geometry import LineString, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from ..artwork import ArtShape
+from ..artwork import ArtShape, Artwork
 from ..fabrics import Fabric
 from .curves import lengths, resample, simplify_line, smooth_values
 from .picture import Picture
@@ -23,6 +25,9 @@ from .picture import Picture
 THREAD_MM = 0.4
 # a satin column needs this many rungs, or a single one, so that it is clear what is a rail and what is a rung
 MIN_RUNGS = 3
+# Shapes may become this much smaller or bigger without lines which are clearly too thin or too wide
+NEARLY_RIGHT = 0.9, 1.12
+NUMBERS = re.compile(r"(-?[\d.]+),(-?[\d.]+)")
 
 
 @dataclass
@@ -163,8 +168,23 @@ def _area_between(left: np.ndarray, right: np.ndarray) -> BaseGeometry:
     return unary_union([piece.buffer(0.01) for piece in pieces])
 
 
-def total_area(shapes: Sequence[ArtShape]) -> Dict[str, float]:
-    areas: Dict[str, float] = {}
-    for shape in shapes:
-        areas[shape.color] = areas.get(shape.color, 0.0) + shape.geometry.area
-    return areas
+def box_around(shapes: Sequence[ArtShape]) -> Tuple[float, float, float, float]:
+    """Left, top, right and bottom in mm."""
+    bounds = np.array([shape.geometry.bounds for shape in shapes])
+    left, top = bounds[:, :2].min(axis=0).tolist()
+    right, bottom = bounds[:, 2:].max(axis=0).tolist()
+    return left, top, right, bottom
+
+
+def place(result: Artwork, width: float) -> None:
+    """Moves the shapes to the middle and gives them exactly this width, if it is nearly right already.  Sets the real size."""
+    if not result.shapes:
+        return
+    left, top, right, bottom = box_around(result.shapes)
+    factor = width / max(right - left, 1e-6)
+    factor = factor if NEARLY_RIGHT[0] < factor < NEARLY_RIGHT[1] else 1.0
+    x, y = (left + right) / 2, (top + bottom) / 2
+    for shape in result.shapes:
+        shape.d = NUMBERS.sub(lambda pair: f"{(float(pair[1]) - x) * factor:.3f},{(float(pair[2]) - y) * factor:.3f}", shape.d)
+        shape.geometry = affine_transform(shape.geometry, [factor, 0, 0, factor, -x * factor, -y * factor])
+    result.width, result.height = (right - left) * factor, (bottom - top) * factor

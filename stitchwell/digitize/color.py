@@ -17,9 +17,13 @@ def to_lab(rgb: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(colors.reshape(-1, 1, 3) if colors.ndim == 2 else colors, cv2.COLOR_RGB2Lab).reshape(colors.shape)
 
 
-def to_hex(lab: Union[Sequence[float], np.ndarray]) -> str:
+def to_rgb(lab: Union[Sequence[float], np.ndarray]) -> np.ndarray:
     rgb = cv2.cvtColor(np.asarray(lab, dtype=np.float32).reshape(1, 1, 3), cv2.COLOR_Lab2RGB).reshape(3)
-    return "#%02x%02x%02x" % tuple(int(channel) for channel in np.clip(np.round(rgb * 255), 0, 255))
+    return np.clip(np.round(rgb * 255), 0, 255).astype(int)
+
+
+def to_hex(lab: Union[Sequence[float], np.ndarray]) -> str:
+    return "#%02x%02x%02x" % tuple(to_rgb(lab))
 
 
 def difference(first: np.ndarray, second: np.ndarray, lightness: float = 1.0) -> np.ndarray:

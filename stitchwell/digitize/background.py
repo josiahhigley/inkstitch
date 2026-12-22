@@ -10,12 +10,17 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from .masks import Slices, components, distance_inside, grow, opened, parts_of, shrink
+from .color import to_rgb
+from .masks import NOTHING, Slices, components, convex_hull, distance_inside, grow, opened, parts_of, shrink
 from .picture import Picture
 
 # this much of the edge of the picture has to look the same to be a plain background
 PLAIN_SHARE = 0.6
 PLAIN_TOLERANCE = 9.0
+# Everything which differs more from the background than this belongs to the picture
+EMPTY_TOLERANCE, EMPTY_TOLERANCE_JPEG = 4.0, 6.5
+# A bay is open on this part of its edge.  Outlines have smaller gaps.
+OPEN_SHARE = 0.05
 
 
 def plain_color(picture: Picture, wanted: bool = False) -> Optional[np.ndarray]:
@@ -24,8 +29,51 @@ def plain_color(picture: Picture, wanted: bool = False) -> Optional[np.ndarray]:
     margin = 3
     edge = np.concatenate([lab[margin], lab[-1 - margin], lab[:, margin], lab[:, -1 - margin]])
     color = _most_common(edge)
+    corners = lab[[margin, margin, -1 - margin, -1 - margin], [margin, -1 - margin, margin, -1 - margin]]
+    if picture.exact and np.ptp(corners, axis=0).max() < 1 and np.linalg.norm(corners[0] - color) > PLAIN_TOLERANCE:
+        # a button with round corners fills the whole picture
+        return corners[0]
     share = (np.linalg.norm(edge - color, axis=1) < PLAIN_TOLERANCE).mean()
     return color if share > (0.3 if wanted else PLAIN_SHARE) else None
+
+
+def content_box(picture: Picture, plain: Optional[np.ndarray]) -> Optional[Tuple[float, float, float, float]]:
+    """Left, top, right and bottom (0...1) of what isn't empty.  plain: the color of the background.  None if nothing is empty or all of it."""
+    if picture.opaque is not None:
+        content = picture.opaque
+    elif plain is not None:
+        content = np.linalg.norm(picture.lab - plain.astype(np.float32), axis=2) > (EMPTY_TOLERANCE if picture.exact else EMPTY_TOLERANCE_JPEG)
+        # specks and the shadows of JPEG files
+        content = opened(content, 0.6) & np.isin(components(content)[1], _large(content, 0.5 * picture.pixels_per_mm ** 2))
+    else:
+        return None
+    rows, columns = np.flatnonzero(content.any(axis=1)), np.flatnonzero(content.any(axis=0))
+    height, width = picture.size
+    if not len(rows) or (len(rows) == height and len(columns) == width):
+        return None
+    return columns[0] / width, rows[0] / height, (columns[-1] + 1) / width, (rows[-1] + 1) / height
+
+
+def add_margin(picture: Picture, plain: Optional[np.ndarray]) -> None:
+    """Some empty background around the picture, so that it isn't taken for a part of what touches the edge."""
+    margin = max(8, round(0.02 * max(picture.size)))
+    if picture.opaque is not None:
+        picture.opaque = np.pad(picture.opaque, margin)
+        picture.rgb, picture.lab = (np.pad(values, ((margin, margin), (margin, margin), (0, 0)), mode="edge") for values in (picture.rgb, picture.lab))
+    elif plain is not None:
+        picture.rgb, picture.lab = (cv2.copyMakeBorder(values, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=color.tolist())
+                                    for values, color in ((picture.rgb, to_rgb(plain).astype(float)), (picture.lab, plain.astype(float))))
+    else:
+        return
+    # the grain stays the same
+    picture.original_size = round(picture.original_size * (1 + 2 * margin / (max(picture.size) - 2 * margin)))
+    picture.width_mm += 2 * margin / picture.pixels_per_mm
+    picture.height_mm += 2 * margin / picture.pixels_per_mm
+
+
+def _large(mask: np.ndarray, area: float) -> np.ndarray:
+    stats = components(mask)[2]
+    return np.flatnonzero(np.append(-1, stats[1:, cv2.CC_STAT_AREA]) > area)
 
 
 def _most_common(colors: np.ndarray) -> np.ndarray:
@@ -40,15 +88,62 @@ def outside_of(same: np.ndarray, pixels_per_mm: float) -> np.ndarray:
     Outlines of drawings have gaps.  What lies behind a gap is inside of the subject, if it is clearly wider than the gap or has
     something around it in nearly all directions.
     """
-    outside = _reachable(same)
-    if not outside.any():
-        return outside
+    if not _reachable(same).any():
+        return np.zeros(same.shape, dtype=bool)
+    # what is large or far away is compared with the size of the picture, and most pictures have an empty margin
+    margin = round(0.12 * max(same.shape))
+    outside = _reachable(np.pad(same, margin, constant_values=True))
     inside = _rooms(outside, pixels_per_mm) | _bays(outside)
-    if not inside.any():
-        return outside
-    inside = _with_straight_gaps(inside, outside, pixels_per_mm)
-    # corners of a room can only be reached through the room
-    return _reachable(outside & ~inside)
+    if inside.any():
+        inside = _with_straight_gaps(inside, outside, pixels_per_mm)
+        # corners of a room can only be reached through the room
+        outside = _reachable(outside & ~inside)
+    return outside[margin:-margin, margin:-margin]
+
+
+def gaps_between_parts(labels: np.ndarray, white: int, lines: np.ndarray, pixels_per_mm: float) -> Tuple[np.ndarray, bool]:
+    """What has the color of the background and is no part of the subject, although there is something on nearly all sides of it.
+
+    lines: the pixels of all lines.  Also returns whether it could just as well be a part of the subject.
+    """
+    result = np.zeros(labels.shape, dtype=bool)
+    outside = labels == NOTHING
+    edge = grow(outside, 1.5) & ~outside
+    outlined = edge.any() and lines[edge].mean() > 0.3
+    parts, along_outside = _parts_at_the_outside(np.where(labels == white, NOTHING, labels), edge)
+    for box, area, size in parts_of(labels == white, margin=3):
+        if (~area & ~_reachable(~area)).any():
+            # there is an eye or something else on it
+            continue
+        around = grow(area, 1.5) & ~area
+        colors = labels[box][around]
+        open_share = (colors == NOTHING).mean()
+        colors = colors[colors != NOTHING]
+        if not len(colors):
+            continue
+        touching = np.bincount(parts[box][around & (labels[box] != NOTHING)], minlength=len(along_outside))
+        # between several parts which have the background on their other side
+        neighbours = ((touching > 0.08 * len(colors)) & (along_outside > 3 * pixels_per_mm)).sum() if open_share < 0.01 else 0
+        if outlined:
+            # A bay like the one between an arm and the body.  An area with a gap in its outline has more colors around it.
+            is_gap = neighbours > 1 or open_share >= OPEN_SHARE and (np.bincount(colors) > 0.03 * len(colors)).sum() == 1
+        else:
+            # a white part of the subject would have no edge where it is open
+            is_gap = open_share >= 0.01 or neighbours > 2 or neighbours > 1 and size > 0.7 * convex_hull(area).sum()
+        if is_gap:
+            result[box] |= area
+    return result, bool(result.any() and not outlined)
+
+
+def _parts_at_the_outside(labels: np.ndarray, edge: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """A number for each connected part of a color, and for each number how many pixels of it are at the edge of the subject."""
+    parts = np.zeros(labels.shape, dtype=np.int32)
+    count = 0
+    for index in np.unique(labels[labels != NOTHING]):
+        number, found, _stats = components(labels == index)
+        parts[found > 0] = found[found > 0] + count
+        count += number - 1
+    return parts, np.bincount(parts[edge], minlength=count + 1)
 
 
 def _rooms(outside: np.ndarray, pixels_per_mm: float) -> np.ndarray:

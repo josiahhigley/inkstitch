@@ -6,7 +6,7 @@
 """Photos: turn them into an illustration, a few calm tones with dark lines on top."""
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -14,8 +14,9 @@ import numpy as np
 from ..artwork import Artwork
 from ..fabrics import Fabric
 from ..model import PictureSettings
-from . import areas, chains, flow, strokes, subject
+from . import areas, chains, features, flow, strokes, subject
 from .color import difference, to_hex
+from .faces import Face, hair_of, important, skin_color
 from .flat import merge_colors
 from .masks import NOTHING, closed, distance_inside, fill_from_neighbours, grow, opened, parts_of
 from .picture import Picture, read_picture
@@ -31,6 +32,10 @@ LARGEST_ZOOM = 2.5
 ROUND_FRAME = "The outline of the subject is not clear, so the picture got a round frame."
 
 
+# from this difference on two people have their own skin threads
+OTHER_SKIN = 10.0
+# how much closer a thread which was chosen for a place is to its colors
+PREFERRED = 20.0
 # mm² of thread: a line of 5 mm, or a dot which is large enough for an eye
 SMALLEST_INK = 2.0
 
@@ -52,6 +57,27 @@ class Study:
     ink: np.ndarray
     # there is a frame around the subject and not its own outline
     framed: bool
+
+
+@dataclass
+class Tone:
+    """A thread which was chosen for a part of a person."""
+    # Lab: the thread, and how this part looks in the study
+    color: np.ndarray
+    seen: np.ndarray
+    # pixels of the study
+    where: np.ndarray
+
+
+@dataclass
+class People:
+    """The skin and the hair of the people somebody took the photo of.  All masks have the size of the study."""
+    skins: List[Tone]
+    # of the most important person who has some
+    hair: Optional[Tone]
+    # faces from the forehead to the chin, and everybody's hair
+    faces: np.ndarray
+    hairs: np.ndarray
 
 
 def look_at(picture: Picture, path: str, settings: PictureSettings, result: Artwork) -> subject.Subject:
@@ -85,8 +111,10 @@ def _enlarged(picture: Picture, path: str, settings: PictureSettings, found: sub
     part = np.s_[round(top * height):round(bottom * height), round(left * width):round(right * width)]
     size = (closer.size[1], closer.size[0])
     soft = cv2.GaussianBlur(found.mask[part].astype(np.float32), (0, 0), 0.002 * width)
+    bigger = size[0] / (part[1].stop - part[1].start)
     return subject.Subject(cv2.resize(soft, size, interpolation=cv2.INTER_CUBIC) > 0.5, found.kind,
-                           cv2.resize(found.interest[part], size, interpolation=cv2.INTER_LINEAR))
+                           cv2.resize(found.interest[part], size, interpolation=cv2.INTER_LINEAR),
+                           [face.moved(part[1].start, part[0].start, bigger) for face in found.faces])
 
 
 def study(picture: Picture, found: subject.Subject) -> Study:
@@ -113,6 +141,36 @@ def study(picture: Picture, found: subject.Subject) -> Study:
         calm += far * (cv2.GaussianBlur(calm, (0, 0), 1.5 * ppm) - calm)
     ink = _ink(light, along, seen, ppm, focus)
     return Study(ppm, seen, calm, focus, light, along, ink, found.kind == "frame")
+
+
+def people_of(picture: Picture, seen: Study, found: List[Face]) -> People:
+    size = seen.seen.shape
+    scale = seen.ppm / picture.pixels_per_mm
+    natural = cv2.resize(picture.lab, (size[1], size[0]), interpolation=cv2.INTER_AREA)
+    result = People([], None, np.zeros(size, dtype=bool), np.zeros(size, dtype=bool))
+    for face in important(found, picture.size):
+        small = face.moved(0, 0, scale)
+        inside = small.oval(size, 1.0, 1.0, 1.05) & seen.seen
+        result.faces |= inside
+        skin, looks = skin_color(picture.lab, face), skin_color(seen.calm, small)
+        if skin is None or looks is None:
+            continue
+        hair, where = hair_of(natural, small, skin, seen.seen)
+        result.hairs |= where
+        if hair is not None and where.any() and result.hair is None:
+            result.hair = Tone(hair, np.median(seen.calm[where], axis=0), where)
+        # a bald head, ears and the neck
+        near = small.oval(size, 1.5, 1.45, 2.0) & seen.seen & ~where
+        inside = inside | near & (np.linalg.norm((seen.calm - looks) * (0.4, 1.0, 1.0), axis=2) < 13)
+        # the same thread for everybody who has nearly the same skin
+        alike = [tone for tone in result.skins if float(difference(tone.color, skin)) < OTHER_SKIN]
+        if alike:
+            alike[0].where |= inside
+        elif len(result.skins) < 2:
+            result.skins.append(Tone(skin, looks, inside))
+    for tone in result.skins:
+        tone.where &= ~result.hairs
+    return result
 
 
 def _focus(found: subject.Subject, size: Tuple[int, int], ppm: float) -> np.ndarray:
@@ -156,8 +214,17 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     found = look_at(picture, path, settings, result)
     visible = found.mask
     seen = study(picture, found)
+    people = people_of(picture, seen, found.faces)
+    portraits = [features.draw(picture, face) for face in important(found.faces, picture.size)]
+    portraits = [portrait for portrait in portraits if portrait.lines or portrait.spots]
+    if portraits:
+        # Eyes, nose and mouth are drawn on purpose, everything else would only be a stain
+        seen.ink[people.faces & ~people.hairs] = 100
+    colors, labels = find_colors(picture, seen, visible, settings.color_count - 1, people)
+    if seen.framed:
+        visible = visible & near_subject(labels, found.interest, picture.pixels_per_mm, people.faces.any())
+        labels[~visible] = NOTHING
     dark, thin, dots = ink_masks(picture, seen, visible, round(16 + 32 * settings.detail))
-    colors, labels = find_colors(picture, seen, visible, settings.color_count - 1)
     labels, _lost = areas.absorb_specks(labels, colors, limits, picture.pixels_per_mm)
     black = ink_color(seen)
     colors = np.vstack([colors, black])
@@ -169,11 +236,44 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     for shape in result.shapes:
         if shape.role == "fill":
             # A photo covers everything with thread, so every area is a little looser and the fabric stays soft
-            shape.params["row_spacing_mm"] = f"{1.2 * fabric.fill_spacing:.3g}"
+            shape.params["row_spacing_mm"] = f"{1.3 * fabric.fill_spacing:.3g}"
+            shape.params["max_stitch_length_mm"] = "4"
             shape.params["fill_underlay_row_spacing_mm"] = f"{max(1.5, fabric.underlay_spacing):.3g}"
-    lines = chains.connected(ink_lines(thin, dots, seen.flow, maker), 2.4, grow(labels == len(colors) - 1, 0.3 * picture.pixels_per_mm), maker)
+    lines = chains.connected(_lines_of(portraits, maker) + ink_lines(thin, dots, seen.flow, maker), 2.4,
+                             grow(labels == len(colors) - 1, 0.3 * picture.pixels_per_mm), maker)
     drawing = chains.to_shape(chains.worth_a_cut(lines, SMALLEST_INK), names[-1], fabric, on_thread=True)
     result.shapes += [drawing] if drawing else []
+
+
+def _lines_of(portraits: List[features.Features], maker: Maker) -> List[chains.Line]:
+    found = [strokes.to_line(stroke, maker, 0.9) for portrait in portraits for stroke in portrait.lines]
+    found += [strokes.spot(spot, maker) for portrait in portraits for spot in portrait.spots]
+    return [line for line in found if line is not None]
+
+
+def near_subject(labels: np.ndarray, interest: np.ndarray, ppm: float, people: bool) -> np.ndarray:
+    """The background of a picture with a frame stays empty: whole areas where hardly anybody looks.
+
+    people: it is known where their bodies are, so a dark suit ends there and not at the other end of a dark wall
+    """
+    interest = cv2.GaussianBlur(interest, (0, 0), 2 * ppm)
+    level = (0.2 if people else 0.15) * float(interest.max())
+    result = np.zeros(labels.shape, dtype=np.uint8)
+    for index in np.unique(labels[labels != NOTHING]):
+        for box, part, _area in parts_of(labels == index):
+            if float(interest[box][part].mean()) > level:
+                result[box][part] = 1
+    # a calm edge, and nothing small on its own
+    if people:
+        result[interest < 0.25 * level] = 0
+    soft = cv2.GaussianBlur(result.astype(np.float32), (0, 0), 1.5 * ppm)
+    pieces = list(parts_of(soft > 0.5))
+    largest = max((area for _box, _part, area in pieces), default=0)
+    near = np.zeros(labels.shape, dtype=bool)
+    for box, part, area in pieces:
+        if area > 0.15 * largest:
+            near[box] |= part
+    return near if near.any() else labels != NOTHING
 
 
 def _without_necks(labels: np.ndarray, radius: float) -> np.ndarray:
@@ -241,28 +341,51 @@ def ink_color(seen: Study) -> np.ndarray:
     return color
 
 
-def find_colors(picture: Picture, seen: Study, visible: np.ndarray, count: int) -> Tuple[np.ndarray, np.ndarray]:
+def find_colors(picture: Picture, seen: Study, visible: np.ndarray, count: int, people: People) -> Tuple[np.ndarray, np.ndarray]:
     """The colors (Lab) of the areas below the lines, and which one every visible pixel has."""
     # what the lines cover doesn't need a color
     free = seen.seen & (seen.ink > 3)
     index = np.arange(free.size, dtype=np.int32).reshape(free.shape)
     calm = seen.calm.reshape(-1, 3)[fill_from_neighbours(index, ~free)] if free.any() else seen.calm
-    colors = _palette(calm, free if free.any() else seen.seen, seen.focus, count)
+    chosen = chosen_tones(people, count)
+    known = np.any([tone.where for tone in chosen], axis=0) if chosen else np.zeros(free.shape, dtype=bool)
+    others = free & ~known if (free & ~known).any() else seen.seen
+    colors = _palette(calm, others, seen.focus, max(count - len(chosen), 1))
+    if chosen:
+        # not nearly the same thread again, and hands and necks don't get another skin because they are in the light
+        colors = colors[[all(float(difference(color, tone.seen, 1.0 if tone is people.hair else 0.4)) > 7 for tone in chosen) for color in colors]]
+        colors = np.vstack([[tone.seen for tone in chosen], colors])
     height, width = picture.size
     # the dark side of a face is still skin and not hair
     costs = [np.minimum(difference(calm, color[None, None], 0.6).astype(np.float32), 40) for color in colors]
+    for cost, tone in zip(costs, chosen):
+        cost -= PREFERRED * tone.where
     small = np.argmin(flow.guided(np.stack(costs, axis=2), calm / 9, 2.2 * seen.ppm), axis=2).astype(np.int16)
     small[~seen.seen] = NOTHING
-    small = _without_patches(small, colors, seen.focus, seen.ppm)
+    small = _without_patches(small, colors, seen.focus, seen.ppm, len(chosen))
     soft = [cv2.resize(cv2.GaussianBlur((small == index).astype(np.float32), (0, 0), 0.4 * seen.ppm), (width, height),
                        interpolation=cv2.INTER_CUBIC) for index in range(len(colors))]
     labels = np.argmax(soft, axis=0).astype(np.int16)
     labels[~visible] = NOTHING
-    return _clear_colors(colors, calm, small), labels
+    colors = _clear_colors(colors, calm, small)
+    if chosen:
+        colors[:len(chosen)] = [tone.color for tone in chosen]
+    return colors, labels
 
 
-def _without_patches(labels: np.ndarray, colors: np.ndarray, focus: np.ndarray, ppm: float) -> np.ndarray:
-    """A tone which hardly differs from what is around it needs a big area, a clear one may be small."""
+def chosen_tones(people: People, count: int) -> List[Tone]:
+    """The most important ones.  count: number of threads.  Nearly black hair is drawn with the dark thread."""
+    tones = people.skins[:max(count - 1, 1)]
+    if people.hair is not None and count > len(tones) and (people.hair.color[0] > 24 or float(np.hypot(*people.hair.color[1:])) > 18):
+        tones = tones + [people.hair]
+    return tones[:count]
+
+
+def _without_patches(labels: np.ndarray, colors: np.ndarray, focus: np.ndarray, ppm: float, chosen: int) -> np.ndarray:
+    """A tone which hardly differs from what is around it needs a big area, a clear one may be small.
+
+    chosen: this many of the first ones are for people
+    """
     result = labels.copy()
     for _round in range(3):
         changed = False
@@ -274,6 +397,7 @@ def _without_patches(labels: np.ndarray, colors: np.ndarray, focus: np.ndarray, 
                 continue
             neighbours, counts = np.unique(around, return_counts=True)
             contrast = float(np.average(difference(colors[index][None], colors[neighbours]), weights=counts))
+            contrast = max(contrast, 16.0) if index < chosen else contrast
             size = area / ppm ** 2 * min(contrast / 16, 2.5) ** 2 * float(focus[box][part].mean()) ** 2
             # thin stripes along edges are no tone
             if size < 22 or (2 * float(distance_inside(part).max()) < 1.8 * ppm and contrast < 40):

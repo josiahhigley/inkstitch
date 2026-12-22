@@ -25,6 +25,9 @@ STITCH_MM = 2.2
 LONGEST_WAY = 70.0
 # steps up to this length between two lines are hardly seen
 SHORT_STEP = 1.3
+# thin lines end this much earlier when the next one starts beside them.  A slanted step looks like a pen which isn't lifted, a square one
+# like a maze.
+SHORTER = 0.7
 # wider stripes need a line of stitches below them
 NEEDS_UNDERLAY = 1.3
 
@@ -119,6 +122,13 @@ def _back(before: Dict[int, int], node: int) -> List[int]:
     return result[::-1]
 
 
+def _without_corners(way: List[int], line_of: np.ndarray) -> List[int]:
+    """Leaves a line one point (1 mm) before the place which is closest to the next line, so that the step is slanted."""
+    lines = line_of[way]
+    return [node for number, node in enumerate(way)
+            if not (1 < number < len(way) - 1 and lines[number - 2] == lines[number - 1] == lines[number] != lines[number + 1])]
+
+
 def connected(lines: List[Line], reach: float, hidden: np.ndarray, maker: Maker) -> List[List[Step]]:
     """Every chain is stitched with one thread.  hidden: pixels where a step to the next line may be.  reach: length of these steps, mm"""
     lines = [line for line in lines if len(line.center) > 1 and lengths(line.center)[-1] > 0.3]
@@ -137,7 +147,7 @@ def connected(lines: List[Line], reach: float, hidden: np.ndarray, maker: Maker)
         else:
             node = way[-1]
             if len(way) > 1:
-                result[-1].append(web.points[way])
+                result[-1].append(web.points[_without_corners(way, web.line_of)])
         index = int(web.line_of[node])
         start, end = web.ends(index)
         result[-1].append((lines[index], node != start))
@@ -162,7 +172,7 @@ def to_shape(chains: List[List[Step]], color: str, fabric: Fabric, on_thread: bo
     on_thread: the lines lie on areas which are stitched already, which hold the fabric
     """
     paths, areas = [], []
-    for chain in chains:
+    for chain in map(_with_slanted_steps, chains):
         stitches: List[np.ndarray] = []
         for step in chain:
             line, backwards = step if isinstance(step, tuple) else (Line(step), False)
@@ -175,6 +185,26 @@ def to_shape(chains: List[List[Step]], color: str, fabric: Fabric, on_thread: bo
     if not paths:
         return None
     return ArtShape(color, " ".join(paths), "run", unary_union(areas), THREAD_MM, {"stroke_method": "manual_stitch"})
+
+
+def _with_slanted_steps(chain: List[Step]) -> List[Step]:
+    result = list(chain)
+    for index, (first, second) in enumerate(zip(chain, chain[1:])):
+        if isinstance(first, tuple) and isinstance(second, tuple) and all(line.rails is None and not line.bold for line, _backwards in (first, second)):
+            result[index] = _shortened(result[index], at_end=True)
+            result[index + 1] = _shortened(second, at_end=False)
+    return result
+
+
+def _shortened(step: Step, at_end: bool) -> Step:
+    assert isinstance(step, tuple)
+    line, backwards = step
+    along = lengths(line.center)
+    if along[-1] < 6 * SHORTER:
+        return step
+    start, end = (SHORTER, along[-1]) if at_end == backwards else (0.0, along[-1] - SHORTER)
+    at = np.concatenate([[start], along[(along > start) & (along < end)], [end]])
+    return Line(np.stack([np.interp(at, along, line.center[:, axis]) for axis in (0, 1)], axis=1)), backwards
 
 
 def _area_of(line: Line) -> BaseGeometry:

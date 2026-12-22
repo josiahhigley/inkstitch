@@ -5,71 +5,57 @@
 
 """What somebody who wants to sew this should know."""
 
-from typing import List, Optional
+from typing import List
 
 import numpy as np
 
+from ..artwork import Artwork
 from ..fabrics import Fabric
-from .masks import NOTHING, components
+from .masks import NOTHING
+from .words import Words, find_words, readable_height
 
+# Artwork.remarks has these texts as they are here, so that others can look for them
 UNREADABLE = "This picture couldn't be opened. Please save it again as PNG or JPG and add it once more."
 EMPTY = "There is nothing to stitch in this picture: it is empty or has only one color."
 ALL_BACKGROUND = "Everything here looked like background. Choose \"Keep the background\" to stitch the whole picture."
+DETAILS_LOST = "{count} tiny details were left out, because thread is too thick for them."
+WORDS_LEFT_OUT = ("The words were left out. They would be only {height} mm high, and nobody could read them. The words will be readable from "
+                  "{width} mm wide on. Or type them with \"Add a name\".")
+WORDS_UNREADABLE = ("The words are only {height} mm high, too small to be read in thread. They will be readable from {width} mm wide on. "
+                    "Or type them with \"Add a name\".")
+WORDS_THIN = "The words are {height} mm high and stitched with thin lines. They look better from {width} mm wide on, or typed with \"Add a name\"."
+WHITE_IS_FABRIC = "White gaps between the parts of this picture stay open, so your fabric shows there."
 
 
-def about_details(lost: int) -> List[str]:
-    if lost < 3:
-        return []
-    return [f"{lost} tiny details were left out, because thread is too thick for them."]
+def add(result: Artwork, text: str, **values: object) -> None:
+    result.remarks.append(text)
+    result.notes.append(text.format(**values))
 
 
-def about_words(height: Optional[float], thin: np.ndarray, fabric: Fabric, ppm: float) -> List[str]:
-    """height: of the smallest letters.  thin: what is thinner than thread, because tiny letters have no color of their own."""
-    heights = [height, height_of_words(np.where(thin, 0, NOTHING), 1, ppm)]
-    height = min((height for height in heights if height is not None), default=None)
-    if height is None or height >= fabric.min_letter_height:
-        return []
-    size = f"{height:.0f} mm" if height >= 1.5 else "only about 1 mm"
-    return [f"The words in this picture are {size} high, that's very small for thread. They look much better if you type them with \"Add a name\"."]
+def keep_words(first: Artwork, again: Artwork) -> None:
+    """The words were left out, and what is left was converted once more.  It doesn't know them any more."""
+    if WORDS_LEFT_OUT in first.remarks:
+        again.notes[:] = [note for note in again.notes if not any(_is(note, text) for text in (WORDS_LEFT_OUT, WORDS_UNREADABLE, WORDS_THIN))]
+        again.remarks[:] = [text for text in again.remarks if text not in (WORDS_LEFT_OUT, WORDS_UNREADABLE, WORDS_THIN)]
+        again.notes += [note for note in first.notes if _is(note, WORDS_LEFT_OUT)]
+        again.remarks.append(WORDS_LEFT_OUT)
 
 
-def height_of_words(labels: np.ndarray, count: int, ppm: float) -> Optional[float]:
-    """The height of the smallest letters in mm.  Letters have the same color, about the same height and stand in a row."""
-    found = []
-    for index in range(count):
-        number, _parts, stats = components(labels == index)
-        if number > 4:
-            # small letters often touch each other
-            boxes = np.array([box for box in stats[1:, :4].tolist() if 0.8 * ppm < box[3] < 25 * ppm
-                              and box[2] < (12 if box[3] < 4 * ppm else 2.2) * box[3]], dtype=float)
-            found += [height / ppm for height in _rows_of_letters(boxes)]
-    return min(found) if found else None
+def _is(note: str, text: str) -> bool:
+    return note.startswith(text.split("{")[0])
 
 
-def _rows_of_letters(boxes: np.ndarray) -> List[float]:
-    result: List[float] = []
-    waiting = boxes[np.argsort(boxes[:, 0])].tolist() if len(boxes) else []
-    while waiting:
-        row = [waiting.pop(0)]
-        for box in list(waiting):
-            if _follows(row[-1], box):
-                row.append(box)
-                waiting.remove(box)
-        widths, heights = np.array(row)[:, 2], np.array(row)[:, 3]
-        # a row of dots or stripes is not a word
-        if len(row) >= 4 and np.ptp(widths) > 0.15 * widths.mean():
-            result.append(float(np.percentile(heights, 75)))
-    return result
+def about_words(result: Artwork, words: List[Words], thin: np.ndarray, left_out: bool, fabric: Fabric, ppm: float) -> None:
+    """thin: what is thinner than thread, because tiny letters have no color of their own.  left_out: the small ones were not stitched."""
+    heights = [row.height for row in words + find_words(np.where(thin, 0, NOTHING), 1, ppm)]
+    if not heights or min(heights) >= fabric.min_letter_height:
+        return
+    height, readable = min(heights), readable_height(fabric)
+    good = fabric.min_letter_height if height >= readable else readable
+    text = WORDS_THIN if height >= readable else WORDS_LEFT_OUT if left_out else WORDS_UNREADABLE
+    add(result, text, height=f"{height:.0f}" if height >= 1.5 else "1", width=5 * int(np.ceil(result.width * good / height / 5)))
 
 
-def _follows(last: List[float], box: List[float]) -> bool:
-    height = max(last[3], box[3])
-    gap = box[0] - (last[0] + last[2])
-    same_line = abs(last[1] + last[3] - box[1] - box[3]) < 0.3 * height or abs(last[1] - box[1]) < 0.15 * height
-    return same_line and min(last[3], box[3]) > 0.55 * height and -0.1 * height < gap < 1.2 * height
-
-
-def about_nothing(labels: np.ndarray, removed: bool) -> List[str]:
-    if (labels != NOTHING).any():
-        return []
-    return [ALL_BACKGROUND if removed else EMPTY]
+def about_nothing(result: Artwork, labels: np.ndarray, removed: bool) -> None:
+    if not (labels != NOTHING).any():
+        add(result, ALL_BACKGROUND if removed else EMPTY)

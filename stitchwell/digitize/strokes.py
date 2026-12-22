@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from shapely.geometry import Polygon
 
 from .areas import slice_into_rails
 from .chains import Line
@@ -143,12 +144,19 @@ def dots(mask: np.ndarray, maker: Maker) -> List[Line]:
     result = []
     for box, part, _area in parts_of(mask, margin=round(ppm)):
         for polygon in polygons_of(part, ppm, 0.25, 0.3 * ppm ** 2):
-            rails = slice_into_rails(polygon, maker.fabric.max_satin_width * ppm, 0.2 * ppm)
-            if rails is not None:
-                left, right = (maker.to_mm(rail + (box[1].start, box[0].start)) for rail in rails)
-                across = (right - left) / np.maximum(np.hypot(*(right - left).T), 1e-6)[:, None] * maker.fabric.pull_compensation / 2
-                result.append(Line((left + right) / 2, rails=(left - across, right + across)))
-    return result
+            result.append(spot(np.array(polygon.exterior.coords) + (box[1].start, box[0].start), maker))
+    return [line for line in result if line is not None]
+
+
+def spot(outline: np.ndarray, maker: Maker) -> Optional[Line]:
+    """One filled spot.  outline: pixels of the picture"""
+    ppm = maker.picture.pixels_per_mm
+    rails = slice_into_rails(Polygon(outline).buffer(0), maker.fabric.max_satin_width * ppm, 0.2 * ppm)
+    if rails is None:
+        return None
+    left, right = (maker.to_mm(rail) for rail in rails)
+    across = (right - left) / np.maximum(np.hypot(*(right - left).T), 1e-6)[:, None] * maker.fabric.pull_compensation / 2
+    return Line((left + right) / 2, rails=(left - across, right + across))
 
 
 def is_dot(part: np.ndarray, area: int) -> bool:

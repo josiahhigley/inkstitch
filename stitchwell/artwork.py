@@ -40,6 +40,8 @@ class Artwork:
     shapes: List[ArtShape]
     # remarks for the user about what has been changed, e.g. "14 tiny details were left out."
     notes: List[str] = field(default_factory=list)
+    # which of the texts in digitize/remarks.py these are, before numbers were put into them
+    remarks: List[str] = field(default_factory=list)
     # How well this picture will sew: "good", "fair" or "poor", and the reason in one plain sentence
     grade: str = "good"
     advice: str = ""

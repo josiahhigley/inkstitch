@@ -5,7 +5,7 @@
 
 """Which part of a photo is stitched: the person, the pet or the thing it was taken of."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import cv2
@@ -13,11 +13,17 @@ import numpy as np
 
 from .. import native
 from ..model import PictureSettings
+from . import faces as face_finder
+from .faces import Face
 from .masks import closed, components, distance_inside, distance_to, grow, opened, parts_of
 from .picture import Picture
 
 # the longer side of the pictures which are used for looking around, in pixels
-SMALL, MEDIUM = 96, 360
+SMALL, MEDIUM = 96, 320
+# how far a head reaches beyond the box of its face, in sizes of the box
+HAIR_ABOVE, HAIR_ASIDE = 0.5, 0.35
+# the background is taken for bigger or smaller at the start.  Where the results differ, the outline is a matter of luck.
+ATTEMPTS = (1.0, 1.25, 0.8)
 
 
 @dataclass
@@ -28,21 +34,73 @@ class Subject:
     kind: str
     # 0...1: how much somebody would look at this place
     interest: np.ndarray
+    # of people and pets, in pixels of the mask, the biggest one first
+    faces: List[Face] = field(default_factory=list)
 
 
 def find(picture: Picture, path: str, settings: PictureSettings) -> Subject:
-    interest = interest_of(picture)
-    full = cv2.resize(interest, (picture.size[1], picture.size[0]), interpolation=cv2.INTER_CUBIC)
+    found = face_finder.find(picture.rgb)
+    view = _View(picture, found)
+    whole = np.ones(picture.size, dtype=bool)
     if picture.opaque is not None:
-        return Subject(picture.opaque, "cut", full)
+        return Subject(picture.opaque, "cut", view.full(view.interest), found)
     if settings.background == "keep":
-        return Subject(np.ones(picture.size, dtype=bool), "all", full)
+        return Subject(whole, "all", view.full(view.interest), found)
     mask = _of_system(picture, path, settings.crop)
-    if mask is None:
-        mask = _cut_out(picture, interest, settings.background == "remove")
     if mask is not None:
-        return Subject(mask, "cut", full)
-    return Subject(_frame(interest, picture.size), "frame", full)
+        mask = _with_heads(view, mask)
+    if mask is None:
+        mask = _cut_out(view, settings.background == "remove")
+    if mask is not None:
+        return Subject(mask, "cut", view.full(view.interest), found)
+    return Subject(_frame(view), "frame", view.full(view.interest), found)
+
+
+class _View:
+    """A small copy of the picture, and what is known about it before anything is cut out."""
+
+    def __init__(self, picture: Picture, found: List[Face]) -> None:
+        self.size = picture.size
+        self.scale = MEDIUM / max(picture.size)
+        self.rgb = cv2.resize(picture.rgb, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+        self.lab = cv2.resize(picture.lab, (self.rgb.shape[1], self.rgb.shape[0]), interpolation=cv2.INTER_AREA)
+        self.shape = self.lab.shape[0], self.lab.shape[1]
+        self.heads = [face.moved(0, 0, self.scale) for face in face_finder.important(found, picture.size)]
+        self.pets = [face.moved(0, 0, self.scale) for face in found if not face.person and face.height > 0.12 * max(picture.size)]
+        self.head_zone, self.body_zone = np.zeros(self.shape, dtype=bool), np.zeros(self.shape, dtype=bool)
+        for face in self.heads:
+            self.head_zone |= _head_zone(face, self.shape)
+            self.body_zone |= _body_zone(face, self.shape)
+        self.people = cv2.GaussianBlur(np.maximum(self.head_zone * 1.0, self.body_zone * 0.6).astype(np.float32), (0, 0), 0.015 * MEDIUM)
+        self.interest = interest_of(self.lab)
+        if self.heads:
+            # who is in front of a flag or a street is still more important than the flag
+            self.interest = np.maximum(0.6 * self.interest, self.people)
+        elif self.pets:
+            # it isn't known on which side the body of an animal is
+            pets = np.max([np.maximum(face.oval(self.shape, 1.3, 1.5, 1.2) * 1.0, face.oval(self.shape, 2.2, 1.0, 3.2) * 0.4) for face in self.pets], axis=0)
+            self.interest = np.maximum(0.6 * self.interest, cv2.GaussianBlur(pets.astype(np.float32), (0, 0), 0.015 * MEDIUM))
+
+    def full(self, image: np.ndarray) -> np.ndarray:
+        return cv2.resize(image.astype(np.float32), (self.size[1], self.size[0]), interpolation=cv2.INTER_CUBIC)
+
+
+def _head_zone(face: Face, size: Tuple[int, int]) -> np.ndarray:
+    return face.oval(size, 1 + 2 * HAIR_ASIDE, 1 + 2 * HAIR_ABOVE, 1.12)
+
+
+def _neck(face: Face, size: Tuple[int, int]) -> np.ndarray:
+    """Every head is on a body, also if there is a black collar in front of a black wall."""
+    rows, columns = np.mgrid[0:size[0], 0:size[1]].astype(np.float32)
+    below = (rows - face.top) / face.height
+    return (below > 0.8) & (below < 1.35) & (np.abs(columns - face.center[0]) < 0.25 * face.width)
+
+
+def _body_zone(face: Face, size: Tuple[int, int]) -> np.ndarray:
+    """Below a face there is a person, even if the shirt is plain and nothing to look at."""
+    rows, columns = np.mgrid[0:size[0], 0:size[1]].astype(np.float32)
+    below = (rows - face.top - 0.95 * face.height) / face.height
+    return (below > 0) & (below < 7) & (np.abs(columns - face.center[0]) < face.width * np.clip(0.4 + 2.0 * below, 0.4, 1.5))
 
 
 def _of_system(picture: Picture, path: str, crop: Optional[List[float]]) -> Optional[np.ndarray]:
@@ -61,10 +119,8 @@ def _of_system(picture: Picture, path: str, crop: Optional[List[float]]) -> Opti
 
 # ----------------------------------------------------------------------------------------------------- where to look
 
-def interest_of(picture: Picture) -> np.ndarray:
+def interest_of(lab: np.ndarray) -> np.ndarray:
     """0...1 on a small copy: what is sharp, what differs from the edge of the picture, and what is in the middle."""
-    scale = MEDIUM / max(picture.size)
-    lab = cv2.resize(picture.lab, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     height, width = lab.shape[:2]
     different = cv2.resize(_far_from_border(lab), (width, height), interpolation=cv2.INTER_CUBIC)
     y, x = np.mgrid[0:height, 0:width]
@@ -130,38 +186,138 @@ def _geodesic(lab: np.ndarray, sources: np.ndarray) -> np.ndarray:
 
 # ------------------------------------------------------------------------------------------------------------ cut out
 
-def _cut_out(picture: Picture, interest: np.ndarray, wanted: bool) -> Optional[np.ndarray]:
-    """The mask of the subject.  None: its outline is not clear."""
-    height, width = interest.shape
-    rgb = cv2.resize(picture.rgb, (width, height), interpolation=cv2.INTER_AREA)
-    lab = cv2.resize(picture.lab, (width, height), interpolation=cv2.INTER_AREA)
-    level = float(np.clip(_threshold(interest), 0.3, 0.6))
+def _cut_out(view: _View, wanted: bool) -> Optional[np.ndarray]:
+    """The mask of the subject, or None if its outline isn't sure.  wanted: the user wants to get rid of the background."""
+    attempts = [mask for mask in (_attempt(view, boldness) for boldness in ATTEMPTS) if mask is not None]
+    if len(attempts) < len(ATTEMPTS):
+        return None
+    # what most of them say changes much less from one copy of the picture to the next one than each of them
+    votes = np.sum(attempts, axis=0)
+    subject = _whole(votes > len(ATTEMPTS) / 2, view.shape[1])
+    if not subject.any():
+        return None
+    if wanted or _is_convincing(view, subject, _agreement(attempts)):
+        result = _with_heads(view, view.full(cv2.GaussianBlur(subject.astype(np.float32), (0, 0), 2.0)) > 0.5)
+        if result is not None:
+            return result
+    # not good enough for scissors, but what is outside is probably less important
+    likely = cv2.GaussianBlur((votes / len(ATTEMPTS)).astype(np.float32), (0, 0), 0.03 * MEDIUM)
+    view.interest *= np.maximum(0.3 + 0.7 * likely, np.minimum(1.5 * view.people, 1))
+    return None
+
+
+def _agreement(attempts: List[np.ndarray]) -> float:
+    """0...1: intersection divided by union of the two which are most alike.  They decide what the majority is."""
+    pairs = [(first, second) for number, first in enumerate(attempts) for second in attempts[:number]]
+    return float(max((first & second).sum() / max((first | second).sum(), 1) for first, second in pairs))
+
+
+def _attempt(view: _View, boldness: float) -> Optional[np.ndarray]:
+    """The mask of the subject on the small copy.  boldness: more than 1 takes less for the background at the start."""
+    width = view.shape[1]
+    interest = view.interest
+    level = float(np.clip(_threshold(interest), 0.3, 0.6)) / boldness
     mask = np.where(interest > level, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
     mask[interest < 0.35 * level] = cv2.GC_BGD
-    mask[interest > level + 0.65 * (1 - level)] = cv2.GC_FGD
+    mask[(interest > level + 0.65 * (1 - level)) & ~view.head_zone] = cv2.GC_FGD
     side = max(2, round(0.015 * width))
     for border in (np.s_[:side, :], np.s_[:, :side], np.s_[:, -side:]):
         mask[border][interest[border] < level] = cv2.GC_BGD
-    mask[(mask != cv2.GC_FGD) & _bodies(lab, interest > 0.7 * level)] = cv2.GC_PR_FGD
+    mask[(view.head_zone | view.body_zone) & (mask == cv2.GC_BGD)] = cv2.GC_PR_BGD
+    mask[view.head_zone] = cv2.GC_PR_FGD
+    for face in view.heads:
+        # not everybody has hair which stands up, and above it there is nothing
+        above = face.oval(view.shape, 2.2, 3.5, 0.0) & ~face.oval(view.shape, 1.5, 1.6, 1.0) & ~view.body_zone
+        mask[above & (mask != cv2.GC_BGD)] = cv2.GC_PR_BGD
+    sure = np.zeros(view.shape, dtype=bool)
+    for face in view.heads:
+        sure |= face.oval(view.shape, 0.9, 1.0, 1.0) | _neck(face, view.shape)
+    mask[sure] = cv2.GC_FGD
     if not (mask == cv2.GC_BGD).any() or not np.isin(mask, (cv2.GC_FGD, cv2.GC_PR_FGD)).any():
         return None
-    calm = cv2.bilateralFilter(rgb, 7, 30, 5)[:, :, ::-1].copy()
-    subject = _grab_cut(calm, mask, 5)
+    calm = cv2.bilateralFilter(view.rgb, 7, 30, 5)[:, :, ::-1].copy()
+    subject = _grab_cut(calm, mask, 3)
     # Now it is known better what is common outside, for example the lawn between the legs of a dog
     mask = np.where(subject, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
     mask[distance_to(subject) > 0.06 * width] = cv2.GC_BGD
     mask[distance_inside(subject) > 0.03 * width] = cv2.GC_FGD
-    mask[_like_background(lab, subject)] = cv2.GC_BGD
-    subject = _whole(_grab_cut(calm, mask, 2), width)
-    if not 0.04 < subject.mean() < 0.93 or not (wanted or _is_convincing(lab, subject, interest)):
+    mask[_like_background(view.lab, subject)] = cv2.GC_BGD
+    mask[view.head_zone & (mask == cv2.GC_BGD)] = cv2.GC_PR_BGD
+    mask[sure] = cv2.GC_FGD
+    subject = _whole(_grab_cut(calm, mask, 1), width)
+    return subject if 0.04 < subject.mean() < 0.93 else None
+
+
+def _with_heads(view: _View, mask: np.ndarray) -> Optional[np.ndarray]:
+    """The mask with the whole head of everybody.  None: a head can't be cut out."""
+    if not view.heads:
+        return mask
+    small = cv2.resize(mask.astype(np.float32), (view.shape[1], view.shape[0]), interpolation=cv2.INTER_AREA) > 0.5
+    if not all(_has_neck(small, face) for face in view.heads):
         return None
-    without_hair = subject.sum()
-    subject = _with_hair(lab, subject)
-    if subject.sum() > without_hair and not wanted:
-        # Where the hair ends is only a guess: long hair would be cut off
-        return None
-    soft = cv2.resize(cv2.GaussianBlur(subject.astype(np.float32), (0, 0), 2.0), (picture.size[1], picture.size[0]), interpolation=cv2.INTER_CUBIC)
-    return soft > 0.5
+    result, added = mask, small.copy()
+    for face in view.heads:
+        if not _has_head(small, face):
+            added |= _head(view, small, face)
+    if (added & ~small).any():
+        added = closed(added, 0.01 * MEDIUM)
+        if not all(_has_head(added, face) for face in view.heads):
+            return None
+        result = mask | (view.full(cv2.GaussianBlur((added & ~small).astype(np.float32), (0, 0), 1.5)) > 0.4)
+    wall = added & ~_without_wall(view, added)
+    if wall.any():
+        result = result & ~(view.full(cv2.GaussianBlur(wall.astype(np.float32), (0, 0), 1.0)) > 0.4)
+    return result
+
+
+def _without_wall(view: _View, mask: np.ndarray) -> np.ndarray:
+    """What is above the hair of somebody and has another color is a piece of the background which was caught between head and edge."""
+    result = mask
+    for face in view.heads:
+        skin = face_finder.skin_color(view.lab, face)
+        if skin is None:
+            continue
+        hair, where = face_finder.hair_of(view.lab, face, skin, mask)
+        columns = np.flatnonzero(where.any(axis=0))
+        above = np.zeros(mask.shape, dtype=bool)
+        if hair is None or len(columns) < 0.6 * face.width:
+            continue
+        tops = np.argmax(where, axis=0)
+        for column in columns:
+            above[:tops[column], column] = True
+        above &= mask & face.oval(mask.shape, 1.3, 3.5, 0.0)
+        different = (np.linalg.norm(view.lab - hair, axis=2) > 14) & (np.linalg.norm(view.lab - skin, axis=2) > 14)
+        # a hat has a face below it and not hair with a wall
+        if above.any() and different[above].mean() > 0.7 and above[:3].any():
+            result = result & ~grow(above, 1)
+    return result
+
+
+def _has_head(mask: np.ndarray, face: Face) -> bool:
+    """The face with ears and chin, and what is just above it: hair, or the top of a bald head."""
+    head = face.oval(mask.shape[:2], 1.05, 1.3, 1.0)
+    return float(mask[head].mean()) > 0.97 if head.any() else True
+
+
+def _has_neck(mask: np.ndarray, face: Face) -> bool:
+    """Nobody wants a head which floats in the air."""
+    below = _body_zone(face, mask.shape[:2])
+    below[min(int(face.top + 1.7 * face.height), mask.shape[0]):] = False
+    return float(mask[below].mean()) > 0.6 if below.any() else True
+
+
+def _head(view: _View, subject: np.ndarray, face: Face) -> np.ndarray:
+    """Cuts out the head again, knowing where it is."""
+    zone, near = _head_zone(face, view.shape), face.oval(view.shape, 3.2, 3.2, 2.0)
+    mask = np.where(zone, cv2.GC_PR_FGD, cv2.GC_BGD).astype(np.uint8)
+    mask[subject & zone] = cv2.GC_PR_FGD
+    mask[subject & ~zone] = cv2.GC_FGD
+    mask[face.oval(view.shape, 1.05, 1.3, 1.0) | _neck(face, view.shape)] = cv2.GC_FGD
+    rows, columns = np.flatnonzero(near.any(axis=1)), np.flatnonzero(near.any(axis=0))
+    box = np.s_[rows[0]:rows[-1] + 1, columns[0]:columns[-1] + 1]
+    result = np.zeros(view.shape, dtype=bool)
+    result[box] = _grab_cut(view.rgb[box][:, :, ::-1].copy(), mask[box].copy(), 4)
+    return result & (zone | _neck(face, view.shape))
 
 
 def _grab_cut(bgr: np.ndarray, mask: np.ndarray, rounds: int) -> np.ndarray:
@@ -241,72 +397,38 @@ def _joined(subject: np.ndarray) -> np.ndarray:
     return result
 
 
-def _is_convincing(lab: np.ndarray, subject: np.ndarray, interest: np.ndarray) -> bool:
+def _is_convincing(view: _View, subject: np.ndarray, agreement: float) -> bool:
     """The outline follows real edges nearly everywhere, and what is inside is what people look at."""
+    interest = view.interest
+    clearly = float(interest[subject].mean() / max(interest[~subject].mean(), 1e-6))
     # shoulders often reach the sides of the picture, heads don't
     upper = subject[:round(0.55 * subject.shape[0])]
-    if np.concatenate([upper[0], upper[:, 0], upper[:, -1]]).mean() > 0.3:
-        return False
-    clearly = float(interest[subject].mean() / max(interest[~subject].mean(), 1e-6))
-    if clearly < 1.6:
-        return False
+    at_border = float(np.concatenate([upper[0], upper[:, 0], upper[:, -1]]).mean())
     contours, _hierarchy = cv2.findContours(subject.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    height, width = subject.shape
-    around = sum(cv2.arcLength(contour, True) for contour in contours)
     # islands of lawn and frayed edges make a long outline
-    if around ** 2 / (4 * np.pi * subject.sum()) > 7:
-        return False
+    ragged = sum(cv2.arcLength(contour, True) for contour in contours) ** 2 / (4 * np.pi * subject.sum())
     points = np.concatenate(contours)[:, 0]
     margin = 6
-    points = points[(points > margin).all(axis=1) & (points < (width - margin, height - margin)).all(axis=1)]
+    points = points[(points > margin).all(axis=1) & (points < (subject.shape[1] - margin, subject.shape[0] - margin)).all(axis=1)]
     if len(points) < 20:
         return False
-    return bool((_step_at(lab, subject, points, margin) > 14).mean() > (0.88 if clearly < 5.5 else 0.72))
+    along_edges = float(np.clip(_step_at(view.lab, subject, points, margin) / 7 - 1.5, 0, 1).mean())
+    # a face makes up for a weak edge between dark hair and a dark wall
+    needed = float(np.interp(clearly, (2.0, 3.7, 6.0, 8.0), (0.92, 0.9, 0.75, 0.7))) + 0.15 * (1 - agreement)
+    if view.heads or view.pets:
+        needed -= 0.06
+    return along_edges > needed and clearly > 1.8 and ragged < 7 and at_border < 0.3
 
 
 def faces(lab: np.ndarray, where: np.ndarray, smallest: float, gap: float = 0) -> List[Tuple[int, int, np.ndarray]]:
-    """Compact places with the color of skin on a small copy: top, left, mask.  Arms and hands are long or have fingers.
-
-    smallest: share of the picture.  gap: size of eyes and other things which may lie between skin
-    """
-    chroma, hue = np.hypot(lab[..., 1], lab[..., 2]), np.degrees(np.arctan2(lab[..., 2], lab[..., 1]))
-    skin = where & (lab[..., 0] > 35) & (chroma > 10) & (chroma < 48) & (hue > 15) & (hue < 75)
+    """The faces of people on a small copy: top, left, mask.  smallest: share of the picture.  See also faces.height_of_biggest."""
+    rgb = np.clip(cv2.cvtColor(lab.astype(np.float32), cv2.COLOR_Lab2RGB) * 255, 0, 255).astype(np.uint8)
     result = []
-    for box, part, area in parts_of(opened(closed(skin, gap) if gap else skin, 2)):
-        height, width = part.shape
-        # often together with the neck
-        compact = 0.5 < height / width < 2.6 and area > 0.5 * height * width
-        # fruits have such colors too, but not everywhere the same one
-        if area > smallest * lab[..., 0].size and compact and skin[box][part].mean() > 0.7 and chroma[box][part].std() < 7:
-            result.append((box[0].start, box[1].start, part))
+    for face in face_finder.find(rgb):
+        for box, part, area in parts_of(face.oval(where.shape[:2])):
+            if face.person and area > smallest * where.size and where[box][part].mean() > 0.5:
+                result.append((box[0].start, box[1].start, part))
     return result
-
-
-def _bodies(lab: np.ndarray, where: np.ndarray) -> np.ndarray:
-    """Below a face there is a person, even if the shirt is plain and nothing to look at."""
-    height, width = where.shape
-    rows, columns = np.mgrid[0:height, 0:width]
-    result = np.zeros(where.shape, dtype=bool)
-    for top, left, part in faces(lab, where, 0.012):
-        if top + part.shape[0] / 2 < 0.6 * height and part.sum() < 0.3 * where.size:
-            below = rows - top - 0.9 * part.shape[0]
-            result |= (below > 0) & (np.abs(columns - left - part.shape[1] / 2) < 0.6 * part.shape[1] + 0.8 * below)
-    return result
-
-
-def _with_hair(lab: np.ndarray, subject: np.ndarray) -> np.ndarray:
-    """Dark hair in front of something dark gets lost.  A face which touches the outline at its top is a sign for that."""
-    dark = lab[..., 0] < 42
-    result = subject.copy()
-    rows, columns = np.mgrid[0:subject.shape[0], 0:subject.shape[1]]
-    for top, left, part in faces(lab, subject, 0.002):
-        width = part.shape[1]
-        middle = range(width // 4, width - width // 4)
-        above = [(max(0, top + int(np.argmax(part[:, column])) - 7), left + column) for column in middle]
-        if np.mean([not subject[place] and dark[place] for place in above]) > 0.5:
-            hair = ((columns - left - width / 2) / (0.58 * width)) ** 2 + ((rows - top - 0.3 * width) / (0.56 * width)) ** 2 < 1
-            result |= hair & dark
-    return closed(result, 3) if result.sum() > subject.sum() else subject
 
 
 def _step_at(lab: np.ndarray, subject: np.ndarray, points: np.ndarray, margin: int) -> np.ndarray:
@@ -321,22 +443,24 @@ def _step_at(lab: np.ndarray, subject: np.ndarray, points: np.ndarray, margin: i
 
 # -------------------------------------------------------------------------------------------------------------- frame
 
-def _frame(interest: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
+def _frame(view: _View) -> np.ndarray:
     """An oval around what is interesting, or a rounded rectangle if this is nearly everything."""
-    height, width = interest.shape
+    height, width = view.shape
     ranges = []
     for axis, length in ((0, width), (1, height)):
-        total = np.cumsum(interest.sum(axis=axis))
+        total = np.cumsum(view.interest.sum(axis=axis))
         first, last = np.searchsorted(total / total[-1], (0.04, 0.96))
         # rather too much than a head without hair
-        ranges.append((max(first - 0.12 * (last - first), 0) / length, min(last + 0.12 * (last - first), length) / length))
+        ranges.append((max(first - 0.2 * (last - first), 0) / length, min(last + 0.2 * (last - first), length) / length))
     (left, right), (top, bottom) = ranges
-    y, x = np.mgrid[0:size[0], 0:size[1]].astype(np.float32)
-    x, y = (x + 0.5) / size[1], (y + 0.5) / size[0]
-    if (right - left) * (bottom - top) > 0.6:
-        left = top = 0.0
-        right = bottom = 1.0
+    y, x = np.mgrid[0:view.size[0], 0:view.size[1]].astype(np.float32)
+    x, y = (x + 0.5) / view.size[1], (y + 0.5) / view.size[0]
     # between an ellipse and a rectangle
-    power = 5.0 if right - left > 0.99 else 2.6
+    power = float(np.interp((right - left) * (bottom - top), (0.4, 0.8), (2.6, 5.0)))
     u, v = np.abs(2 * (x - left) / (right - left) - 1), np.abs(2 * (y - top) / (bottom - top) - 1)
-    return u ** power + v ** power < 1
+    result = u ** power + v ** power < 1
+    zone = np.zeros(view.shape, dtype=bool)
+    for face in view.heads + view.pets:
+        zone |= _head_zone(face, view.shape)
+    # an oval would cut off the head of somebody at the edge
+    return np.ones(view.size, dtype=bool) if zone.any() and result[view.full(zone) > 0.5].mean() < 0.99 else result

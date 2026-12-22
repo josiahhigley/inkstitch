@@ -46,6 +46,11 @@ def closed(mask: np.ndarray, radius: float) -> np.ndarray:
     return (shrink(grow(padded, radius), radius) | padded)[size:-size, size:-size]
 
 
+def convex_hull(mask: np.ndarray) -> np.ndarray:
+    points = np.argwhere(mask)[:, ::-1].astype(np.int32)
+    return cv2.fillConvexPoly(np.zeros(mask.shape, dtype=np.uint8), cv2.convexHull(points), 1) > 0 if len(points) else mask
+
+
 def components(mask: np.ndarray, diagonal: bool = True) -> Tuple[int, np.ndarray, np.ndarray]:
     """Number of parts (the first one is number 1), the number of the part for each pixel, statistics of OpenCV."""
     count, parts, stats, _centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8 if diagonal else 4)

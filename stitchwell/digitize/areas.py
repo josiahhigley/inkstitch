@@ -10,18 +10,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from shapely.affinity import scale, translate
 from shapely.geometry import LineString, Polygon
 
 from ..artwork import ArtShape
+from ..fabrics import Fabric
 from .color import difference
 from .curves import polygons_of
 from .masks import (NOTHING, closed, components, distance_inside, distance_to, fill_from_neighbours, grow, opened, parts_of)
 from .shapes import Maker
 
 UNKNOWN = -2
-# How far colors reach below what is on top of them.  Fabric pulls together and would show between them.
-OVERLAP_MM = 0.6
-BELOW_LINES_MM = 0.8
 # lightness, 0...100
 DARK = 35.0
 
@@ -37,6 +36,8 @@ class Limits:
     smooth: float = 0.3
     # small details have to differ this much from what is around them
     contrast: float = 22.0
+    # smaller holes are filled, compared with specks
+    hole: float = 0.5
     # Outlines this close to a circle, an ellipse or a straight line become perfect
     tolerance: float = 0.12
 
@@ -61,7 +62,7 @@ def absorb_specks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm: f
                 dark = NOTHING not in (index, outside) and max(colors[index][0], colors[outside][0]) < DARK
                 if size >= limits.speck and not (dark and contrast < limits.contrast):
                     continue
-                if _is_detail(part, size, contrast, limits, ppm) if index != NOTHING else size >= 0.5 * limits.speck:
+                if _is_detail(part, size, contrast, limits, ppm) if index != NOTHING else size >= limits.hole * limits.speck:
                     continue
                 lost += index != NOTHING and size > 0.4 and contrast > 12
                 if len(neighbours) == 1:
@@ -197,7 +198,21 @@ def _rays_of(part: np.ndarray, ppm: float) -> List[np.ndarray]:
     return result
 
 
-def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float, covered: Optional[np.ndarray] = None) -> np.ndarray:
+def _overlap(fabric: Fabric) -> float:
+    """How far colors reach below what is on top of them, in mm.  Fabric pulls together and would show between them.
+
+    Both sides also get wider by the compensation for the fabric.
+    """
+    return max(0.3, 0.9 - 1.5 * fabric.pull_compensation)
+
+
+def _wide_line(fabric: Fabric) -> float:
+    """Wider lines inside of an area have nothing of it below them, in mm.  On rough fabrics there is more thread anyway."""
+    return 3.8 - 3.5 * fabric.pull_compensation
+
+
+def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float, fabric: Fabric,
+             covered: Optional[np.ndarray] = None) -> np.ndarray:
     """The areas below the lines: every area reaches a little below the lines at its edge.
 
     covered: where the stitches of the lines are.  There must be no hole where they are narrower than in the picture.
@@ -217,9 +232,9 @@ def area_map(labels: np.ndarray, line_masks: Dict[int, np.ndarray], ppm: float, 
     filled = result.copy()
     # A line inside of an area doesn't cut it into pieces
     for index in np.unique(result[known]):
-        inside = closed(result == index, 2.1 * ppm) & lines
+        inside = closed(result == index, _wide_line(fabric) / 2 * ppm) & lines
         filled[inside & (filled == UNKNOWN)] = index
-    below = lines & (distance_to(known) <= BELOW_LINES_MM * ppm)
+    below = lines & (distance_to(known) <= _overlap(fabric) * ppm)
     filled[below] = nearest[below]
     if covered is not None:
         with_edge = fill_from_neighbours(result, result == UNKNOWN)
@@ -250,7 +265,7 @@ class AreaMaker:
 
     def add_all(self, areas: np.ndarray, details: np.ndarray, order: Sequence[int]) -> None:
         """areas: a map of the areas, details: a map of everything which can be seen, order: labels from the bottom to the top."""
-        ppm = self.maker.picture.pixels_per_mm
+        ppm, overlap = self.maker.picture.pixels_per_mm, _overlap(self.maker.fabric)
         level = np.full(len(self.names) + 2, 99)
         for position, label in enumerate(order):
             level[label] = position
@@ -258,37 +273,60 @@ class AreaMaker:
         for position, label in enumerate(order):
             mask = opened(areas == label, 0.4 * self.limits.narrow * ppm)
             for box, part, _area in parts_of(mask, margin=round(2 * ppm), diagonal=False):
-                below = grow(part, OVERLAP_MM * ppm) & (level_map[box] > position)
+                below = grow(part, overlap * ppm) & (level_map[box] > position)
                 part = _fill_small_holes(part | below, details[box], ppm)
                 for polygon in polygons_of(part, ppm, self.limits.smooth, self.limits.contrast_speck * 0.7 * ppm ** 2,
                                            self.limits.tolerance):
                     self.areas.append(Area(label, _moved(polygon, box), position))
 
     def shapes(self) -> List[ArtShape]:
-        fills: List[Area] = []
-        for area in self.areas:
-            area.shape = self._satin(area)
-            if area.shape is None:
-                fills.append(area)
+        fills: List[List[Area]] = []
+        for group in _equal_shapes(self.areas):
+            if not self._make_satin(group):
+                fills.append(group)
         _choose_angles(fills)
-        for area in fills:
+        for area in [area for group in fills for area in group]:
             area.shape = self.maker.fill(self.names[area.label], area.polygon, area.angle)
         return [area.shape for area in self.areas if area.shape is not None]
 
-    def _satin(self, area: Area) -> Optional[ArtShape]:
-        """Small round, long or pointed shapes look best with stitches from side to side."""
+    def _make_satin(self, group: List[Area]) -> bool:
+        """Small round, long or pointed shapes look best with stitches from side to side.  In equal shapes they have the same direction."""
         ppm = self.maker.picture.pixels_per_mm
-        rails = slice_into_rails(area.polygon, self.limits.satin_max * ppm, 0.25 * ppm)
-        if rails is None:
-            return None
-        left, right = (self.maker.to_mm(rail) for rail in rails)
-        return self.maker.satin_from_rails(self.names[area.label], left, right)
+        for axis in _axes(group[0].polygon, self.limits.satin_max * ppm):
+            cuts = [slice_into_rails(area.polygon, self.limits.satin_max * ppm, 0.25 * ppm, axis) for area in group]
+            shapes = [self.maker.satin_from_rails(self.names[area.label], self.maker.to_mm(cut[0]), self.maker.to_mm(cut[1]))
+                      for area, cut in zip(group, cuts) if cut is not None]
+            if len(shapes) == len(group) and None not in shapes:
+                for area, shape in zip(group, shapes):
+                    area.shape = shape
+                return True
+        return False
+
+
+def _equal_shapes(areas: List[Area]) -> List[List[Area]]:
+    """Eyes, wheels and other things which are found several times, also mirrored.  The biggest one is the first of its group."""
+    groups: List[List[Area]] = []
+    for area in sorted(areas, key=lambda area: -area.polygon.area):
+        for group in groups:
+            if group[0].label == area.label and _are_equal(group[0].polygon, area.polygon):
+                group.append(area)
+                break
+        else:
+            groups.append([area])
+    return groups
+
+
+def _are_equal(first: Polygon, second: Polygon) -> bool:
+    if second.area < 0.75 * first.area:
+        return False
+    first, second = (translate(shape, -shape.centroid.x, -shape.centroid.y).buffer(0) for shape in (first, second))
+    return any(first.intersection(other).area > 0.85 * second.area for other in (second, scale(second, -1, 1, origin=(0, 0))))
 
 
 def shapes_of(labels: np.ndarray, line_masks: Dict[int, np.ndarray], names: Sequence[str], limits: Limits, maker: Maker,
               covered: Optional[np.ndarray] = None) -> List[ArtShape]:
     """Everything which is not a line, in stitching order.  names: the color of each label."""
-    below = area_map(labels, line_masks, maker.picture.pixels_per_mm, covered)
+    below = area_map(labels, line_masks, maker.picture.pixels_per_mm, maker.fabric, covered)
     found, counts = np.unique(below[below >= 0], return_counts=True)
     order = [int(label) for label in found[np.argsort(-counts)]]
     # the color of the outlines comes last, together with the lines
@@ -318,21 +356,31 @@ def _fill_small_holes(mask: np.ndarray, details: np.ndarray, ppm: float) -> np.n
     return result
 
 
-def slice_into_rails(polygon: Polygon, max_width: float, step: float) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Cut a simple shape across its long axis.  None if stitches from side to side would be too long or leave the shape."""
-    if polygon.interiors or polygon.area > 6 * max_width ** 2:
-        return None
+def _axes(polygon: Polygon, max_width: float) -> List[np.ndarray]:
+    """Directions along which a shape could be cut into short stitches, the best one first."""
     box = _corners(polygon)
-    sides = box[1] - box[0], box[2] - box[1]
+    sides = [box[1] - box[0], box[2] - box[1]]
     sizes = [float(np.hypot(*side)) for side in sides]
-    best = None
-    for long, short in ((0, 1), (1, 0)):
-        if sizes[short] > max_width or (best is not None and sizes[long] < 1.15 * sizes[short]):
-            continue
-        rails = _slices(polygon, sides[long] / max(sizes[long], 1e-6), step)
-        if rails is not None and (best is None or sizes[long] > sizes[short]):
-            best = rails
-    return best
+    long = int(np.argmax(sizes))
+    if sizes[long] < 1.15 * sizes[1 - long]:
+        # the direction of a round thing would be a matter of luck
+        return [np.array([0.0, 1.0]), np.array([1.0, 0.0])] if sizes[long] <= max_width else []
+    return [sides[index] / max(sizes[index], 1e-6) for index in (long, 1 - long)
+            if sizes[1 - index] <= max_width and sizes[index] > sizes[1 - index] / 1.15]
+
+
+def slice_into_rails(polygon: Polygon, max_width: float, step: float, axis: Optional[np.ndarray] = None) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Cut a simple shape across this axis, or across the best one.
+
+    None if stitches from side to side would be too long or leave the shape.
+    """
+    if polygon.interiors or polygon.is_empty or polygon.area > 6 * max_width ** 2:
+        return None
+    for direction in _axes(polygon, max_width) if axis is None else [axis]:
+        rails = _slices(polygon, direction, step)
+        if rails is not None and np.hypot(*(rails[1] - rails[0]).T).max() <= 1.05 * max_width:
+            return rails
+    return None
 
 
 def _slices(polygon: Polygon, axis: np.ndarray, step: float) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -369,13 +417,16 @@ def _slices(polygon: Polygon, axis: np.ndarray, step: float) -> Optional[Tuple[n
     return (first, second) if len(first) >= 4 and slope < 6 * step else None
 
 
-def _choose_angles(areas: List[Area]) -> None:
-    """Follow the long axis of long shapes.  Neighbours get clearly different directions, then light shows where one ends."""
+def _choose_angles(groups: List[List[Area]]) -> None:
+    """Follow the long axis of long shapes.  Neighbours get clearly different directions, then light shows where one ends.
+
+    All areas of a group get the same direction.
+    """
     choices = (45.0, 135.0, 20.0, 160.0, 70.0, 110.0, 90.0, 0.0)
     done: List[Area] = []
-    for area in sorted(areas, key=lambda area: -area.polygon.area):
-        axis, length = _long_axis(area.polygon)
-        neighbours = [other for other in done if other.polygon.distance(area.polygon) < 15]
+    for group in groups:
+        axis, length = _long_axis(group[0].polygon)
+        neighbours = [other for other in done if any(other.polygon.distance(area.polygon) < 15 for area in group)]
         best, best_cost = 45.0, float("inf")
         for number, choice in enumerate((*choices, (axis + 35) % 180, (axis - 35) % 180, axis)):
             cost = 0.03 * number
@@ -385,14 +436,15 @@ def _choose_angles(areas: List[Area]) -> None:
                 cost += 0.6 * abs(off - 35) / 90 * min(length - 1, 2)
             for other in neighbours:
                 gap = _angle_between(choice, other.angle)
-                if other.label != area.label:
+                if other.label != group[0].label:
                     cost += max(0.0, 40 - gap) / 25
                 else:
                     cost += gap / 200
             if cost < best_cost:
                 best, best_cost = choice, cost
-        area.angle = best
-        done.append(area)
+        for area in group:
+            area.angle = best
+        done += group
 
 
 def _angle_between(first: float, second: float) -> float:

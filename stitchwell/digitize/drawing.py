@@ -5,7 +5,7 @@
 
 """Photos of drawings: remove shadows and the table around the paper, and make the ink clear."""
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -43,6 +43,20 @@ def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
         same_pen = labels == index
         joined |= closed(same_pen, 0.5 * ppm) if colors[index][0] < 45 and same_pen.sum() > 0.3 * ink.sum() else same_pen
     return colors, fill_from_neighbours(labels, joined & ~ink, ink)
+
+
+def content_box(picture: Picture) -> Optional[Tuple[float, float, float, float]]:
+    """Left, top, right and bottom (0...1) of what has been drawn, with the same margin of paper on opposite sides."""
+    ink = clean(picture)[1]
+    box = []
+    for along in (ink.any(axis=0), ink.any(axis=1)):
+        used = np.flatnonzero(along)
+        if not len(used):
+            return None
+        margin = min(int(used[0]), len(along) - 1 - int(used[-1]), round(0.03 * len(along)))
+        box.append(((used[0] - margin) / len(along), (used[-1] + 1 + margin) / len(along)))
+    (left, right), (top, bottom) = box
+    return left, top, right, bottom
 
 
 def _same_pen_along_lines(labels: np.ndarray, lab: np.ndarray, ink: np.ndarray, colors: np.ndarray, ppm: float) -> np.ndarray:
