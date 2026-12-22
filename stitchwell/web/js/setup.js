@@ -1,0 +1,200 @@
+// Authors: see git history
+//
+// Copyright (c) 2026 Authors
+// Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+import {api} from './api.js';
+import {BusyNote, StageBox, ZoomControls} from './canvas.js';
+import {classes, h} from './dom.js';
+import {cancelSetup, changePicture, finishSetup} from './flow.js';
+import {icon} from './icons.js';
+import {pictureSettings} from './session.js';
+import {app} from './state.js';
+import {Button, Segmented, Slider, Swatch, Switch} from './ui.js';
+import {clamp, copy, round} from './util.js';
+
+const STYLES = [
+  ['filled', 'Filled', 'Areas of thread, best for clip art'],
+  ['outline', 'Outline', 'Only the lines, soft and quick'],
+  ['sketch', 'Sketch', 'Loose lines, best for photos'],
+];
+const GRADES = {
+  good: ['checkCircle', 'This will sew well'],
+  fair: ['tip', 'This will sew all right'],
+  poor: ['warning', 'This will be hard to sew well'],
+};
+// while a slider moves
+const pending = {};
+
+// The same little bird in three styles
+function StylePicture(style) {
+  const body = 'M10 33c3-11 13-17 24-15 3-6 11-8 15-3l7 2.5-6 3c0 13-9 21-21 21-8 0-13-2-19-8.5z';
+  const wing = 'M20 31c4-7 11-9 18-7-1 8-9 12-18 7z';
+  if (style === 'filled') {
+    return h('svg', {viewBox: '0 0 64 52', class: 'style-picture filled', 'aria-hidden': 'true'},
+      h('defs', null, h('clipPath', {id: 'bird-body'}, h('path', {d: body})), h('clipPath', {id: 'bird-wing'}, h('path', {d: wing}))),
+      h('path', {d: body, class: 'a'}),
+      h('g', {'clip-path': 'url(#bird-body)', class: 'rows-a'}, Array.from({length: 26}, (_, index) => h('path', {d: `M${index * 3 - 12} 50 ${index * 3 + 14} 6`}))),
+      h('path', {d: wing, class: 'b'}),
+      h('g', {'clip-path': 'url(#bird-wing)', class: 'rows-b'}, Array.from({length: 16}, (_, index) => h('path', {d: `M${index * 2.2 + 10} 18 ${index * 2.2 + 14} 40`}))),
+      h('path', {d: 'M27 42v5M33 42v5', class: 'line'}));
+  }
+  if (style === 'outline') {
+    return h('svg', {viewBox: '0 0 64 52', class: 'style-picture outline', 'aria-hidden': 'true'},
+      h('path', {d: body, class: 'line'}), h('path', {d: wing, class: 'line'}), h('path', {d: 'M27 42v5M33 42v5M45 17.5v.1', class: 'line'}));
+  }
+  return h('svg', {viewBox: '0 0 64 52', class: 'style-picture sketch', 'aria-hidden': 'true'},
+    h('path', {d: 'M10 33c3-11 13-17 24-15 3-6 11-8 15-3l7 2.5-6 3M9.5 32.3c4-11 13-16 25-13.6M50 20c0 13-9 21-21 21-8 0-13-2-19-8.5M50.8 22c-1 12-9 20-21 19.8', class: 'line'}),
+    h('path', {d: 'M20 31c4-7 11-9 18-7-1 8-9 12-18 7zM22 30l8-6M25 32l10-8M29 33l8-7M15 32l6-7M14 34l3-4M38 34l9-9M35 37l12-11M31 39l12-10M42 18l5-3M40 21l7-5', class: 'line thin'}),
+    h('path', {d: 'M27 42v5M33 42v5', class: 'line'}));
+}
+
+export function SetupScreen() {
+  const {setup} = app;
+  const {session} = setup;
+  const [item] = session.project.items;
+  const settings = {...pictureSettings(item), ...pending};
+  const info = session.preview?.items[item.id];
+  const removed = settings.background === 'auto' ? info?.background_removed ?? true : settings.background === 'remove';
+  const colors = info ? [...new Set((session.preview.blocks || []).map((block) => block.color))] : [];
+  const set = (values, options) => changePicture((target) => { target.settings = {...pictureSettings(target), ...values}; }, options);
+  const slide = (name) => ({
+    onInput: (value) => { pending[name] = value; app.update(); },
+    onChange: (value) => { delete pending[name]; set({[name]: value}, {when: 'later'}); },
+  });
+  const errors = info?.errors || [];
+  const nothing = session.preview && !session.preview.blocks.length && !session.busy && !errors.length;
+
+  return h('main', {class: 'work setup', key: 'setup'},
+    h('header', {class: 'toolbar'},
+      Button({label: setup.isNew ? 'Cancel' : 'Back', icon: 'chevronLeft', kind: 'plain', onClick: cancelSetup}),
+      h('h1', null, setup.isNew ? 'How should it look in thread?' : `Adjust “${item.name}”`),
+      setup.queue.length > 0 && h('span', {class: 'toolbar-note'}, `${setup.queue.length} more after this one`)),
+    h('div', {class: 'columns'},
+      h('section', {class: 'canvas', 'aria-label': 'Preview'}, StageBox(),
+        setup.cropping && Cropper({item, crop: settings.crop}),
+        !setup.cropping && [
+          h('div', {class: 'canvas-bottom'}, h('div', {class: 'float'}, Segmented({
+            label: 'Show', value: setup.view, compact: true, options: [['stitches', 'Stitches'], ['original', 'Original']],
+            onChange: (view) => {
+              setup.view = view;
+              app.stage.showPicture(view === 'original' ? item.id : null);
+              app.update();
+            },
+          })), ZoomControls()),
+          BusyNote(session),
+        ]),
+      h('aside', {class: 'panel', 'aria-label': 'Settings for this picture'},
+        h('div', {class: 'panel-scroll'},
+          h('section', {class: 'panel-section'}, h('h2', null, 'Style'),
+            h('div', {class: 'styles', role: 'radiogroup', 'aria-label': 'Style'}, STYLES.map(([id, name, text]) => h('button', {
+              type: 'button', key: id, role: 'radio', 'aria-checked': String(settings.style === id), title: text, onClick: () => set({style: id}),
+            }, StylePicture(id), h('span', null, name)))),
+            h('p', {class: 'hint'}, STYLES.find(([id]) => id === settings.style)?.[2])),
+          h('section', {class: 'panel-section'},
+            Slider({label: 'Thread colors', value: settings.color_count, min: 2, max: 12, text: String(settings.color_count), ...slide('color_count')}),
+            h('div', {class: 'color-row', 'aria-label': `${colors.length} threads`}, colors.map((color) => Swatch({color, size: 20})),
+              colors.length > 0 && h('span', null, colors.length === 1 ? 'No thread changes' : `${session.preview.stats.thread_changes} thread changes`)),
+            Slider({label: 'Detail', value: settings.detail, min: 0, max: 1, step: 0.1, ends: ['Simple', 'Detailed'], ...slide('detail')})),
+          h('section', {class: 'panel-section'},
+            Switch({label: 'Leave out the background', checked: removed, onChange: (checked) => set({background: checked ? 'remove' : 'keep'})}),
+            Switch({label: 'Stitched border around it', checked: settings.border, onChange: (border) => set({border})}),
+            h('div', {class: 'row'}, h('span', null, 'Use only a part of the picture'), Button({
+              label: settings.crop ? 'Change' : 'Crop', icon: 'crop', small: true, onClick: () => { setup.cropping = true; app.update(); },
+            }))),
+          (info?.notes || []).length > 0 && h('ul', {class: 'notes'}, info.notes.map((note) => h('li', null, note)))),
+        h('div', {class: 'panel-foot'},
+          errors.length || nothing ? h('div', {class: 'grade poor'}, icon('warning', 20), h('div', null, h('b', null, errors[0] || 'There is nothing to stitch'),
+            h('p', null, 'Try to keep the background, more colors or another style.'))) :
+            info?.grade && h('div', {class: classes('grade', info.grade)}, icon(GRADES[info.grade][0], 20), h('div', null, h('b', null, GRADES[info.grade][1]),
+              info.advice && h('p', null, info.advice))),
+          Button({label: 'Looks good', kind: 'primary large wide', disabled: !session.preview || setup.cropping || errors.length > 0 || nothing, onClick: finishSetup})))));
+}
+
+// ------------------------------------------------------------------------------------------------------------ crop
+
+const WHOLE = [0, 0, 1, 1];
+let draft = null;
+
+function Cropper({item, crop}) {
+  const {setup} = app;
+  draft ??= {box: [...(crop || WHOLE)], drag: null};
+  const [left, top, right, bottom] = draft.box;
+  const close = () => {
+    draft = null;
+    setup.cropping = false;
+    app.update();
+  };
+  const use = () => {
+    const next = draft.box.map((value) => round(value, 4));
+    const before = crop || WHOLE;
+    changePicture((target) => {
+      target.settings = {...pictureSettings(target), crop: next.join() === WHOLE.join() ? null : next};
+      // things in the picture keep their size, as long as it doesn't get tiny
+      const {hoop} = setup.session.project;
+      target.width = round(clamp(target.width * (next[2] - next[0]) / (before[2] - before[0]), 50, hoop.width), 1);
+    });
+    close();
+  };
+  const point = (event) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return [(event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height];
+  };
+  const down = (event) => {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    draft.drag = {mode: event.target.dataset.grip || 'new', start: point(event), box: copy(draft.box)};
+  };
+  const move = (event) => {
+    if (!draft?.drag) return;
+    const [x, y] = point(event);
+    const {mode, start, box} = draft.drag;
+    const [dx, dy] = [x - start[0], y - start[1]];
+    let [l, t, r, b] = box;
+    if (mode === 'new') {
+      if (Math.hypot(dx, dy) < 0.02) return;
+      [l, r] = [Math.min(start[0], x), Math.max(start[0], x)];
+      [t, b] = [Math.min(start[1], y), Math.max(start[1], y)];
+    } else if (mode === 'move') {
+      const [mx, my] = [clamp(dx, -l, 1 - r), clamp(dy, -t, 1 - b)];
+      [l, r, t, b] = [l + mx, r + mx, t + my, b + my];
+    } else {
+      if (mode.includes('w')) l = clamp(l + dx, 0, r - 0.06);
+      if (mode.includes('e')) r = clamp(r + dx, l + 0.06, 1);
+      if (mode.includes('n')) t = clamp(t + dy, 0, b - 0.06);
+      if (mode.includes('s')) b = clamp(b + dy, t + 0.06, 1);
+    }
+    draft.box = [l, t, r, b].map((value) => clamp(value, 0, 1));
+    app.update();
+  };
+  const up = () => {
+    if (!draft) return;
+    draft.drag = null;
+    const [l, t, r, b] = draft.box;
+    if (r - l < 0.05 || b - t < 0.05) draft.box = [...WHOLE];
+    app.update();
+  };
+  const nudge = (event) => {
+    const [dx, dy] = {ArrowLeft: [-0.01, 0], ArrowRight: [0.01, 0], ArrowUp: [0, -0.01], ArrowDown: [0, 0.01]}[event.key] || [0, 0];
+    if (!dx && !dy) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const [l, t, r, b] = draft.box;
+    if (event.shiftKey) draft.box = [l, t, clamp(r + dx, l + 0.06, 1), clamp(b + dy, t + 0.06, 1)];
+    else draft.box = [l + clamp(dx, -l, 1 - r), t + clamp(dy, -t, 1 - b), r + clamp(dx, -l, 1 - r), b + clamp(dy, -t, 1 - b)];
+    app.update();
+  };
+  const percent = (value) => `${value * 100}%`;
+  return h('div', {class: 'cropper', key: 'cropper'},
+    h('div', {class: 'crop-area'}, h('div', {class: 'crop-picture', onPointerdown: down, onPointermove: move, onPointerup: up, onPointercancel: up},
+      h('img', {src: api.pictureUrl(item.file), alt: item.name, draggable: 'false'}),
+      h('div', {class: 'crop-shade', 'aria-hidden': 'true'}, h('i', {style: {left: percent(left), top: percent(top), width: percent(right - left), height: percent(bottom - top)}})),
+      h('div', {
+        class: 'crop-box', tabindex: 0, role: 'group', 'data-grip': 'move', 'aria-label': 'Part of the picture which is used. Arrow keys move it, with Shift they change its size.', onKeydown: nudge,
+        style: {left: percent(left), top: percent(top), width: percent(right - left), height: percent(bottom - top)},
+      }, ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((grip) => h('i', {class: `grip ${grip}`, 'data-grip': grip}))))),
+    h('div', {class: 'crop-buttons'},
+      Button({label: 'Whole picture', kind: 'plain', onClick: () => { draft.box = [...WHOLE]; app.update(); }}),
+      h('span', {class: 'spacer'}), Button({label: 'Cancel', onClick: close}), Button({label: 'Use this part', kind: 'primary', onClick: use})));
+}
+

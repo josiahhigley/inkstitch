@@ -8,21 +8,29 @@
 The machine shows one of 61 thread colors for each color block.  Three more entries of its table aren't threads: they mean
 steps of an applique.  Pystitch uses them for oranges, creams and pinks, and a few of its colors are wrong, so the choice
 is made here.
+
+A PES file has two halves.  The first one is for software and knows the exact colors.  The second one, PEC, is what the machine
+stitches and shows.  It is written here in the same way as Brother's own software does it (compared byte by byte with files of
+PE-Design): the needle moves to a new place with "trim" within a color and with "jump" after a thread change, a stop is a change
+to the same color.
 """
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
-from threading import Lock
-from typing import Dict, List, Sequence, Tuple
+from io import BytesIO
+from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
 
+import cv2
+import numpy as np
 import pystitch
-from lib.output import write_embroidery_file
 from lib.stitch_plan import StitchPlan
+from lib.svg import PIXELS_PER_MM
 from lib.threads.similar import color_distance
-from pystitch import PecWriter
+from pystitch import PesWriter
 from pystitch.EmbThreadPec import get_thread_set
+from pystitch.PecGraphics import get_blank
 
 RGB = Tuple[int, int, int]
 
@@ -30,10 +38,26 @@ RGB = Tuple[int, int, int]
 MAX_STITCHES = 50000
 HARD_MAX_STITCHES = 200000
 MAX_COLOR_BLOCKS = 63
+# The hoop which is written into the file: designs for another hoop don't show up on some machines
+HOOP_MM = (130, 180)
+# The machine counts in tenths of a millimeter
+UNITS_PER_MM = 10
+# Longer stitches are split
+MAX_STITCH_UNITS = 121
+# Shorter stitches make knots, except where the thread is locked
+MIN_STITCH_UNITS = 3
+# So many stitches at both ends of a run hold the thread
+LOCK_STITCHES = 6
+ICON_SIZE = (48, 38)
+# how the machine gets to the next place: just move, or cut the thread before
+JUMP, TRIM = 0x9000, 0xa000
 
 # https://github.com/frno7/libpes/wiki/PEC-thread-palette
 CORRECTED: Dict[int, Tuple[RGB, str]] = {38: ((19, 74, 118), "Peacock Blue"), 42: ((254, 227, 197), "Linen")}
 APPLIQUE_ENTRIES = (62, 63, 64)
+# the numbers on the spools of Brother's embroidery thread, from the first entry of the table to the last
+SPOOL_NUMBERS = ("007 405 534 070 800 337 620 810 612 502 214 208 205 513 328 005 330 010 704 900 406 869 707 058 086 323 079 030 001 613 542 "
+                 "019 126 812 348 339 509 415 817 399 517 307 085 808 804 607 843 807 333 519 107 209 017 507 614 515 124 206 420 202 027").split()
 
 
 @dataclass(frozen=True)
@@ -42,6 +66,8 @@ class MachineThread:
     index: int
     name: str
     rgb: RGB
+    # on the spool of the same color from Brother
+    number: str
 
     @property
     def color(self) -> str:
@@ -58,7 +84,7 @@ def machine_threads() -> Tuple[MachineThread, ...]:
         name = thread.description
         if index in CORRECTED:
             rgb, name = CORRECTED[index]
-        threads.append(MachineThread(index, name, rgb))
+        threads.append(MachineThread(index, name, rgb, SPOOL_NUMBERS[index - 1]))
     return tuple(threads)
 
 
@@ -79,24 +105,252 @@ def assign_machine_threads(colors: Sequence[RGB]) -> Dict[RGB, MachineThread]:
     return result
 
 
-def _pec_indexes(_palette: Sequence[object], threads: Sequence[pystitch.EmbThread]) -> List[int]:
-    colors = [(thread.get_red(), thread.get_green(), thread.get_blue()) for thread in threads]
-    assigned = assign_machine_threads(colors)
-    return [assigned[color].index for color in colors]
+@dataclass
+class MachineRun:
+    """Stitches without cutting the thread."""
+    # (n, 2) whole tenths of a millimeter
+    points: np.ndarray
+    # what each stitch belongs to, "" if unknown
+    owners: List[str]
+
+    def pieces(self) -> Iterator[Tuple[str, np.ndarray]]:
+        """The parts which belong to different owners.  Each one starts where the one before has ended."""
+        start = 0
+        for index in range(1, len(self.owners) + 1):
+            if index == len(self.owners) or self.owners[index] != self.owners[start]:
+                yield self.owners[start], self.points[max(start - 1, 0):index]
+                start = index
 
 
-_write_lock = Lock()
+@dataclass
+class MachineBlock:
+    """What is stitched until the machine stops for another thread, or for a step of an applique."""
+    color: str
+    runs: List[MachineRun] = field(default_factory=list)
+    # the next block has the same thread
+    stop: bool = False
+
+    @property
+    def stitches(self) -> int:
+        return sum(len(run.points) for run in self.runs)
+
+    @property
+    def trims(self) -> int:
+        return max(len(self.runs) - 1, 0)
 
 
-def write_pes(path: str, plan: StitchPlan, svg, name: str = "") -> None:
-    # Version 6 keeps the exact colors of the threads.  The machine reads the part which all versions have in common.
-    with _write_lock:
-        original = PecWriter.build_unique_palette
-        PecWriter.build_unique_palette = _pec_indexes
-        try:
-            write_embroidery_file(path, plan, svg, {"version": 6})
-        finally:
-            PecWriter.build_unique_palette = original
+def machine_blocks(plan: Optional[StitchPlan], tag: str = "") -> List[MachineBlock]:
+    """Exactly what the machine does.  The preview, the checks and the file are all made of this.
+
+    tag: stitches belong to what follows this text in one of their tags
+    """
+    blocks: List[MachineBlock] = []
+    for color_block in plan or []:
+        color = color_block.color.to_hex_str().lower()
+        blocks.append(MachineBlock(color))
+        positions: List[Tuple[float, float]] = []
+        owners: List[str] = []
+        for stitch in color_block:
+            if stitch.jump or stitch.trim or stitch.stop or stitch.color_change:
+                # after a jump the first stitch is at the same place, so the jump itself isn't needed
+                _finish_run(blocks[-1], positions, owners)
+                if stitch.stop:
+                    blocks[-1].stop = True
+                    blocks.append(MachineBlock(color))
+            else:
+                positions.append((stitch.x, stitch.y))
+                owners.append(next((text[len(tag):] for text in stitch.tags if text.startswith(tag)), "") if tag else "")
+        _finish_run(blocks[-1], positions, owners)
+    blocks = [block for block in blocks if block.runs]
+    for block, next_block in zip(blocks, blocks[1:] + [MachineBlock("")]):
+        block.stop = block.stop and block.color == next_block.color
+    return blocks
+
+
+def _finish_run(block: MachineBlock, positions: List[Tuple[float, float]], owners: List[str]) -> None:
+    if len(positions) > 1:
+        run = MachineRun(np.round(np.array(positions) * (UNITS_PER_MM / PIXELS_PER_MM)).astype(int), _fill_gaps(owners))
+        _split_long_stitches(_drop_tiny_stitches(run))
+        block.runs.append(run)
+    positions.clear()
+    owners.clear()
+
+
+def _fill_gaps(owners: List[str]) -> List[str]:
+    """Stitches which lock the thread belong to what is next to them."""
+    result = list(owners)
+    for order in (range(1, len(result)), range(len(result) - 2, -1, -1)):
+        for index in order:
+            result[index] = result[index] or result[index - order.step]
+    return result
+
+
+def _drop_tiny_stitches(run: MachineRun) -> MachineRun:
+    points = run.points
+    count = len(points)
+    if count > 2 * LOCK_STITCHES:
+        steps = np.hypot(*np.diff(points, axis=0).T)
+        if (steps[LOCK_STITCHES:-LOCK_STITCHES] < MIN_STITCH_UNITS).any():
+            keep = list(range(LOCK_STITCHES + 1))
+            for index in range(LOCK_STITCHES + 1, count):
+                # the last stitches before the end lock the thread
+                if index >= count - LOCK_STITCHES or np.hypot(*(points[index] - points[keep[-1]])) >= MIN_STITCH_UNITS:
+                    keep.append(index)
+            run.points = points[keep]
+            run.owners = [run.owners[index] for index in keep]
+    return run
+
+
+def _split_long_stitches(run: MachineRun) -> None:
+    lengths = np.hypot(*np.diff(run.points, axis=0).T)
+    if not (lengths > MAX_STITCH_UNITS).any():
+        return
+    points, owners = [run.points[:1]], run.owners[:1]
+    for start, end, length, owner in zip(run.points[:-1], run.points[1:], lengths, run.owners[1:]):
+        parts = int(np.ceil(length / MAX_STITCH_UNITS))
+        points.append(np.round(start + (end - start) * np.arange(1, parts + 1)[:, None] / parts).astype(int))
+        owners += [owner] * parts
+    run.points, run.owners = np.concatenate(points), owners
+
+
+def bounds(blocks: Sequence[MachineBlock]) -> Tuple[int, int, int, int]:
+    """left, top, right, bottom in tenths of a millimeter"""
+    points = np.concatenate([run.points for block in blocks for run in block.runs])
+    left, top = points.min(axis=0)
+    right, bottom = points.max(axis=0)
+    return int(left), int(top), int(right), int(bottom)
+
+
+def turned(blocks: Sequence[MachineBlock]) -> List[MachineBlock]:
+    """The same design turned by 90 degrees to the right."""
+    return [MachineBlock(block.color, [MachineRun(np.stack([-run.points[:, 1], run.points[:, 0]], axis=1), run.owners) for run in block.runs],
+                         block.stop) for block in blocks]
+
+
+# --------------------------------------------------------------------------------------------------------- the file
+
+def write_pes(path: str, blocks: Sequence[MachineBlock], name: str = "") -> None:
+    """Write a file for the machine.  Version 6 keeps the exact colors of the threads."""
+    with open(path, "wb") as file:
+        file.write(pes_bytes(blocks, name))
+
+
+def pes_bytes(blocks: Sequence[MachineBlock], name: str = "") -> bytes:
+    if not blocks:
+        raise ValueError("There is nothing to stitch yet.")
+    file = BytesIO()
+    pattern = _pattern(blocks)
+    name = name.strip()
+
+    file.write(b"#PES0060" + bytes(4))
+    header = BytesIO()
+    PesWriter.write_pes_header_v6(pattern, header, pattern.threadlist, 1)
+    # The strings of the header are empty here, so the hoop is always at the same place.
+    empty_strings = 4
+    hoop = empty_strings + 5 + 4
+    content = bytearray(header.getvalue())
+    content[hoop:hoop + 4] = HOOP_MM[0].to_bytes(2, "little") + HOOP_MM[1].to_bytes(2, "little")
+    file.write(content[:empty_strings])
+    PesWriter.write_pes_string_8(file, name.encode("ascii", "ignore").decode()[:60])
+    file.write(content[empty_strings + 1:])
+    file.write(b"\xff\xff\x00\x00")
+    left, top, right, bottom = bounds(blocks)
+    center_x, center_y = (left + right) / 2, (top + bottom) / 2
+    colors = PesWriter.write_pes_blocks(file, pattern, pattern.threadlist, left - center_x, top - center_y, right - center_x, bottom - center_y,
+                                        center_x, center_y)
+    file.write(bytes(8))
+    for index in range(len(colors)):
+        file.write(index.to_bytes(4, "little") + bytes(4))
+
+    pec_position = file.tell()
+    indexes = _write_pec(file, blocks, name)
+    PesWriter.write_pes_addendum(file, ([len(indexes) - 1] + indexes, [thread.color for thread in pattern.threadlist]))
+    file.write(bytes(2))
+    file.seek(8)
+    file.write(pec_position.to_bytes(4, "little"))
+    return file.getvalue()
+
+
+def _pattern(blocks: Sequence[MachineBlock]) -> pystitch.EmbPattern:
+    pattern = pystitch.EmbPattern()
+    machine_names = assign_machine_threads([rgb(block.color) for block in blocks])
+    position = [0, 0]
+    for index, block in enumerate(blocks):
+        thread = machine_names[rgb(block.color)]
+        pattern.add_thread({"color": block.color, "name": thread.name, "catalog": str(thread.index), "brand": "Brother"})
+        if index:
+            pattern.add_stitch_absolute(pystitch.COLOR_CHANGE, *position)
+        for run in block.runs:
+            points = run.points.tolist()
+            pattern.add_stitch_absolute(pystitch.JUMP, *points[0])
+            for position in points:
+                pattern.add_stitch_absolute(pystitch.STITCH, *position)
+    pattern.add_stitch_absolute(pystitch.END, *position)
+    return pattern
+
+
+def _write_pec(file: BinaryIO, blocks: Sequence[MachineBlock], name: str) -> List[int]:
+    assigned = assign_machine_threads([rgb(block.color) for block in blocks])
+    indexes = [assigned[rgb(block.color)].index for block in blocks]
+    file.write(b"LA:" + file_name(name)[:16].ljust(16).encode() + b"\r" + b" " * 11 + b"\xff\xff\x00")
+    file.write(bytes([ICON_SIZE[0] // 8, ICON_SIZE[1]]))
+    file.write(b"    d \x00 \x00   " + bytes([len(indexes) - 1] + indexes))
+    file.write(b" " * (463 - len(indexes)))
+
+    left, top, right, bottom = bounds(blocks)
+    stitches = _pec_stitches(blocks, left, top)
+    file.write(bytes(2) + (len(stitches) + 16).to_bytes(3, "little") + b"\x31\xff\xf0")
+    for value in (right - left, bottom - top, 0x1e0, 0x1b0):
+        file.write(value.to_bytes(2, "little"))
+    file.write(stitches)
+    file.write(_icons(blocks))
+    return indexes
+
+
+def _icons(blocks: Sequence[MachineBlock]) -> bytes:
+    """The small black and white pictures: outlines of the whole design first, then the stitches of each thread."""
+    left, top, right, bottom = bounds(blocks)
+    frame = np.unpackbits(np.array(get_blank(), dtype=np.uint8).reshape(ICON_SIZE[1], -1), axis=1, bitorder="little")
+    scale = min((size - 10) / max(length, 1) for size, length in zip(ICON_SIZE, (right - left, bottom - top)))
+    offset = np.array(ICON_SIZE) / 2 - np.array([left + right, top + bottom]) * scale / 2
+    everything = np.zeros_like(frame)
+    icons = []
+    for block in blocks:
+        icon = np.zeros_like(frame)
+        lines = [np.floor(run.points * scale + offset).astype(np.int32).reshape(-1, 1, 2) for run in block.runs]
+        cv2.polylines(icon, lines, False, 1)
+        inside = cv2.erode(icon, np.ones((3, 3), np.uint8))
+        everything = np.where(icon, 1 - inside, everything)
+        icons.append(icon)
+    return b"".join(np.packbits(icon | frame, axis=1, bitorder="little").tobytes() for icon in [everything] + icons)
+
+
+def _pec_stitches(blocks: Sequence[MachineBlock], left: int, top: int) -> bytes:
+    result = bytearray()
+    position = np.array([left, top])
+    for number, block in enumerate(blocks):
+        if number:
+            result += bytes([0xfe, 0xb0, 2 if number % 2 else 1])
+        for index, run in enumerate(block.runs):
+            for value in run.points[0] - position:
+                value = int(value) & 0xfff | (TRIM if index else JUMP)
+                result += bytes([value >> 8, value & 0xff])
+            # the needle goes down where the jump has ended
+            result += b"\x00\x00"
+            for step in np.diff(run.points, axis=0).tolist():
+                for value in step:
+                    if -64 < value < 63:
+                        result.append(value & 0x7f)
+                    else:
+                        value = value & 0xfff | 0x8000
+                        result += bytes([value >> 8, value & 0xff])
+            position = run.points[-1]
+    result.append(0xff)
+    return bytes(result)
+
+
+def rgb(color: str) -> RGB:
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
 
 
 def file_name(name: str) -> str:

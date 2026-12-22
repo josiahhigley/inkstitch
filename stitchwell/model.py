@@ -76,14 +76,24 @@ class PictureSettings:
 @dataclass
 class TextSettings:
     text: str = ""
+    # see fonts.py, an unknown font is replaced by the first one
     font: str = ""
-    # height of a capital letter
+    # height of a capital letter, of the biggest one in a monogram
     height: float = 20.0
+    # mm which are added between the letters
     letter_spacing: float = 0.0
+    # distance between lines compared to the one of the font
+    line_spacing: float = 1.0
+    # "left", "center" or "right": how several lines are aligned
+    align: str = "center"
     # "straight", "arch" or "valley"
     curve: str = "straight"
-    # "none" or "classic": the letter in the middle is bigger
+    # 0: nearly straight ... 1: half a circle
+    curve_amount: float = 0.5
+    # "none", "classic" (the last name is in the middle and bigger), "same", "single", "pair" (with &) or "circle"
     monogram: str = "none"
+    # "none", "circle", "double", "diamond", "laurel" or "scallop"
+    frame: str = "none"
 
 
 @dataclass

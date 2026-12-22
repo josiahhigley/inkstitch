@@ -1,0 +1,150 @@
+# Authors: see git history
+#
+# Copyright (c) 2026 Authors
+# Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+"""From pixels to the shapes which the stitch engine understands."""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from shapely import make_valid
+from shapely.geometry import LineString, Polygon
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
+
+from ..artwork import ArtShape
+from ..fabrics import Fabric
+from .curves import lengths, resample, simplify_line, smooth_values
+from .picture import Picture
+
+THREAD_MM = 0.4
+# a satin column needs this many rungs, or a single one, so that it is clear what is a rail and what is a rung
+MIN_RUNGS = 3
+
+
+@dataclass
+class Maker:
+    """Creates shapes in mm from pixels of a picture."""
+    picture: Picture
+    fabric: Fabric
+
+    def to_mm(self, points: np.ndarray) -> np.ndarray:
+        size = np.array([self.picture.width_mm, self.picture.height_mm])
+        return (np.asarray(points, dtype=float) + 0.5) / self.picture.pixels_per_mm - size / 2
+
+    def fill(self, color: str, polygon: Polygon, angle: float) -> Optional[ArtShape]:
+        rings = [self.to_mm(np.array(ring.coords)) for ring in (polygon.exterior, *polygon.interiors)]
+        area = Polygon(rings[0], rings[1:])
+        if not area.is_valid or area.is_empty:
+            return None
+        return ArtShape(color, " ".join(path_data(ring[:-1], closed=True) for ring in rings), "fill", area, params={"angle": f"{angle % 180:.0f}"})
+
+    def run(self, color: str, points: np.ndarray, repeats: int = 0, stitch_length: float = 2.2) -> Optional[ArtShape]:
+        """repeats: how often every stitch goes back and forth to make the line bolder."""
+        line = simplify_line(self.to_mm(points), 0.05)
+        if len(line) < 2 or lengths(line)[-1] < 0.3:
+            return None
+        params = {"running_stitch_length_mm": f"{stitch_length:g}", "running_stitch_tolerance_mm": "0.08"}
+        if repeats:
+            params["bean_stitch_repeats"] = str(repeats)
+        return ArtShape(color, path_data(line), "run", LineString(line).buffer(THREAD_MM / 2, quad_segs=2), THREAD_MM, params)
+
+    def satin(self, color: str, points: np.ndarray, widths: np.ndarray, own_underlay: bool = True) -> Optional[ArtShape]:
+        """A stripe along a line.  own_underlay: False if there is a line of stitches below already."""
+        ppm = self.picture.pixels_per_mm
+        rails = make_rails(self.to_mm(points), np.asarray(widths, dtype=float) / ppm)
+        return self.satin_from_rails(color, *rails, own_underlay=own_underlay) if rails else None
+
+    def satin_from_rails(self, color: str, left: np.ndarray, right: np.ndarray, own_underlay: bool = True) -> Optional[ArtShape]:
+        """The rails (mm) have the same number of points, stitches go from one point to the other one with the same index."""
+        rungs = _rungs(left, right)
+        area = _area_between(left, right)
+        if not rungs or area.is_empty:
+            return None
+        params = {"satin_column": "true"}
+        if not own_underlay:
+            params["center_walk_underlay"] = "false"
+        data = " ".join(path_data(simplify_line(rail, 0.03)) for rail in (left, right))
+        data += " " + " ".join(path_data(rung) for rung in rungs)
+        return ArtShape(color, data, "satin", area, 0.3, params)
+
+
+def path_data(points: Sequence[Sequence[float]], closed: bool = False) -> str:
+    return "M " + " L ".join(f"{x:.3f},{y:.3f}" for x, y in points) + (" Z" if closed else "")
+
+
+def make_rails(center: np.ndarray, widths: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Both sides of a stripe (mm).  On the inner side of tight curves they stop instead of going back."""
+    if lengths(center)[-1] < 0.4:
+        return None
+    step = 0.25
+    center, widths = resample(center, step, (widths,))
+    count = len(center)
+    half = widths / 2
+    directions = np.gradient(center, axis=0)
+    directions = smooth_values(directions, 0.35 * float(np.median(half)) / step)
+    directions /= np.maximum(np.hypot(directions[:, 0], directions[:, 1]), 1e-9)[:, None]
+    normals = np.stack([directions[:, 1], -directions[:, 0]], axis=1)
+    angles = np.unwrap(np.arctan2(directions[:, 1], directions[:, 0]))
+    bend = smooth_values(np.gradient(angles) / step, 2.0) if count > 4 else np.zeros(count)
+    rails = []
+    for side in (1, -1):
+        # where the curve is tighter than the stripe is wide there is no room for the whole width
+        room = np.where(bend * side < 0, 0.9 / np.maximum(np.abs(bend), 1e-6), np.inf)
+        rails.append(_forward_only(center + side * normals * np.minimum(half, room)[:, None], directions))
+    return rails[0], rails[1]
+
+
+def _forward_only(rail: np.ndarray, directions: np.ndarray) -> np.ndarray:
+    result = rail.copy()
+    for index in range(1, len(rail)):
+        if (result[index] - result[index - 1]) @ directions[index] < 0.01:
+            result[index] = result[index - 1] + directions[index] * 0.01
+    return result
+
+
+def _rungs(left: np.ndarray, right: np.ndarray) -> List[np.ndarray]:
+    count = len(left)
+    if count < 3:
+        return []
+    middle = (left + right) / 2
+    length = lengths(middle)[-1]
+    wanted = max(1, round(length / 2.0))
+    if wanted < 5:
+        wanted = 1 if wanted < 3 else MIN_RUNGS + 2
+    rails = LineString(left), LineString(right)
+    rungs: List[np.ndarray] = []
+    for index in np.unique(np.linspace(0, count - 1, wanted + 2).round().astype(int))[1:-1]:
+        across = right[index] - left[index]
+        width = float(np.hypot(*across))
+        if width < 0.15:
+            continue
+        extra = across / width * max(0.06, 0.05 * width)
+        rung = np.array([left[index] - extra, right[index] + extra])
+        line = LineString(rung)
+        if all(rail.intersection(line).geom_type == "Point" for rail in rails) and not any(line.intersects(LineString(other)) for other in rungs):
+            rungs.append(rung)
+    if len(rungs) == 2 or (1 < len(rungs) < MIN_RUNGS):
+        rungs = rungs[:1]
+    return rungs
+
+
+def _area_between(left: np.ndarray, right: np.ndarray) -> BaseGeometry:
+    area = Polygon(np.vstack([left, right[::-1]]))
+    if area.is_valid:
+        return area
+    # a stripe which crosses itself, like a loop
+    pieces = []
+    for start in range(0, len(left) - 1, 6):
+        end = min(start + 7, len(left))
+        pieces.append(make_valid(Polygon(np.vstack([left[start:end], right[start:end][::-1]]))))
+    return unary_union([piece.buffer(0.01) for piece in pieces])
+
+
+def total_area(shapes: Sequence[ArtShape]) -> Dict[str, float]:
+    areas: Dict[str, float] = {}
+    for shape in shapes:
+        areas[shape.color] = areas.get(shape.color, 0.0) + shape.geometry.area
+    return areas

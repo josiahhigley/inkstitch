@@ -1,0 +1,352 @@
+// Authors: see git history
+//
+// Copyright (c) 2026 Authors
+// Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+// The quick review beside the hoop: fabric, size, threads, checks and the summary
+
+import {api} from './api.js';
+import {classes, h} from './dom.js';
+import {fabricImage} from './fabric.js';
+import {adjustPicture} from './flow.js';
+import {resizeHint} from './hoop.js';
+import {icon} from './icons.js';
+import {openLettering} from './lettering.js';
+import {openSend} from './send.js';
+import {itemName, pictureSettings} from './session.js';
+import {app, fabricOf, setSetting, threadOf, unit} from './state.js';
+import {resetPicker, ThreadPicker} from './threadpicker.js';
+import {hiddenColors, stiffness, threadSteps, usesOf} from './threads.js';
+import {Button, closePopover, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch} from './ui.js';
+import {debounce, duration, inUnit, number, parseLength, plural, sizeText} from './util.js';
+
+const FABRIC_COLORS = [
+  ['#ffffff', 'White'], ['#e6e2d9', 'Natural'], ['#c9ccd1', 'Gray'], ['#4a4d52', 'Charcoal'], ['#1d1d20', 'Black'], ['#22304d', 'Navy'], ['#5b708d', 'Denim blue'],
+  ['#a9c4d8', 'Light blue'], ['#8fa38a', 'Sage'], ['#2f5443', 'Forest green'], ['#e8d5d8', 'Baby pink'], ['#b23a48', 'Red'], ['#dfae4f', 'Mustard'], ['#8b6f9c', 'Lavender'],
+];
+
+export function Panel() {
+  const {editor} = app;
+  const steps = threadSteps(editor, fabricOf(editor.project).speed);
+  const empty = !editor.project.items.length;
+  compareChanges(editor);
+  return h('aside', {class: 'panel', 'aria-label': 'Quick review', inert: app.player.active},
+    h('div', {class: classes('panel-scroll', editor.busy && 'waiting')},
+      FabricSection(),
+      !empty && SizeSection(),
+      !empty && ThreadSection(steps),
+      !empty && CheckSection()),
+    h('div', {class: 'panel-foot'}, empty ? h('p', {class: 'hint'}, 'Thread changes, time and everything else about your design appear here.') : Summary(steps),
+      Button({label: 'Send to the machine', kind: 'primary large wide', disabled: !editor.preview?.blocks.length, onClick: openSend})));
+}
+
+// ------------------------------------------------------------------------------------------------------------ fabric
+
+function FabricSection() {
+  const {project} = app.editor;
+  const fabric = fabricOf(project);
+  const facts = [['layers', 'Stabilizer', fabric.stabilizer], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', fabric.tip || fabric.hooping]];
+  return h('section', {class: 'panel-section', 'aria-label': 'Fabric'},
+    h('h2', null, 'Fabric'),
+    h('button', {type: 'button', class: 'fabric-now', 'aria-haspopup': 'dialog', onClick: (event) => openPopover({
+      anchor: event.currentTarget, side: 'left', label: 'Fabric', class: 'fabric-popover', content: FabricChooser,
+    })}, h('span', {class: 'fabric-swatch', style: {'background-image': fabricImage(fabric.id, project.fabric_color)}}), h('b', null, fabric.name), icon('chevronDown', 16)),
+    h('dl', {class: 'facts'}, facts.filter(([,, value]) => value).map(([name, label, value]) => h('div', {key: label}, icon(name, 18), h('dt', null, label), h('dd', null, value)))));
+}
+
+function FabricChooser() {
+  const {editor} = app;
+  const {project} = editor;
+  const {fabrics} = app.info;
+  const own = fabrics.some((fabric) => fabric.color === project.fabric_color);
+  const change = (values, label) => {
+    editor.change(label, (next) => Object.assign(next, values), {when: 'fabric' in values ? 'now' : 'no'});
+    remember();
+  };
+  return [
+    h('h3', null, 'What do you stitch on?'),
+    h('div', {class: 'fabrics', role: 'radiogroup', 'aria-label': 'Fabric'}, fabrics.map((fabric) => h('button', {
+      type: 'button', key: fabric.id, role: 'radio', 'aria-checked': String(fabric.id === project.fabric), 'data-first': fabric.id === project.fabric ? true : undefined,
+      onClick: () => change(own ? {fabric: fabric.id, fabric_color: fabric.color} : {fabric: fabric.id}, 'Change fabric'),
+    }, h('span', {class: 'fabric-swatch', style: {'background-image': fabricImage(fabric.id, own ? fabric.color : project.fabric_color)}}), h('span', null, fabric.name)))),
+    h('h3', null, 'Color of the fabric'),
+    h('div', {class: 'fabric-colors'}, FABRIC_COLORS.map(([color, name]) => h('button', {
+      type: 'button', key: color, title: name, 'aria-label': name, 'aria-pressed': String(color === project.fabric_color), style: {'--color': color}, onClick: () => change({fabric_color: color}, 'Change fabric color'),
+    })), h('label', {class: 'any-color', title: 'Any color'}, h('input', {
+      type: 'color', value: project.fabric_color, 'aria-label': 'Any color', onInput: (event) => editor.change('Change fabric color', (next) => { next.fabric_color = event.target.value; }, {series: 'fabric color', when: 'no'}),
+      onChange: remember,
+    }))),
+  ];
+}
+
+// New projects start with the same fabric and hoop
+function remember() {
+  const {fabric, fabric_color: color, hoop} = app.editor.project;
+  setSetting('defaults', {fabric, fabric_color: color, hoop});
+}
+
+// -------------------------------------------------------------------------------------------------------------- size
+
+function resizeBy(factor) {
+  const {editor, stage} = app;
+  const items = editor.targets;
+  const {low, high} = stage.resizeLimits(items);
+  const safe = Math.min(high, Math.max(low, factor));
+  const center = editor.scene.around(items)?.center;
+  editor.resize(items, safe);
+  if (Math.abs(safe - factor) > 0.002) {
+    const ids = new Set(items.map((item) => item.id));
+    resizeHint({larger: factor > 1, anyway: () => editor.edit('Resize', editor.project.items.filter((item) => ids.has(item.id)), (item) => editor.scale(item, factor / safe, ...center))});
+  }
+}
+
+function SizeSection() {
+  const {editor} = app;
+  const {project, scene} = editor;
+  const items = editor.targets;
+  const shown = unit();
+  const heading = editor.selected.length === 1 ? `Size of “${itemName(editor.selected[0])}”` : editor.selected.length ? `Size of ${editor.selected.length} items` : 'Size';
+  const size = items.length === 1 ? scene.box(items[0]) : scene.around(items);
+  const single = items.length === 1 ? items[0] : null;
+  const field = (label, value) => Field({
+    label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal', disabled: !size,
+    onCommit: (text) => { const wanted = parseLength(text, shown); if (wanted) resizeBy(wanted / value); },
+    onStep: (step) => resizeBy((value + step * (shown === 'mm' ? 1 : 1.27)) / value),
+  });
+  const hoops = (event) => openMenu(event.currentTarget, app.info.hoops.map((hoop) => ({
+    label: `${hoop.name} hoop`, checked: hoop.id === project.hoop.id, action: () => {
+      editor.change('Change hoop', (next) => { next.hoop = {id: hoop.id, name: hoop.name, width: hoop.width, height: hoop.height}; });
+      app.stage.fit();
+      remember();
+    },
+  })), 'Hoop');
+  return h('section', {class: 'panel-section', 'aria-label': 'Size'},
+    h('div', {class: 'section-head'}, h('h2', null, heading), Segmented({label: 'Unit', value: shown, compact: true, options: [['in', 'in'], ['mm', 'mm']], onChange: (value) => {
+      setSetting('unit', value);
+      app.stage.unit = value;
+      app.stage.draw();
+    }})),
+    size ? h('div', {class: 'size-fields'}, field('Width', size.width), h('span', {class: 'times', 'aria-hidden': 'true'}, '×'), field('Height', size.height)) : h('p', {class: 'hint'}, 'Everything is hidden'),
+    size && h('div', {class: 'size-line'}, h('span', null, sizeText(size.width, size.height, shown === 'mm' ? 'in' : 'mm')), h('button', {type: 'button', class: 'link', onClick: hoops}, `${project.hoop.name} hoop`, icon('chevronDown', 14))),
+    size && h('div', {class: 'size-buttons', role: 'group', 'aria-label': 'Position'},
+      IconButton({label: 'Center in the hoop', icon: 'center', onClick: () => editor.center(items)}),
+      IconButton({label: 'Turn by 90°', icon: 'rotate', onClick: () => editor.turn(items, 90)}),
+      IconButton({label: 'Flip', icon: 'flip', onClick: () => editor.flip(items)}),
+      single?.type === 'text' && Button({label: 'Edit text…', onClick: () => openLettering({item: single})}),
+      single?.type === 'picture' && Button({label: 'Adjust picture…', onClick: () => adjustPicture(single)})));
+}
+
+// ----------------------------------------------------------------------------------------------------------- threads
+
+let threadDrag = null;
+
+// How many thread changes there are with the other setting of the switch
+const askForComparison = debounce(async (editor, key) => {
+  if (editor.closed || editor.busy || editor.compared?.key === key) return;
+  const {project} = editor;
+  editor.compared = {key, changes: null};
+  try {
+    const {stats} = await api.stitch({...project, id: `${project.id}-compare`, sort_colors: !project.sort_colors});
+    if (editor.compared.key === key) editor.compared.changes = stats.thread_changes;
+    app.update();
+  } catch {
+    // only a nice detail
+  }
+}, 900);
+
+function compareChanges(editor) {
+  const {preview, project} = editor;
+  if (!preview || preview.blocks.length < 2 || editor.busy) return;
+  const key = JSON.stringify([project.items.filter((item) => !item.hidden), project.sort_colors, project.share_threads, project.fabric]);
+  if (editor.compared?.key !== key && editor.comparing !== key) {
+    editor.comparing = key;
+    askForComparison(editor, key);
+  }
+}
+
+function ThreadSection(steps) {
+  const {editor} = app;
+  const {project, preview} = editor;
+  const hidden = hiddenColors(project);
+  const some = editor.selection.size && editor.selection.size < project.items.length;
+  const selected = some && steps.some((step) => step.uses.some((use) => editor.selection.has(use.item))) ? editor.selection : null;
+  return h('section', {class: 'panel-section threads', 'aria-label': 'Threads'},
+    h('div', {class: 'section-head'}, h('h2', null, 'Threads'), steps.length > 1 && h('span', {class: 'section-note'}, 'in stitching order')),
+    !preview && h('p', {class: 'hint'}, 'Waiting for the stitches…'),
+    preview && !steps.length && h('p', {class: 'hint'}, 'Nothing is stitched yet'),
+    h('ol', {class: classes('thread-list', threadDrag?.moved && 'dragging'), onPointerleave: () => light(-1)}, steps.map((step, position) => ThreadRow(steps, step, position, selected))),
+    hidden.length > 0 && h('div', {class: 'thread-hidden'}, h('h3', null, 'Not stitched'), h('div', {class: 'thread-row'}, hidden.map(({item, source}) => h('button', {
+      type: 'button', key: `${item} ${source}`, class: 'thread-dot hidden', style: {'--thread': source}, title: 'Stitch this color again', 'aria-label': `Stitch ${source} again`,
+      onClick: () => editor.edit('Stitch the color again', [editor.item(item)], (target) => { delete target.colors[source]; }),
+    })))),
+    (steps.length > 2 || !project.sort_colors) && FewerChanges(),
+    project.items.length > 1 && steps.length > 1 && h('div', {class: 'row stacked'}, h('span', null, 'Use one thread for'), Segmented({
+      label: 'Use one thread for', value: project.share_threads, compact: true, options: [['exact', 'Same'], ['close', 'Close'], ['similar', 'Similar colors']],
+      onChange: (value) => editor.change('Share threads', (next) => { next.share_threads = value; }),
+    })),
+    threadDrag?.moved && h('div', {class: 'thread-ghost', style: {left: `${threadDrag.x}px`, top: `${threadDrag.y}px`}}, Swatch({color: threadDrag.color, size: 26})));
+}
+
+function FewerChanges() {
+  const {editor} = app;
+  const {project, preview, compared} = editor;
+  const now = preview?.stats.thread_changes;
+  const other = compared?.changes ?? null;
+  const [few, many] = project.sort_colors ? [now, other] : [other, now];
+  const detail = other === null ? 'Same colors are stitched together' : few < many ? `${plural(few, 'change')} instead of ${many}` : 'There are as few as possible already';
+  return Switch({label: 'Fewer thread changes', detail, checked: project.sort_colors, onChange: (value) => editor.change('Sort the threads', (next) => { next.sort_colors = value; })});
+}
+
+function light(index) {
+  if (app.stage.highlight === index) return;
+  app.stage.highlight = index;
+  app.stage.draw();
+}
+
+export function recolor(uses, color) {
+  if (!uses.length) return;
+  const {editor} = app;
+  editor.change(color === null ? 'Leave out a color' : 'Change thread', (project) => {
+    for (const {item, source} of uses) {
+      const target = project.items.find((entry) => entry.id === item);
+      target.colors = {...target.colors, [source]: color};
+    }
+  });
+}
+
+function ThreadRow(steps, step, position, selected) {
+  const {editor} = app;
+  const name = step.color === step.block.color ? step.name : threadOf(step.color)?.name || step.name;
+  const others = steps.filter((other) => other.color !== step.color && other.sameAs === undefined);
+  const again = step.sameAs !== undefined && steps.findIndex((other) => other.index === step.sameAs) + 1;
+  const dim = selected && !step.uses.some((use) => selected.has(use.item));
+  const target = threadDrag?.moved && threadDrag.over === step.index;
+  const pick = (anchor) => {
+    light(-1);
+    openThread(anchor, steps, step);
+  };
+  const menu = (anchor) => openMenu(anchor, [
+    {label: 'Change thread…', action: () => pick(anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`))},
+    {label: 'Don’t stitch this color', action: () => recolor(usesOf(steps, step), null)},
+    ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
+      label: threadOf(other.color)?.name || other.name, color: other.color, action: () => recolor(usesOf(steps, step), other.color),
+    }))] : []),
+  ], name);
+  return h('li', {
+    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
+    onPointerenter: () => !threadDrag && light(step.index),
+    onPointerdown: (event) => {
+      if (event.button || event.target.closest('.thread-more')) return;
+      threadDrag = {index: step.index, color: step.color, start: [event.clientX, event.clientY], moved: false, over: null};
+    },
+    onPointermove: (event) => moveThread(event, step), onPointerup: () => dropThread(steps, step), onPointercancel: () => { threadDrag = null; app.update(); },
+    onContextmenu: (event) => { event.preventDefault(); menu({x: event.clientX, y: event.clientY}); },
+  },
+  h('button', {
+    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
+    onFocus: () => light(step.index), onBlur: () => light(-1),
+  }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
+  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : again ? `Same thread as ${again}` : step.stop ? 'The machine stops after this' : `${number(step.stitches)} stitches`)),
+  h('span', {class: 'thread-time'}, duration(step.minutes))),
+  IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
+}
+
+function moveThread(event, step) {
+  if (!threadDrag || threadDrag.index !== step.index) return;
+  const {clientX: x, clientY: y} = event;
+  if (!threadDrag.moved) {
+    if (Math.hypot(x - threadDrag.start[0], y - threadDrag.start[1]) < 6) return;
+    threadDrag.moved = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+  const row = document.elementsFromPoint(x, y).map((element) => element.closest?.('.thread')).find(Boolean);
+  const over = row && Number(row.dataset.step);
+  Object.assign(threadDrag, {x, y, over: row && over !== step.index ? over : null});
+  light(threadDrag.over ?? step.index);
+  app.update();
+}
+
+function dropThread(steps, step) {
+  if (!threadDrag) return;
+  const {moved, over} = threadDrag;
+  const target = steps.find((other) => other.index === over);
+  if (!moved) {
+    threadDrag = null;
+    return;
+  }
+  setTimeout(() => { threadDrag = null; light(-1); app.update(); }, 0);
+  if (target && target.color !== step.color) recolor(usesOf(steps, step), target.color);
+}
+
+let onlyHere = false;
+
+function openThread(anchor, steps, step) {
+  resetPicker();
+  const {editor} = app;
+  const all = usesOf(steps, step);
+  const items = [...new Set(all.map((use) => use.item))];
+  onlyHere = items.length > 1 && [...editor.selection].some((id) => items.includes(id));
+  openPopover({anchor, side: 'left', label: 'Change thread', width: 292, content: () => {
+    const chosen = items.filter((id) => editor.selection.has(id));
+    const where = chosen.length ? chosen : [items[0]];
+    const uses = onlyHere ? all.filter((use) => where.includes(use.item)) : all;
+    const names = where.map((id) => `“${itemName(editor.item(id) || {type: 'design'})}”`).join(', ');
+    return ThreadPicker({
+      title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
+      onPick: (color) => recolor(uses, color),
+      before: items.length > 1 && Segmented({label: 'Where', value: onlyHere ? 'one' : 'all', compact: true, options: [['all', 'Everywhere'], ['one', `Only ${names}`]], onChange: (value) => { onlyHere = value === 'one'; app.update(); }}),
+      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
+    });
+  }});
+}
+
+// The direction of the stitches of an area which was made from a picture
+function Direction(uses) {
+  const {editor} = app;
+  const [use] = uses;
+  const item = uses.length === 1 && editor.item(use.item);
+  if (!item || item.type !== 'picture' || pictureSettings(item).style !== 'filled') return null;
+  const {angles} = pictureSettings(item);
+  const angle = angles[use.source];
+  const set = (value) => editor.edit('Stitch direction', [item], (target) => {
+    target.settings.angles = {...pictureSettings(target).angles, [use.source]: value};
+  }, {series: `angle ${use.source}`, when: 'later'});
+  return h('div', {class: 'direction'}, h('span', {class: 'direction-dial', style: {'--angle': `${-(angle ?? 0)}deg`}, 'aria-hidden': 'true'}, h('i')), Slider({
+    label: 'Direction of the stitches', value: angle ?? 0, min: 0, max: 175, step: 5, text: angle === undefined ? 'Automatic' : `${angle}°`, onInput: set,
+  }));
+}
+
+// ------------------------------------------------------------------------------------------------- checks and summary
+
+export function CheckList(checks, onFix = null) {
+  const {editor} = app;
+  return h('ul', {class: 'checks'}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
+    icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
+    h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, check.title), check.detail && h('p', null, check.detail),
+      check.fix && Button({label: check.fix.label, small: true, onClick: () => { editor.fix(check); onFix?.(); }})))));
+}
+
+function CheckSection() {
+  const {preview} = app.editor;
+  const checks = preview?.checks || [];
+  return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
+    checks.length ? CheckList(checks) : preview && h('div', {class: 'all-good'}, icon('checkCircle', 18), h('span', null, preview.blocks.length ? 'Everything looks good' : 'Nothing to check yet')));
+}
+
+function Summary(steps) {
+  const {editor} = app;
+  const {preview} = editor;
+  const {stats} = preview || {};
+  if (!stats?.stitches) return h('div', {class: 'summary empty', 'aria-hidden': 'true'}, h('b', null, ' '));
+  const feel = stiffness(preview);
+  const problems = preview.checks.filter((check) => check.level === 'error').length;
+  const warnings = preview.checks.filter((check) => check.level === 'warning').length;
+  const changes = Math.max(0, steps.length - 1);
+  return h('div', {class: classes('summary', editor.busy && 'waiting')},
+    h('div', {class: 'summary-main'}, h('b', null, number(changes)), h('span', null, changes === 1 ? 'thread change' : 'thread changes'),
+      (problems || warnings) > 0 && h('button', {
+        type: 'button', class: classes('summary-checks', problems ? 'error' : 'warning'), onClick: () => document.getElementById('checks').scrollIntoView({behavior: 'smooth', block: 'start'}),
+      }, icon(problems ? 'error' : 'warning', 14), problems ? `${problems} to fix` : `${warnings} to check`)),
+    h('dl', null, h('div', null, h('dt', null, 'Stitches'), h('dd', null, number(stats.stitches))), h('div', null, h('dt', null, 'Time'), h('dd', null, `about ${duration(stats.minutes)}`)),
+      h('div', {title: feel.text}, h('dt', null, 'Feel'), h('dd', {class: 'feel'}, h('span', {class: `feel-meter level-${feel.level}`, 'aria-hidden': 'true'}, h('i'), h('i'), h('i')), feel.word))));
+}

@@ -176,17 +176,10 @@ class Engine:
         result.units = _design_units(item, design, _placement(item) @ inkex.Transform(scale=scale * PIXELS_PER_MM))
 
     def _stitch_text(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
-        settings = text_settings(item)
-        group = _new_group(_placement(item))
-        text = lettering.render(settings, group)
-        if text is None:
-            return
-        bounds = cast(inkex.BoundingBox, text.bounding_box())
-        result.size = result.natural_size = (bounds.width / PIXELS_PER_MM, bounds.height / PIXELS_PER_MM)
-        missing = lettering.missing_characters(settings)
-        if missing:
-            result.notes.append(f"This font has no {' '.join(missing)}")
-        result.units = _text_units(item, text, fabric)
+        text = lettering.stitch(text_settings(item), fabric, _placement(item))
+        result.size = result.natural_size = (text.width, text.height)
+        result.notes = text.notes
+        result.units = _text_units(item, text)
 
     def _stitch_picture(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
         artwork = self.digitize(item, fabric)
@@ -255,24 +248,8 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
     return units
 
 
-def _text_units(item: Item, text: inkex.Group, fabric: Fabric) -> List[Unit]:
-    units: List[Unit] = []
-    for node in iterate_nodes(text):
-        elements = nodes_to_elements([node])
-        if not elements:
-            continue
-        element = elements[0]
-        color = _hex(element.color)
-        if isinstance(element, SatinColumn):
-            _set_default(node, 'pull_compensation_mm', fabric.pull_compensation)
-            _set_default(node, 'max_stitch_length_mm', fabric.max_satin_width)
-        geometry = _element_geometry(element)
-        if units and units[-1].source_color == color:
-            units[-1].nodes.append(node)
-            units[-1].geometry = units[-1].geometry.union(geometry)
-        else:
-            units.append(Unit(item, color, color, geometry, nodes=[node]))
-    return units
+def _text_units(item: Item, text: lettering.StitchedText) -> List[Unit]:
+    return [Unit(item, layer.color, layer.thread, layer.shape, layer.groups) for layer in text.layers]
 
 
 def _shape_unit(item: Item, shape: ArtShape, group: inkex.Group, fabric: Fabric, angles: Dict[str, float]) -> Unit:

@@ -31,7 +31,7 @@ only what is wrong. Never show an error code, a file path with an id, or a word 
 
 All requests are for `http://127.0.0.1:<port>/`. The page is served from `/`. Every `/api` request needs the header
 `X-Token` (or `?token=` for images) with the token in `<meta name="token">` of the page. Errors have a 4xx/5xx status and
-`{"error": "sentence for the user"}`.
+`{"error": "sentence for the user"}`.  Requests with another `Host` or `Origin` are refused, so other web pages can't use the app.
 
 `GET /api/app` →
 
@@ -48,39 +48,48 @@ All requests are for `http://127.0.0.1:<port>/`. The page is served from `/`. Ev
 
 ```
 File: {"id": "3f2a….jpg", "name": "Rex", "type": "picture" | "design",
-       "width", "height": pixels of a picture or mm of a design, "colors": [...] (designs), "stitches" (designs)}
+       "width", "height": pixels of a picture or mm of a design, "colors": [...] (designs), "stitches" (designs),
+       "note": "" | "This file has no colors, so …"}          something the user should know, also about the choice from a zip file
 ```
 
+`GET /api/files/<id>` → File, for items of saved projects.
+
 `GET /api/files/<id>/thumbnail` → PNG (at most 512 px; stitches are drawn realistically).
-`GET /api/files/<id>/picture` → the original as something a browser can show (also for HEIC).
+`GET /api/files/<id>/picture` → the original as something a browser can show (also for HEIC), upright and at most 2400 px.
+SVG files stay SVG for both, without scripts.
 
 `POST /api/stitch` with a project (`model.Project`) → `service.Service.preview`:
 
 ```
 {"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
              "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
- "stats": {"stitches", "width", "height", "thread_changes", "trims", "minutes", "bounds": [left, top, right, bottom]},
+ "stats": {"stitches", "width", "height", "thread_changes", "trims", "minutes", "bounds": [left, top, right, bottom],
+           "stiffness": "soft" | "medium" | "stiff"},           how the embroidery will feel on this fabric
  "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
              "fix": null | {"label", "changes": [{"item": id | null, "key": "width" | "settings.height", "value"}]}}],
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
 ```
 
-A newer request for the same project cancels the older one, which gets status 409. While an item is dragged the page moves
-its runs itself and asks for new stitches when it is dropped.
+A newer request for the same project cancels the older one, which gets status 409.  What both need, for example the conversion of
+a picture, goes on.  While an item is dragged the page moves its runs itself and asks for new stitches when it is dropped.
+
+`GET /api/progress/<project id>` → `{"running": bool, "text": "Finding the colors and shapes of “Rex”", "fraction": 0...1, "seconds"}` while
+`/api/stitch` is busy.  Converting a picture takes 2 to 20 seconds: ask every half second and show the text.
 
 `GET /api/fonts` → `{"fonts": [{"id", "name", "size", "min", "max" (capital letter height in mm), "styles": ["script", "bold", ...],
 "monogram": bool}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
 
 `GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}]}`, `GET|PUT|DELETE /api/projects/<id>`,
 `GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
-of the app and `POST /api/projects/<id>/restore` brings them back.
+of the app and `POST /api/projects/<id>/restore` brings them back.  `GET /api/projects?trash=1` lists what is in there.
+PUT → `{"id", "changed"}`.
 
 `GET /api/drives` → `{"drives": [{"id", "name", "free_mb", "ok": bool, "problem": "sentence" | ""}]}`.
 
 `POST /api/export` with `{"project": …, "name": "Emma bib", "to": "drive" | "mac", "drive": id}` →
 `{"file": "Emma-bib.pes", "place": "BROTHER" | "Downloads", "safe_to_unplug": bool, "note": ""}`. Projects with a check of level "error"
-which can't be stitched are refused.
+which can't be stitched are refused.  What only fits into the hoop sideways is turned, and `note` says so.
 `POST /api/reveal` shows the last exported file in the Finder, `POST /api/share` opens the share menu (AirDrop).
 `POST /api/sheet` with a project → HTML page to print: picture in real size, threads in order, stabilizer, needle.
 

@@ -1,0 +1,94 @@
+// Authors: see git history
+//
+// Copyright (c) 2026 Authors
+// Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+// What the panel tells about threads: the steps at the machine, which colors of which items they come from, and how stiff
+// the result will be.
+
+import {colorDistance} from './util.js';
+
+// The same numbers as in service.py
+const AVERAGE_SPEED = 0.8;
+const SECONDS_PER_TRIM = 8;
+
+export function threadSteps(session, speed = 600) {
+  const {preview, scene, project} = session;
+  if (!preview) return [];
+  const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
+  const first = new Map();
+  const steps = preview.blocks.map((block, index) => {
+    const uses = [];
+    for (const id of new Set(block.runs.map((run) => run.item))) {
+      if (!present.has(id)) continue;
+      for (const [source, thread] of scene.known.get(id)?.threads || []) if (thread === block.color) uses.push({item: id, source});
+    }
+    const changed = uses.map(({item}) => scene.changes?.get(item)?.get(block.color));
+    const color = changed.length && changed.every((entry) => entry !== undefined && entry === changed[0]) ? changed[0] : block.color;
+    const step = {
+      index, block, uses, color, name: block.machine_name, stitches: block.stitches, stop: block.stop,
+      minutes: block.stitches / (speed * AVERAGE_SPEED) + block.trims * SECONDS_PER_TRIM / 60,
+    };
+    if (first.has(block.color)) step.sameAs = first.get(block.color);
+    else first.set(block.color, index);
+    return step;
+  });
+  return steps.filter((step) => step.uses.length && step.color !== null);
+}
+
+export function hiddenColors(project) {
+  return project.items.flatMap((item) => Object.entries(item.colors || {}).filter(([, thread]) => thread === null)
+    .map(([source]) => ({item: item.id, source})));
+}
+
+// All places where the thread of a step is used, also in other steps
+export function usesOf(steps, step, only = null) {
+  const uses = steps.filter((other) => other.block.color === step.block.color).flatMap((other) => other.uses);
+  const unique = new Map(uses.map((use) => [`${use.item} ${use.source}`, use]));
+  return [...unique.values()].filter((use) => !only || only.has(use.item));
+}
+
+export function nearestThread(threads, color) {
+  return threads.reduce((best, thread) => (colorDistance(thread.color, color) < colorDistance(best.color, color) ? thread : best));
+}
+
+const CELL = 2;
+const stiffnessCache = new WeakMap();
+
+// Millimeters of thread per mm² where there are stitches.  One layer of fill with underlay is about 6.5.
+export function stiffness(preview) {
+  if (!preview?.stats?.stitches) return null;
+  if (stiffnessCache.has(preview)) return stiffnessCache.get(preview);
+  const [left, top, right, bottom] = preview.stats.bounds;
+  const columns = Math.ceil((right - left) / CELL) + 1;
+  const rows = Math.ceil((bottom - top) / CELL) + 1;
+  const cells = new Float32Array(columns * rows);
+  for (const {runs} of preview.blocks) {
+    for (const {points} of runs) {
+      for (let index = 0; index + 3 < points.length; index += 2) {
+        const [dx, dy] = [points[index + 2] - points[index], points[index + 3] - points[index + 1]];
+        const length = Math.hypot(dx, dy) / 2;
+        for (const part of [0.25, 0.75]) {
+          const column = Math.floor((points[index] + dx * part - left) / CELL);
+          cells[Math.floor((points[index + 1] + dy * part - top) / CELL) * columns + column] += length;
+        }
+      }
+    }
+  }
+  let [sum, covered] = [0, 0];
+  for (const thread of cells) {
+    if (thread > CELL * CELL * 0.8) {
+      sum += thread;
+      covered++;
+    }
+  }
+  const density = covered ? sum / covered / (CELL * CELL) : 0;
+  const area = covered * CELL * CELL / 100;
+  // the server knows it better, because it looks at the fabric, too
+  const known = ['soft', 'medium', 'stiff'].indexOf(preview.stats.stiffness);
+  const level = known >= 0 ? known : density < 4.2 || area < 6 ? 0 : density < 8.5 ? 1 : 2;
+  const result = {density, area, level, word: ['Soft', 'Medium', 'Stiff'][level],
+    text: ['Stays soft and flexible', 'You will feel it, still comfortable', 'Feels like a patch'][level]};
+  stiffnessCache.set(preview, result);
+  return result;
+}

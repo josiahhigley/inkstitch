@@ -1,0 +1,207 @@
+# Authors: see git history
+#
+# Copyright (c) 2026 Authors
+# Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+"""Clip art, logos and vector art: find the few real colors, whatever scaling and JPEG have done to them."""
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .color import difference
+from .masks import NOTHING, distance_to, fill_from_neighbours, grow, opened, parts_of
+from .picture import Picture
+
+# Two threads which are more similar than this look like a mistake
+SAME_COLOR = 8.0
+
+
+def find_colors(picture: Picture, visible: np.ndarray, count: int, fixed: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """The colors (Lab) and which one every visible pixel has.  fixed: a color which has to be in the result, it is the last one."""
+    edges = _find_edges(picture)
+    sure = visible & ~edges.any
+    if not sure.any():
+        sure = visible
+    colors, areas = groups(picture.lab[sure], picture.pixels_per_mm ** 2)
+    colors, areas = _drop_halos(picture, sure, colors, areas)
+    colors = merge_colors(colors, areas, count, fixed)
+    labels = _assign(picture, visible, sure, colors, edges)
+    labels = remove_stripes(labels, colors, picture.pixels(0.35))
+    return colors, labels
+
+
+@dataclass
+class Edges:
+    # Pixels which only have their color because they are between two other colors
+    any: np.ndarray
+    # direction across the edge
+    x: np.ndarray
+    y: np.ndarray
+    # for some distances: which pixels are between two colors that far away, and whether they are closer to the second one
+    levels: List[Tuple[float, np.ndarray, np.ndarray]]
+
+
+def _find_edges(picture: Picture) -> Edges:
+    lab = picture.lab
+    window = np.ones((3, 3), dtype=np.uint8)
+    busy = np.linalg.norm(cv2.dilate(lab, window) - cv2.erode(lab, window), axis=2) > 5
+    smooth = cv2.GaussianBlur(lab, (0, 0), 1.0)
+    dx, dy = cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1)
+    strongest = np.argmax(dx ** 2 + dy ** 2, axis=2)[..., None]
+    dx, dy = np.take_along_axis(dx, strongest, 2)[..., 0], np.take_along_axis(dy, strongest, 2)[..., 0]
+    length = np.maximum(np.hypot(dx, dy), 1e-3)
+    edges = Edges(busy, dx / length, dy / length, [])
+    for radius in (2.5, 5.0, 8.0, 12.0):
+        first, second = (cv2.remap(lab, *_beside(edges, side * radius), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) for side in (-1, 1))
+        span = second - first
+        size = np.maximum(np.linalg.norm(span, axis=2), 1e-3)
+        along = ((lab - first) * span).sum(axis=2) / size ** 2
+        off = np.linalg.norm(lab - first - along[..., None] * span, axis=2) / size
+        between = (size > 12) & (along > 0.1) & (along < 0.9) & (off < 0.25)
+        if radius < 10:
+            edges.any = edges.any | between
+        edges.levels.append((radius, (size > 12) & (along > -0.1) & (along < 1.1), along > 0.5))
+    return edges
+
+
+def _beside(edges: Edges, distance: float) -> Tuple[np.ndarray, np.ndarray]:
+    height, width = edges.x.shape
+    x, y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    return x + edges.x * distance, y + edges.y * distance
+
+
+def _drop_halos(picture: Picture, sure: np.ndarray, colors: np.ndarray, areas: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """JPEG files have pale shadows around everything.  Such a color has no solid area and is similar to a color which has one."""
+    labels = np.where(sure, _closest(picture.lab, colors)[0], NOTHING)
+    solid = np.array([opened(labels == index, picture.pixels(0.3)).sum() for index in range(len(colors))]) / picture.pixels_per_mm ** 2
+    keep = np.ones(len(colors), dtype=bool)
+    for index in range(len(colors)):
+        others = (solid > max(3 * solid[index], 1.0)) & (np.arange(len(colors)) != index)
+        if solid[index] < 0.3 * areas[index] and others.any():
+            distances = difference(colors[others], colors[index])
+            keep[index] = distances.min() > 18
+    return (colors[keep], areas[keep]) if keep.any() else (colors, areas)
+
+
+def _closest(lab: np.ndarray, colors: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    distances = np.stack([np.linalg.norm(lab - color, axis=2) for color in colors.astype(np.float32)])
+    return distances.argmin(axis=0).astype(np.int16), distances
+
+
+def groups(colors: np.ndarray, pixels_per_mm2: float) -> Tuple[np.ndarray, np.ndarray]:
+    """The most common color, then the most common one of the remaining ones, and so on.  Areas are in mm²."""
+    # lightness is 0...100, a and b are -128...127
+    cells = np.round(colors / 2.5).astype(np.int32) + (0, 52, 52)
+    index = (cells[:, 0] * 105 + cells[:, 1]) * 105 + cells[:, 2]
+    counts = np.bincount(index)
+    used = np.flatnonzero(counts)
+    counts = counts[used]
+    means = np.stack([np.bincount(index, weights=colors[:, channel])[used] / counts for channel in range(3)], axis=1)
+    left = counts.astype(float)
+    found: List[np.ndarray] = []
+    areas: List[float] = []
+    while left.sum() > 0 and len(found) < 40:
+        # the center of a cloud of similar colors, not the biggest single cell
+        best = int(left.argmax())
+        near = (np.linalg.norm(means - means[best], axis=1) < 5) & (left > 0)
+        center = np.average(means[near], axis=0, weights=left[near])
+        members = (difference(means, center) < SAME_COLOR) & (left > 0)
+        members[best] = True
+        area = left[members].sum() / pixels_per_mm2
+        if area < 0.4:
+            break
+        found.append(center)
+        areas.append(area)
+        left[members] = 0
+    if not found:
+        found, areas = [colors.mean(axis=0)], [len(colors) / pixels_per_mm2]
+    return np.array(found), np.array(areas)
+
+
+def merge_colors(colors: np.ndarray, areas: np.ndarray, count: int, fixed: Optional[np.ndarray] = None, same: float = SAME_COLOR,
+                 lightness: float = 1.0) -> np.ndarray:
+    """Merge the pair which is missed least until there are few enough.  Small but striking colors survive.
+
+    lightness: how much differences between dark and bright count.
+    """
+    colors, areas = colors.astype(float).copy(), areas.astype(float).copy()
+    locked = np.zeros(len(colors), dtype=bool)
+    if fixed is not None:
+        colors, areas, locked = np.vstack([colors, fixed]), np.append(areas, areas.sum()), np.append(locked, True)
+    while len(colors) > 1:
+        distances = difference(colors[:, None], colors[None], lightness)
+        np.fill_diagonal(distances, np.inf)
+        weights = np.sqrt(areas)
+        costs = distances ** 2 * weights[:, None] * weights[None] / (weights[:, None] + weights[None])
+        too_similar = distances < same
+        if len(colors) <= max(count, 1) and not too_similar.any():
+            break
+        if too_similar.any():
+            costs = np.where(too_similar, costs, np.inf)
+        first, second = np.unravel_index(int(np.argmin(costs)), costs.shape)
+        keep, drop = (first, second) if locked[first] or (areas[first] >= areas[second] and not locked[second]) else (second, first)
+        if not locked[keep] and areas[drop] > 0.25 * areas[keep]:
+            colors[keep] = np.average(colors[[keep, drop]], axis=0, weights=areas[[keep, drop]])
+        areas[keep] += areas[drop]
+        rest = np.arange(len(colors)) != drop
+        colors, areas, locked = colors[rest], areas[rest], locked[rest]
+    if fixed is None:
+        colors = colors[np.argsort(-areas)]
+    return colors
+
+
+def _assign(picture: Picture, visible: np.ndarray, sure: np.ndarray, colors: np.ndarray, edges: Edges) -> np.ndarray:
+    labels, distances = _closest(picture.lab, colors)
+    # tiny islands in the middle of a blurry edge don't count
+    known = np.zeros(sure.shape, dtype=bool)
+    reach = max(3.0, picture.pixels(0.45))
+    for index in range(len(colors)):
+        area = sure & (labels == index)
+        solid = opened(area, 1.5)
+        known |= solid | (area & ~grow(solid, reach))
+    certain = np.where(known & visible, labels, NOTHING).astype(np.float32)
+    unknown = visible & ~known
+
+    # An edge pixel gets the color of the side which it resembles more.  This is exact to a fraction of a pixel.
+    for radius, between, is_second in edges.levels:
+        first, second = (cv2.remap(certain, *_beside(edges, side * radius), cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE) for side in (-1, 1))
+        # the background is a side too
+        outside = [np.where(cv2.remap(visible.astype(np.uint8), *_beside(edges, side * radius), cv2.INTER_NEAREST,
+                                      borderMode=cv2.BORDER_REPLICATE) == 0, True, False) for side in (-1, 1)]
+        found = unknown & between & ((first != NOTHING) | outside[0]) & ((second != NOTHING) | outside[1]) & (first != second)
+        side = np.where(is_second, second, first)
+        found &= side != NOTHING
+        labels[found] = side[found]
+        unknown &= ~found
+    if unknown.any():
+        for index in range(len(colors)):
+            distances[index][distance_to(certain == index) > reach] += 1e3
+        labels[unknown] = distances[:, unknown].argmin(axis=0)
+    labels[~visible] = NOTHING
+    return labels
+
+
+def remove_stripes(labels: np.ndarray, colors: np.ndarray, radius: float) -> np.ndarray:
+    """Blurry edges look like a thin stripe of a color in between.  They become a part of their neighbours."""
+    result = labels.copy()
+    for index, color in enumerate(colors):
+        mask = result == index
+        if not mask.any():
+            continue
+        thin = mask & ~opened(mask, radius)
+        for box, part, area in parts_of(thin, margin=4):
+            around = grow(part, 2.5) & ~part & (result[box] != index) & (result[box] != NOTHING)
+            shares = np.bincount(result[box][around].astype(int), minlength=len(colors))
+            first, second = np.argsort(-shares)[:2] if len(colors) > 1 else (0, 0)
+            if shares[first] == 0 or shares[second] < 0.15 * shares[first]:
+                continue
+            span = colors[second] - colors[first]
+            along = float((color - colors[first]) @ span / max(span @ span, 1e-6))
+            off = float(np.linalg.norm(color - colors[first] - along * span) / max(np.linalg.norm(span), 1e-6))
+            if 0.08 < along < 0.92 and off < 0.3:
+                piece = result[box]
+                result[box] = fill_from_neighbours(piece, part, piece != index)
+    return result

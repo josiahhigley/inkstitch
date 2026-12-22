@@ -1,0 +1,26 @@
+# What the Mac app needs.  "python lock.py" turns this into downloads-*.txt.
+# Python itself is pinned in lock.py.  There is no wxPython and no PyGObject: Stitchwell doesn't use the dialogs of Ink/Stitch.
+
+# the stitch engine
+colormath2
+diskcache
+# The same as the git version in ../../requirements.txt, which only has a different list of dependencies
+inkex==1.4.1
+networkx
+numpy==2.2.6
+platformdirs
+pystitch
+shapely>=2.0.0
+trimesh>=3.15.2
+xxhash>=4.0.1
+
+# pictures.  Newer versions of OpenCV need macOS 15.
+opencv-python-headless==5.0.0.93
+pillow
+pillow-heif>=1.9.0
+
+# server and window.  pywebview 7 changes the parts which cocoa.py extends.
+flask>=2.2.0
+pywebview==6.2.1
+pyobjc-framework-Vision
+pyobjc-framework-CoreML

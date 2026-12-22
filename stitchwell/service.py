@@ -5,33 +5,66 @@
 
 """Everything the web page asks for, independent of HTTP."""
 
-from dataclasses import asdict
+import json
+import logging
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
+from math import exp
 from pathlib import Path
-from typing import Any, Dict, List
+from threading import Event, Lock, Thread, current_thread
+from time import monotonic
+from typing import Any, Dict, Generic, Iterator, List, Optional, TypeVar
 
-import inkex
-import numpy as np
-from lib.stitch_plan.color_block import ColorBlock
-from lib.svg import PIXELS_PER_MM
+from lib.utils.threading import ExitThread, check_stop_flag
 
 from . import checks, digitize
 from .artwork import Artwork
-from .engine import ITEM_TAG, SVG, Engine, Stitched, rgb
+from .designs import DesignError, load_design
+from .engine import ITEM_TAG, Engine, Stitched, StitchedItem, Unit
 from .fabrics import Fabric, get_fabric
-from .machine import assign_machine_threads, write_pes
-from .model import Item, PictureSettings, Project, picture_settings
+from .machine import UNITS_PER_MM, MachineBlock, assign_machine_threads, bounds, machine_blocks, rgb, turned, write_pes
+from .model import Item, PictureSettings, Project, picture_settings, text_settings
+from .uploads import prepared_picture
+
+T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 # The machine slows down in curves and wide satin
 AVERAGE_SPEED = 0.8
 MINUTES_PER_THREAD_CHANGE = 1.5
 SECONDS_PER_TRIM = 8
+# share of the time for a picture which is needed to find its shapes
+CONVERSION_SHARE = 0.6
+
+
+@dataclass
+class Result:
+    """What has been found out about a project."""
+    stitched: Stitched
+    blocks: List[MachineBlock]
+    stats: checks.Stats
+    checks: List[checks.Check]
+
+
+@dataclass
+class Request:
+    """Somebody waits for the stitches of a project."""
+    stop: Event = field(default_factory=Event)
+    started: float = field(default_factory=monotonic)
+    text: str = "Getting ready"
+    fraction: float = 0.0
 
 
 class Service:
     def __init__(self, files_dir: str):
         self.files_dir = Path(files_dir)
         self.files_dir.mkdir(parents=True, exist_ok=True)
-        self.engine = Engine(self.find_file, self.digitize)
+        self.engine = SharedEngine(self.find_file, self.digitize)
+        self._artworks: Cache[Artwork] = Cache(20)
+        self._results: Cache[Result] = Cache(6)
+        self._requests: Dict[str, Request] = {}
+        self._lock = Lock()
 
     # files are stored under their id: "<hash>.<extension>"
     def find_file(self, file_id: str) -> str:
@@ -41,33 +74,282 @@ class Service:
         return str(path)
 
     def digitize(self, item: Item, fabric: Fabric) -> Artwork:
-        return digitize.digitize(self.find_file(item.file), item.width, _without_angles(picture_settings(item)), fabric)
+        settings = _without_angles(picture_settings(item))
+        key = json.dumps([item.file, item.width, asdict(settings), fabric.id], sort_keys=True)
+        artwork = self._artworks.get(key)
+        if artwork is None:
+            artwork = digitize.digitize(prepared_picture(self.find_file(item.file)), item.width, settings, fabric)
+            self._artworks.put(key, artwork)
+        return artwork
 
     def stitch(self, project: Project) -> Stitched:
         return self.engine.stitch(project)
 
+    def result(self, project: Project) -> Result:
+        key = _content(project)
+        result = self._results.get(key)
+        if result is None:
+            stitched = self.stitch(project)
+            blocks = machine_blocks(stitched.plan, ITEM_TAG)
+            stats = _stats(blocks, get_fabric(project.fabric))
+            result = Result(stitched, blocks, stats, checks.run_checks(stitched, stats, blocks))
+            self._results.put(key, result)
+        return result
+
     def preview(self, project: Project) -> Dict[str, Any]:
-        stitched = self.stitch(project)
-        blocks = _blocks(stitched)
-        runs = [np.array(run["points"]).reshape(-1, 2) for block in blocks for run in block["runs"]]
-        stats = _stats(blocks, np.concatenate(runs) if runs else np.empty((0, 2)), get_fabric(project.fabric).speed)
+        result = self.result(project)
         return {
-            "blocks": blocks,
-            "stats": asdict(stats),
-            "checks": [asdict(check) for check in checks.run_checks(stitched, stats, runs)],
+            "blocks": blocks_to_json(result.blocks),
+            "stats": asdict(result.stats),
+            "checks": [asdict(check) for check in result.checks],
             "items": {item_id: {
                 "width": round(item.size[0], 2), "height": round(item.size[1], 2),
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
                 "colors": item.colors, "notes": item.notes, "errors": item.errors,
                 "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed,
-            } for item_id, item in stitched.items.items()},
+            } for item_id, item in result.stitched.items.items()},
         }
 
+    def preview_newest(self, project: Project) -> Dict[str, Any]:
+        """Like preview, but only for the newest request for this project: the older ones end with ExitThread."""
+        request = Request()
+        with _stoppable(request), self.engine.interest(project):
+            # The older request is stopped after this one has told what it needs, so work which is needed by both goes on.
+            with self._lock:
+                older = self._requests.get(project.id)
+                self._requests[project.id] = request
+            if older:
+                older.stop.set()
+            try:
+                return self.preview(project)
+            finally:
+                with self._lock:
+                    if self._requests.get(project.id) is request:
+                        del self._requests[project.id]
+
+    def progress(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            request = self._requests.get(project_id)
+        if request is None:
+            return {"running": False, "text": "", "fraction": 1.0, "seconds": 0.0}
+        return {"running": True, "text": request.text, "fraction": round(request.fraction, 3), "seconds": round(monotonic() - request.started, 1)}
+
+    def blocks_for_machine(self, project: Project) -> List[MachineBlock]:
+        """The stitches as they are written: what only fits into the hoop sideways is turned."""
+        result = self.result(project)
+        return turned(result.blocks) if checks.must_be_turned(project.hoop, result.stats) else result.blocks
+
     def write(self, project: Project, path: str) -> None:
-        stitched = self.stitch(project)
-        if stitched.plan is None:
-            raise ValueError("There is nothing to stitch yet.")
-        write_pes(path, stitched.plan, inkex.load_svg(SVG).getroot())
+        write_pes(path, self.blocks_for_machine(project), project.name)
+
+
+@contextmanager
+def _stoppable(request: Request) -> Iterator[None]:
+    """The stitch engine looks for a stop event of its thread."""
+    thread = current_thread()
+    setattr(thread, "stop", request.stop)
+    setattr(thread, "request", request)
+    try:
+        yield
+    finally:
+        delattr(thread, "stop")
+        delattr(thread, "request")
+
+
+# --------------------------------------------------------------------------------------------- one engine for everybody
+
+class ItemJob(Thread):
+    """Makes the stitches of one item.  It stops when nobody waits for it any more."""
+
+    def __init__(self, engine: 'SharedEngine', key: str, item: Item, fabric: Fabric):
+        super().__init__(daemon=True, name=f"item {item.name}")
+        self.engine, self.key, self.item, self.fabric = engine, key, item, fabric
+        self.stop = Event()
+        self.waiting = 0
+        self.finished = Event()
+        self.result: Optional[StitchedItem] = None
+        self.error: Optional[BaseException] = None
+        self.name_for_user = item.name or text_settings(item).text or "your picture"
+        self.text = {"text": f"Writing “{self.name_for_user}” in stitches", "design": f"Reading “{self.name_for_user}”"}.get(
+            item.type, f"Finding the colors and shapes of “{self.name_for_user}”")
+        self.started = monotonic()
+        # None while nobody knows how long it takes
+        self.done: Optional[float] = None
+
+    def run(self) -> None:
+        try:
+            self.result = self.engine.make(self.item, self.fabric)
+        except BaseException as error:
+            self.error = error
+        finally:
+            self.engine.job_is_finished(self)
+            self.finished.set()
+
+    @property
+    def fraction(self) -> float:
+        if self.done is None:
+            return CONVERSION_SHARE * (1 - exp(-(monotonic() - self.started) / self.engine.conversion_seconds))
+        return self.done
+
+
+class _Counted(List[Unit]):
+    """Tells how far the stitching of the units is."""
+
+    def __iter__(self) -> Iterator[Unit]:
+        job = current_thread()
+        for index, unit in enumerate(super().__iter__()):
+            if isinstance(job, ItemJob):
+                job.done = max(job.done or 0, CONVERSION_SHARE + (1 - CONVERSION_SHARE) * index / len(self))
+            yield unit
+
+
+class SharedEngine(Engine):
+    """An engine for several threads.  Every item is stitched only once, even if several requests need it."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._jobs: Dict[str, ItemJob] = {}
+        self._job_lock = Lock()
+        self._stitched: Cache[StitchedItem] = Cache(self.CACHE_SIZE)
+        # how long it took to find the shapes in the last pictures
+        self.conversion_seconds = 4.0
+
+    @contextmanager
+    def interest(self, project: Project) -> Iterator[None]:
+        """Don't stop the work on these items."""
+        keys = {_item_key(item, get_fabric(project.fabric)) for item in project.items if not item.hidden}
+        with self._job_lock:
+            jobs = [self._jobs[key] for key in keys if key in self._jobs]
+            for job in jobs:
+                job.waiting += 1
+        try:
+            yield
+        finally:
+            for job in jobs:
+                self._leave(job)
+
+    def _stitch_item(self, item: Item, fabric: Fabric) -> StitchedItem:
+        key = _item_key(item, fabric)
+        while True:
+            with self._job_lock:
+                job = self._jobs.get(key)
+                if job is None:
+                    job = self._jobs[key] = ItemJob(self, key, item, fabric)
+                    job.start()
+                job.waiting += 1
+            try:
+                self._wait(job)
+            finally:
+                self._leave(job)
+            if job.result is not None:
+                return job.result
+            if not isinstance(job.error, ExitThread):
+                raise job.error or RuntimeError("no stitches")
+            # It has been stopped just before we wanted to wait for it.  Try again.
+            check_stop_flag()
+
+    def _wait(self, job: ItemJob) -> None:
+        request = getattr(current_thread(), "request", None)
+        while not job.finished.wait(0.05):
+            check_stop_flag()
+            if request is not None:
+                request.text, request.fraction = job.text, max(request.fraction, 0.95 * job.fraction)
+        if request is not None:
+            request.text = "Putting the threads in order"
+
+    def _leave(self, job: ItemJob) -> None:
+        with self._job_lock:
+            job.waiting -= 1
+            if not job.waiting and not job.finished.is_set():
+                job.stop.set()
+                if self._jobs.get(job.key) is job:
+                    del self._jobs[job.key]
+
+    def stitch_item(self, item: Item, fabric: Fabric) -> StitchedItem:
+        key = _item_key(item, fabric)
+        stitched_item = self._stitched.get(key)
+        if stitched_item is None:
+            stitched_item = self._stitch_item(replace(item, x=0.0, y=0.0), fabric)
+            self._stitched.put(key, stitched_item)
+        return stitched_item
+
+    def make(self, item: Item, fabric: Fabric) -> StitchedItem:
+        return super()._stitch_item(item, fabric)
+
+    def job_is_finished(self, job: ItemJob) -> None:
+        with self._job_lock:
+            if self._jobs.get(job.key) is job:
+                del self._jobs[job.key]
+
+    def _stitch_design(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        with _plain_errors("This design could not be read. Try another format of it, PES works best."):
+            super()._stitch_design(item, fabric, result)
+        if not load_design(self.find_file(item.file)).has_colors:
+            result.notes.append(checks.NO_COLORS)
+
+    def _stitch_text(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        with _plain_errors("This text could not be stitched. Try another font."):
+            super()._stitch_text(item, fabric, result)
+
+    def _stitch_picture(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
+        start = monotonic()
+        with _plain_errors("This picture could not be turned into stitches. Try other settings or another picture."):
+            super()._stitch_picture(item, fabric, result)
+        self.conversion_seconds = 0.5 * self.conversion_seconds + 0.5 * max(monotonic() - start, 1.0)
+        job = current_thread()
+        if isinstance(job, ItemJob):
+            job.done = CONVERSION_SHARE
+            job.text = f"Laying the stitches for “{job.name_for_user}”"
+        result.units = _Counted(result.units)
+
+
+@contextmanager
+def _plain_errors(message: str) -> Iterator[None]:
+    """What went wrong in words for the user.  Everything the app didn't expect only goes to the log."""
+    try:
+        yield
+    except ExitThread:
+        raise
+    except Exception as error:
+        text = str(error)
+        if isinstance(error, (ValueError, FileNotFoundError, DesignError)) and text[:1].isupper() and text.endswith("."):
+            raise
+        logger.exception("unexpected problem with an item")
+        raise ValueError(message) from error
+
+
+def _item_key(item: Item, fabric: Fabric) -> str:
+    return json.dumps([item.type, item.file, item.rotation, item.mirrored, item.width, item.settings, fabric.id], sort_keys=True)
+
+
+class Cache(Generic[T]):
+    """The results which were used last."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self._values: "OrderedDict[str, T]" = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, key: str) -> Optional[T]:
+        with self._lock:
+            if key in self._values:
+                self._values.move_to_end(key)
+            return self._values.get(key)
+
+    def put(self, key: str, value: T) -> None:
+        with self._lock:
+            self._values[key] = value
+            self._values.move_to_end(key)
+            while len(self._values) > self.size:
+                self._values.popitem(last=False)
+
+
+def _content(project: Project) -> str:
+    """Everything which changes the stitches or what is said about them."""
+    data = project.to_dict()
+    for name in ("name", "id", "fabric_color"):
+        del data[name]
+    return json.dumps(data, sort_keys=True)
 
 
 def _without_angles(settings: PictureSettings) -> PictureSettings:
@@ -76,56 +358,34 @@ def _without_angles(settings: PictureSettings) -> PictureSettings:
     return settings
 
 
-def _blocks(stitched: Stitched) -> List[Dict[str, Any]]:
-    """What happens at the machine, one block for each thread or stop.  Points are [x, y, x, y, ...] in mm."""
-    blocks: List[Dict[str, Any]] = []
-    for color_block in stitched.plan or []:
-        block = _new_block(color_block)
-        blocks.append(block)
-        new_run = True
-        for stitch in color_block:
-            if stitch.stop:
-                block["stop"] = True
-                block = _new_block(color_block)
-                blocks.append(block)
-            if stitch.trim or stitch.stop or stitch.color_change:
-                block["trims"] += bool(stitch.trim)
-                new_run = True
-                continue
-            item = next((tag[len(ITEM_TAG):] for tag in stitch.tags if tag.startswith(ITEM_TAG)), None)
-            runs = block["runs"]
-            if new_run or stitch.jump or (item and runs[-1]["item"] and item != runs[-1]["item"]):
-                runs.append({"item": item, "points": []})
-                new_run = False
-            runs[-1]["item"] = runs[-1]["item"] or item
-            runs[-1]["points"] += [round(stitch.x / PIXELS_PER_MM, 2), round(stitch.y / PIXELS_PER_MM, 2)]
+# ---------------------------------------------------------------------------------------------------------- numbers
 
+def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
+    """One block for each thread or stop.  Points are [x, y, x, y, ...] in mm."""
+    names = assign_machine_threads([rgb(block.color) for block in blocks])
+    result = []
     for block in blocks:
-        block["runs"] = [run for run in block["runs"] if len(run["points"]) > 2]
-        block["stitches"] = sum(len(run["points"]) // 2 for run in block["runs"])
-    blocks = [block for block in blocks if block["runs"]]
-    names = assign_machine_threads([rgb(block["color"]) for block in blocks])
-    for block in blocks:
-        thread = names[rgb(block["color"])]
-        block["machine_name"], block["machine_color"] = thread.name, thread.color
-    return blocks
+        thread = names[rgb(block.color)]
+        result.append({
+            "color": block.color, "machine_name": thread.name, "machine_color": thread.color,
+            "stop": block.stop, "trims": block.trims, "stitches": block.stitches,
+            "runs": [{"item": owner or None, "points": (points.ravel() / UNITS_PER_MM).tolist()}
+                     for run in block.runs for owner, points in run.pieces()],
+        })
+    return result
 
 
-def _new_block(color_block: ColorBlock) -> Dict[str, Any]:
-    return {"color": color_block.color.to_hex_str().lower(), "stop": False, "trims": 0, "runs": []}
-
-
-def _stats(blocks: List[Dict[str, Any]], points: np.ndarray, speed: int) -> checks.Stats:
+def _stats(blocks: List[MachineBlock], fabric: Fabric) -> checks.Stats:
     stats = checks.Stats()
-    if not len(points):
+    if not blocks:
         return stats
-    left, top = points.min(axis=0)
-    right, bottom = points.max(axis=0)
-    stats.stitches = len(points)
-    stats.bounds = [round(float(value), 2) for value in (left, top, right, bottom)]
-    stats.width, stats.height = round(float(right - left), 1), round(float(bottom - top), 1)
+    left, top, right, bottom = bounds(blocks)
+    stats.stitches = sum(block.stitches for block in blocks)
+    stats.bounds = [value / UNITS_PER_MM for value in (left, top, right, bottom)]
+    stats.width, stats.height = (right - left) / UNITS_PER_MM, (bottom - top) / UNITS_PER_MM
     stats.thread_changes = max(len(blocks) - 1, 0)
-    stats.trims = sum(block["trims"] for block in blocks)
-    stats.minutes = max(1, round(stats.stitches / (speed * AVERAGE_SPEED) + stats.thread_changes * MINUTES_PER_THREAD_CHANGE
+    stats.trims = sum(block.trims for block in blocks)
+    stats.minutes = max(1, round(stats.stitches / (fabric.speed * AVERAGE_SPEED) + stats.thread_changes * MINUTES_PER_THREAD_CHANGE
                                  + stats.trims * SECONDS_PER_TRIM / 60))
+    stats.stiffness = checks.stiffness(blocks, fabric)
     return stats

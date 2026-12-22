@@ -1,0 +1,395 @@
+// Authors: see git history
+//
+// Copyright (c) 2026 Authors
+// Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+// A project and its stitches.  Session asks for new stitches when something has changed, Editor adds undo, the selection and
+// saving.  Projects are never modified: every change makes a new one, so undo only has to remember the old ones.
+
+import {api, isOutdated} from './api.js';
+import {Scene} from './scene.js';
+import {clamp, copy, debounce, newId, round} from './util.js';
+
+const UNDO_STEPS = 300;
+
+// What decides about the stitches.  Names are part of it, because they are used in the checks.
+const stitchKey = ({fabric, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, hoop, sort, share, items]);
+const conversionKey = (item, fabric) => JSON.stringify([item.file, item.rotation, item.mirrored, item.width, item.settings, fabric]);
+
+export function newProject(settings = {}) {
+  return {
+    name: 'Untitled', id: newId(32), hoop: settings.hoop || {id: '5x7', name: '5 × 7 in', width: 130, height: 180},
+    fabric: settings.fabric || 'cotton', fabric_color: settings.fabric_color || '#e6e2d9',
+    sort_colors: true, share_threads: 'close', items: [], version: 1,
+  };
+}
+
+export function newItem(type, values = {}) {
+  return {type, id: newId(), name: '', file: '', x: 0, y: 0, rotation: 0, mirrored: false, width: 0, hidden: false, colors: {}, settings: {}, ...values};
+}
+
+export const pictureSettings = (item) => ({style: 'filled', color_count: 6, background: 'auto', detail: 0.5, crop: null, border: false, angles: {}, ...item.settings});
+export const textSettings = (item) => ({text: '', font: '', height: 20, letter_spacing: 0, line_spacing: 1, align: 'center', curve: 'straight', curve_amount: 0.5, monogram: 'none', frame: 'none', ...item.settings});
+export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
+
+export class Session {
+  constructor(project, onchange) {
+    this.project = project;
+    this.onchange = onchange;
+    this.scene = new Scene();
+    this.preview = null;
+    this.converted = new Set();
+    this.asked = '';
+    this.busy = null;
+    this.problem = null;
+    this.closed = false;
+    this.later = debounce(() => this.stitch(), 260);
+  }
+
+  setProject(project, when = 'now') {
+    this.project = project;
+    this.scene.sync(project);
+    if (when === 'now') this.later.now();
+    else if (when === 'later') this.later();
+    this.onchange?.('project');
+  }
+
+  item(id) {
+    return this.project.items.find((item) => item.id === id);
+  }
+
+  async stitch(again = false) {
+    const {project} = this;
+    const key = stitchKey(project);
+    if (this.closed || (key === this.asked && !again && !this.problem)) return;
+    this.request?.abort();
+    const request = (this.request = new AbortController());
+    this.asked = key;
+    this.problem = null;
+    const conversions = project.items.filter((item) => item.type === 'picture' && !item.hidden && !this.converted.has(conversionKey(item, project.fabric)));
+    this.busy = {since: this.busy?.since && this.busy.conversions.length ? this.busy.since : Date.now(), conversions};
+    const started = Date.now();
+    this.onchange?.('busy');
+    if (conversions.length) this.follow(request);
+    try {
+      const preview = await api.stitch(project, request.signal);
+      if (this.request !== request || this.closed) return;
+      for (const item of conversions) this.converted.add(conversionKey(item, project.fabric));
+      if (conversions.length) Session.onconversion?.((Date.now() - started) / 1000 / conversions.length);
+      this.preview = preview;
+      this.scene.load(preview, project);
+      this.scene.sync(this.project);
+      this.busy = null;
+      this.onchange?.('preview');
+    } catch (error) {
+      if (this.request !== request || this.closed) return;
+      // Somebody else has asked for the same project: not a problem of this request
+      if (isOutdated(error)) {
+        this.busy = null;
+        this.asked = '';
+        this.later();
+        return;
+      }
+      this.busy = null;
+      this.problem = error.message;
+      this.onchange?.('problem');
+    }
+  }
+
+  // What the converter is doing just now
+  async follow(request) {
+    const {id} = this.project;
+    while (this.request === request && this.busy && !this.closed) {
+      try {
+        const progress = await api.progress(id);
+        if (this.request !== request || !this.busy) return;
+        this.busy.progress = progress.running && progress.text ? progress : null;
+        this.onchange?.('busy');
+      } catch {
+        // the seconds are shown anyway
+      }
+      await new Promise((resolve) => { setTimeout(resolve, 500); });
+    }
+  }
+
+  close() {
+    this.closed = true;
+    this.later.cancel();
+    this.request?.abort();
+  }
+}
+
+export class Editor extends Session {
+  constructor(project, onchange) {
+    super(project, onchange);
+    this.selection = new Set();
+    this.past = [];
+    this.future = [];
+    this.saved = 'saved';
+    this.save = debounce(() => this.saveNow(), 350);
+  }
+
+  // ------------------------------------------------------------------------------------------------- changes and undo
+
+  // change gets a copy of the project.  Changes with the same series, one shortly after another, are one step for undo.
+  change(label, change, {series = '', when = 'now', select = null} = {}) {
+    const next = copy(this.project);
+    if (change(next) === false || JSON.stringify(next) === JSON.stringify(this.project)) return false;
+    this.remember(label, this.project, series);
+    if (select) this.selection = new Set(select);
+    this.show(next, when);
+    return true;
+  }
+
+  remember(label, project, series = '') {
+    const last = this.past[this.past.length - 1];
+    if (series && last?.series === series && Date.now() - last.time < 1500 && !this.future.length) {
+      last.time = Date.now();
+    } else {
+      this.past.push({label, project, series, time: Date.now(), selection: [...this.selection]});
+      if (this.past.length > UNDO_STEPS) this.past.shift();
+    }
+    this.future = [];
+  }
+
+  show(project, when) {
+    const ids = new Set(project.items.map((item) => item.id));
+    this.selection = new Set([...this.selection].filter((id) => ids.has(id)));
+    this.saved = 'saving';
+    this.save();
+    this.setProject(project, when);
+  }
+
+  // Something which changes many times until the button is released: the hoop follows, stitches and undo wait for the end
+  startLive(label) {
+    const before = this.project;
+    const selection = [...this.selection];
+    return {
+      before,
+      update: (change) => {
+        const next = copy(before);
+        change(next);
+        this.setProject(next, 'no');
+      },
+      commit: () => {
+        const next = this.project;
+        if (JSON.stringify(next) === JSON.stringify(before)) return;
+        this.past.push({label, project: before, series: '', time: Date.now(), selection});
+        if (this.past.length > UNDO_STEPS) this.past.shift();
+        this.future = [];
+        this.show(next, 'now');
+      },
+      cancel: () => {
+        this.selection = new Set(selection);
+        this.setProject(before, 'no');
+      },
+    };
+  }
+
+  undo() {
+    this.travel(this.past, this.future);
+  }
+
+  redo() {
+    this.travel(this.future, this.past);
+  }
+
+  travel(from, to) {
+    const step = from.pop();
+    if (!step) return;
+    to.push({...step, project: this.project, selection: [...this.selection], series: ''});
+    this.selection = new Set(step.selection);
+    this.show(step.project, 'now');
+  }
+
+  // --------------------------------------------------------------------------------------------------------- saving
+
+  async saveNow(leaving = false) {
+    if (!leaving && this.saving) {
+      this.saveAgain = true;
+      return;
+    }
+    const {project} = this;
+    this.saving = true;
+    try {
+      await api.saveProject(project, leaving);
+      this.saved = this.project === project ? 'saved' : 'saving';
+    } catch {
+      this.saved = 'failed';
+      this.save.cancel();
+      if (!this.closed) setTimeout(() => this.save(), 3000);
+    }
+    this.saving = false;
+    if (this.saveAgain) {
+      this.saveAgain = false;
+      this.save();
+    }
+    this.onchange?.('saved');
+  }
+
+  async flush() {
+    if (this.saved === 'saved') return;
+    this.save.cancel();
+    await this.saveNow(true);
+  }
+
+  close() {
+    this.flush();
+    super.close();
+  }
+
+  // ------------------------------------------------------------------------------------------------------ selection
+
+  get selected() {
+    return this.project.items.filter((item) => this.selection.has(item.id));
+  }
+
+  // What the size and the buttons in the panel are about: the selection, or the only item there is
+  get targets() {
+    const {selected} = this;
+    return selected.length ? selected : this.project.items.filter((item) => !item.hidden);
+  }
+
+  select(ids) {
+    this.selection = new Set(ids);
+    this.onchange?.('selection');
+  }
+
+  toggle(id) {
+    const next = new Set(this.selection);
+    if (!next.delete(id)) next.add(id);
+    this.select(next);
+  }
+
+  // --------------------------------------------------------------------------------------------------- what items can do
+
+  edit(label, items, change, options) {
+    const ids = new Set(items.map((item) => item.id));
+    return this.change(label, (project) => project.items.filter((item) => ids.has(item.id)).forEach(change), options);
+  }
+
+  addItems(items, label) {
+    return this.change(label, (project) => {
+      if (!project.items.length && project.name === 'Untitled') project.name = itemName(items[0]).slice(0, 60);
+      project.items.push(...items);
+    }, {select: items.map((item) => item.id)});
+  }
+
+  copies(items, offset = 0) {
+    return items.map((item) => {
+      const twin = {...copy(item), id: newId(), x: item.x + offset, y: item.y + offset};
+      this.scene.alias(twin.id, item.id);
+      return twin;
+    });
+  }
+
+  duplicate(items = this.selected) {
+    if (items.length) this.addItems(this.copies(items, 6), 'Duplicate');
+  }
+
+  remove(items = this.selected) {
+    const ids = new Set(items.map((item) => item.id));
+    if (ids.size) this.change('Delete', (project) => { project.items = project.items.filter((item) => !ids.has(item.id)); });
+  }
+
+  hide(items, hidden) {
+    this.edit(hidden ? 'Hide' : 'Show', items, (item) => { item.hidden = hidden; });
+  }
+
+  rename(item, name) {
+    this.edit('Rename', [item], (target) => { target.name = name.trim().slice(0, 80); });
+  }
+
+  nudge(dx, dy) {
+    this.edit('Move', this.selected, (item) => {
+      item.x = round(item.x + dx);
+      item.y = round(item.y + dy);
+    }, {series: `nudge ${[...this.selection].join()}`, when: 'later'});
+  }
+
+  // Positions as they are in the list of items: the first one is stitched first and lies below
+  move(id, position) {
+    this.change('Reorder', (project) => {
+      const from = project.items.findIndex((item) => item.id === id);
+      const [item] = project.items.splice(from, 1);
+      project.items.splice(clamp(position, 0, project.items.length), 0, item);
+    });
+  }
+
+  resize(items, factor, label = 'Resize', options = {}) {
+    if (!items.length || !(factor > 0)) return;
+    const [x, y] = this.scene.around(items).center;
+    const ids = new Set(items.map((item) => item.id));
+    this.change(label, (project) => {
+      for (const item of project.items) if (ids.has(item.id)) this.scale(item, factor, x, y);
+    }, options);
+  }
+
+  // Around the point x, y
+  scale(item, factor, x, y) {
+    const info = this.scene.known.get(item.id)?.info || this.scene.preview.items[item.id];
+    if (item.type === 'text') item.settings.height = round(textSettings(item).height * factor);
+    else item.width = round((item.width || info?.natural_width || info?.width || this.scene.hints.get(item.id)?.width || 100) * factor);
+    item.x = round(x + (item.x - x) * factor);
+    item.y = round(y + (item.y - y) * factor);
+  }
+
+  turn(items, degrees, label = 'Turn') {
+    if (!items.length) return;
+    const [x, y] = this.scene.around(items).center;
+    this.edit(label, items, (item) => turnItem(item, degrees, x, y));
+  }
+
+  flip(items) {
+    if (!items.length) return;
+    const {center: [x]} = this.scene.around(items);
+    this.edit('Flip', items, (item) => {
+      item.mirrored = !item.mirrored;
+      item.rotation = (360 - item.rotation) % 360;
+      item.x = round(2 * x - item.x);
+    });
+  }
+
+  center(items, horizontally = true, vertically = true) {
+    if (!items.length) return;
+    const [x, y] = this.scene.around(items).center;
+    this.edit('Center', items, (item) => {
+      if (horizontally) item.x = round(item.x - x);
+      if (vertically) item.y = round(item.y - y);
+    });
+  }
+
+  fitHoop(items) {
+    const around = this.scene.around(items);
+    if (!around) return;
+    const {hoop} = this.project;
+    const factor = 0.96 * Math.min(hoop.width / around.width, hoop.height / around.height);
+    const [x, y] = around.center;
+    this.edit('Fit the hoop', items, (item) => {
+      this.scale(item, factor, x, y);
+      item.x = round(item.x - x);
+      item.y = round(item.y - y);
+    });
+  }
+
+  fix(check) {
+    this.change(check.fix.label, (project) => {
+      for (const {item: id, key, value} of check.fix.changes) {
+        let target = id ? project.items.find((item) => item.id === id) : project;
+        if (!target) continue;
+        const path = key.split('.');
+        for (const step of path.slice(0, -1)) target = target[step] ??= {};
+        target[path[path.length - 1]] = value;
+      }
+    });
+  }
+}
+
+export function turnItem(item, degrees, x, y) {
+  const angle = degrees * Math.PI / 180;
+  const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
+  const [dx, dy] = [item.x - x, item.y - y];
+  item.rotation = round(((item.rotation + degrees) % 360 + 360) % 360, 1);
+  item.x = round(x + cos * dx - sin * dy);
+  item.y = round(y + sin * dx + cos * dy);
+}
