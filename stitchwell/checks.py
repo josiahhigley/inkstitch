@@ -17,6 +17,7 @@ import numpy as np
 from lib.threads.similar import CLOSE_COLORS, color_distance
 
 from . import machine
+from .digitize.grade import PALE_LINES
 from .engine import Stitched, arrange, count_thread_changes
 from .fabrics import Fabric, get_fabric
 from .lettering import smallest_height
@@ -109,12 +110,14 @@ WORTH_TURNING = 1.05
 # What fabrics.py says about fabrics which always need more than one layer
 TWO_LAYERS = ", 2 layers"
 LAYERS = {2: "two layers", 3: "three layers"}
+# The machine knows 61 colors.  With more than this between a thread and the closest one of them its name is misleading (CIEDE2000).
+OTHER_THREAD = 14.0
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 # A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
 LONG_MINUTES, VERY_LONG_MINUTES = 60, 90
 # Clip art has about 10 trims, and a filled photo can have more than 100
-MANY_TRIMS = 60
+MANY_TRIMS = 40
 # the checks which are about the settings of a picture and not about its place in the hoop, the most important one first
 ABOUT_THE_PICTURE = ("too-many-stitches", "too-many-colors", "density", "long-stitches")
 
@@ -139,6 +142,7 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
         checks += _stitch_checks(blocks)
         checks += _stabilizer_checks(stats, fabric)
         checks += _color_checks(stitched, blocks)
+        checks += _name_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
     return sorted(checks, key=lambda check: order[check.level])
 
@@ -149,18 +153,21 @@ def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Option
     result = stitched.items.get(items[0].id) if len(items) == 1 and items[0].type == "picture" else None
     if result is None or not result.grade or not stats.stitches:
         return None
-    if result.grade == "poor":
-        return Verdict("poor", result.advice)
+    grade, advice = result.grade, result.advice
+    if advice == PALE_LINES and items[0].colors:
+        # that was about the threads before she chose other ones
+        grade, advice = "good", ""
+    trims = (f"The machine has to cut the thread {stats.trims} times, and every cut can leave a small knot. "
+             "Less detail or fewer colors make it cleaner.") if stats.trims > MANY_TRIMS else ""
+    if grade == "poor":
+        return Verdict("poor", advice)
     found = {check.id: check for check in checks}
     for name in ABOUT_THE_PICTURE:
         if name in found:
             return Verdict("poor", f"{found[name].title}. {found[name].detail}")
-    if stats.minutes > (LONG_MINUTES if result.grade == "good" else VERY_LONG_MINUTES):
+    if stats.minutes > (LONG_MINUTES if grade == "good" else VERY_LONG_MINUTES):
         return Verdict("fair", f"About {duration(stats.minutes)} at the machine.", slow=True)
-    if result.grade == "good" and stats.trims > MANY_TRIMS:
-        return Verdict("fair", f"The machine has to cut the thread {stats.trims} times, and every cut can leave a small knot. "
-                       "Less detail or fewer colors make it cleaner.")
-    return Verdict(result.grade, result.advice)
+    return Verdict("fair" if trims else grade, " ".join(filter(None, (advice, trims))))
 
 
 # ------------------------------------------------------------------------------------------------------------ items
@@ -169,7 +176,8 @@ def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRo
     result = stitched.items[item.id]
     name = item.name or text_settings(item).text or {"text": "The text", "design": "The design"}.get(item.type, "The picture")
     checks = [Check("item-error", "error", f"“{name}” has a problem", message, item.id) for message in result.errors]
-    notes = [note for note in result.notes if note != NO_COLORS or not item.colors]
+    # what makes it hard to stitch is said by the check below
+    notes = [note for note in result.notes if (note != NO_COLORS or not item.colors) and not (result.grade == "poor" and note == result.advice)]
     if notes:
         checks.append(Check("item-note", "tip", f"About “{name}”", " ".join(note if note.endswith(".") else note + "." for note in notes), item.id))
     if result.grade == "poor":
@@ -478,6 +486,19 @@ def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Ch
             return [Check("similar-colors", "tip", "Two threads look almost the same", f"Use one {name} for both and save {less_work}.",
                           fix=Fix("Use one thread", changes))]
     return []
+
+
+def _name_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
+    """Skin can be "Amber Red" for the machine, and nobody should put that on the needle."""
+    # who has chosen a thread knows it
+    chosen = {unit.color for unit in stitched.units if unit.chosen}
+    names = dict.fromkeys(thread.name for block, thread in zip(blocks, machine.block_threads(blocks)) if not block.applique
+                          and block.color not in chosen and color_distance(machine.rgb(block.color), machine.rgb(thread.color)) > OTHER_THREAD)
+    if not names:
+        return []
+    quoted = " and ".join(filter(None, (", ".join(f"“{name}”" for name in list(names)[:-1]), f"“{list(names)[-1]}”")))
+    return [Check("thread-names", "tip", "Choose the thread by its color, not by its name",
+                  f"The machine has no name for every color. What it calls {quoted} should look like the color you see here.")]
 
 
 def _with_one_thread(stitched: Stitched, both: Set[str], keep: str) -> Dict[str, Dict[str, Optional[str]]]:

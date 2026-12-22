@@ -88,7 +88,8 @@ SVG files stay SVG for both, without scripts.
  "verdict": null | {"grade", "advice", "slow": bool},          for a project with only one picture: the grade of the converter together with
                                                                what the stitches tell, and only the most important advice
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
-                         "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
+                         "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
+                         "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null}}}
 ```
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").

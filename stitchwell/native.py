@@ -377,9 +377,12 @@ def subject_mask(path: str) -> Optional[np.ndarray]:
 
 
 def usable_mask(mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
-    if mask is None or not mask.size or not MIN_SUBJECT <= float(np.mean(mask > 127)) <= MAX_SUBJECT:
+    if mask is None:
         return None
-    return mask
+    if mask.ndim != 2 or mask.dtype != np.uint8 or not mask.size:
+        logger.warning("The mask of the subject can't be used: %s %s", mask.shape, mask.dtype)
+        return None
+    return mask if MIN_SUBJECT <= float(np.mean(mask > 127)) <= MAX_SUBJECT else None
 
 
 def _vision_mask(path: str) -> Optional[np.ndarray]:
@@ -396,9 +399,10 @@ def _vision_mask(path: str) -> Optional[np.ndarray]:
         upright.thumbnail((MASK_SIZE, MASK_SIZE))
         buffer = BytesIO()
         upright.convert("RGB").save(buffer, "JPEG", quality=95)
+    picture = buffer.getvalue()
 
     with objc.autorelease_pool():
-        data = Foundation.NSData.dataWithBytes_length_(buffer.getvalue(), buffer.tell())
+        data = Foundation.NSData.dataWithBytes_length_(picture, len(picture))
         handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
         request = Vision.VNGenerateForegroundInstanceMaskRequest.alloc().init()
         done, error = handler.performRequests_error_([request], None)
@@ -413,6 +417,8 @@ def _vision_mask(path: str) -> Optional[np.ndarray]:
             logger.warning("The subject of the photo could not be cut out: %s", error)
             return None
         mask = _pixels_of_mask(Quartz, pixels)
+    if abs(mask.shape[1] * upright.height - mask.shape[0] * upright.width) > 2 * max(upright.size):
+        raise ValueError(f"The mask has the size {mask.shape[1]}x{mask.shape[0]} instead of {upright.width}x{upright.height}")
     return np.asarray(Image.fromarray(mask).resize(size, Image.Resampling.BILINEAR))
 
 
@@ -422,11 +428,13 @@ def _pixels_of_mask(Quartz: Any, pixels: Any) -> np.ndarray:
         raise ValueError("Unknown format of the mask")
     width, height = Quartz.CVPixelBufferGetWidth(pixels), Quartz.CVPixelBufferGetHeight(pixels)
     row = Quartz.CVPixelBufferGetBytesPerRow(pixels)
-    Quartz.CVPixelBufferLockBaseAddress(pixels, Quartz.kCVPixelBufferLock_ReadOnly)
+    if Quartz.CVPixelBufferLockBaseAddress(pixels, Quartz.kCVPixelBufferLock_ReadOnly):
+        raise ValueError("The mask can't be read")
     try:
         address = Quartz.CVPixelBufferGetBaseAddress(pixels)
         content = bytes(address.as_buffer(row * height))
     finally:
         Quartz.CVPixelBufferUnlockBaseAddress(pixels, Quartz.kCVPixelBufferLock_ReadOnly)
-    mask = np.frombuffer(content, np.float32).reshape(height, row // 4)[:, :width]
+    rows = np.frombuffer(content, np.uint8).reshape(height, row)[:, :4 * width]
+    mask = np.nan_to_num(np.ascontiguousarray(rows).view(np.float32))
     return np.asarray(np.clip(mask * 255, 0, 255), dtype=np.uint8)

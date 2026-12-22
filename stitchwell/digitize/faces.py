@@ -22,8 +22,15 @@ logger = logging.getLogger("stitchwell")
 MODEL = Path(__file__).parent / "models" / "face_yunet.onnx"
 # the detector was made for pictures of about this size (longer side in pixels)
 LOOK_AT = 640
-# people get 0.89 and more, dogs and cats 0.67 to 0.86
-PERSON, ANIMAL = 0.87, 0.6
+PERSON, ANIMAL = 0.83, 0.6
+# A dog can get the score of a person, but only by chance: a little smaller or in a mirror it is a dog again.  People keep their score.
+SIZES = (1.0, 0.82, 0.68, 0.55)
+# what people have in most of these sizes at least, no dog or cat gets more than 0.83
+SURE_PERSON = 0.855
+# below this it is never a face, not even of an animal
+MAYBE = 0.45
+# White hair is white everywhere.  If it is so much brighter in some places than in others, it only reflects the light.
+IN_THE_SUN = 40.0
 # smaller faces than this share of the longer side of the picture belong to people who are there by chance
 MATTERS = 0.05
 
@@ -37,6 +44,7 @@ class Face:
     height: float
     # left and right eye as seen in the picture, tip of the nose, left and right corner of the mouth: x, y
     points: np.ndarray
+    # 0...1, below PERSON for animals
     score: float
 
     @property
@@ -83,25 +91,53 @@ def _detect(bgr: np.ndarray) -> Optional[np.ndarray]:
     # the detector remembers the size of the last picture, so only one thread may use it
     with _lock, _quiet():
         if _detector is None:
-            _detector = cv2.FaceDetectorYN.create(str(MODEL), "", (width, height), ANIMAL, 0.3, 50)
+            _detector = cv2.FaceDetectorYN.create(str(MODEL), "", (width, height), MAYBE, 0.3, 50)
         _detector.setInputSize((width, height))
         return _detector.detect(bgr)[1]
 
 
-def find(rgb: np.ndarray) -> List[Face]:
-    """The biggest face first.  Without the model or with an error there are none."""
-    scale = min(1.0, LOOK_AT / max(rgb.shape[:2]))
+def find(rgb: np.ndarray, look_at: int = LOOK_AT, lowest: float = ANIMAL) -> List[Face]:
+    """The biggest face first.  Without the model or with an error there are none.  lowest: score"""
     try:
-        small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else rgb
-        rows = _detect(np.ascontiguousarray(small[..., ::-1]))
+        result = _find_once(rgb, look_at, lowest)
+        if any(face.person for face in result):
+            others = [found for factor in SIZES for found in _both_ways(rgb, round(look_at * factor), lowest)]
+            for face in result:
+                if np.median([_score_of(face, found) for found in others]) < SURE_PERSON:
+                    face.score = min(face.score, PERSON - 0.01)
     except Exception as error:
         logger.warning("can't look for faces: %s", error)
         return []
-    if rows is None:
-        return []
-    result = [Face(*(float(value) / scale for value in row[:4]), points=row[4:14].reshape(5, 2).astype(float) / scale, score=float(row[14]))
-              for row in rows if np.isfinite(row).all() and min(row[2:4]) > 0]
     return sorted(result, key=lambda face: -face.height)
+
+
+def _find_once(rgb: np.ndarray, look_at: int, lowest: float) -> List[Face]:
+    scale = min(1.0, look_at / max(rgb.shape[:2]))
+    small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else rgb
+    rows = _detect(np.ascontiguousarray(small[..., ::-1]))
+    return [Face(*(float(value) / scale for value in row[:4]), points=row[4:14].reshape(5, 2).astype(float) / scale, score=float(row[14]))
+            for row in (rows if rows is not None else ()) if np.isfinite(row).all() and min(row[2:4]) > 0 and row[14] >= lowest]
+
+
+def _both_ways(rgb: np.ndarray, look_at: int, lowest: float) -> Iterator[List[Face]]:
+    """As it is, and what a mirror shows."""
+    yield _find_once(rgb, look_at, lowest)
+    mirrored = _find_once(rgb[:, ::-1], look_at, lowest)
+    for face in mirrored:
+        face.left = rgb.shape[1] - face.left - face.width
+    yield mirrored
+
+
+def _score_of(face: Face, found: List[Face]) -> float:
+    """The score of the same face in another size of the picture."""
+    return max((other.score for other in found if np.hypot(*np.subtract(other.center, face.center)) < 0.4 * face.height), default=0.0)
+
+
+def maybe_animals(rgb: np.ndarray, mask: np.ndarray) -> List[Face]:
+    """Where the face of a pet could be, without what is behind it.  Somebody has to look if there are eyes.  mask: the pet"""
+    alone = np.where(mask[..., None], rgb, np.uint8(200))
+    faces = [face for size in (LOOK_AT, 400, 250) for face in find(alone, size, MAYBE)]
+    return [face for face in faces if not face.person and face.height > 0.1 * max(mask.shape)]
 
 
 def important(found: List[Face], size: Tuple[int, int]) -> List[Face]:
@@ -155,8 +191,14 @@ def hair_of(lab: np.ndarray, face: Face, skin: np.ndarray, where: np.ndarray) ->
     differs = np.linalg.norm(lab - skin, axis=2) > 13
     if above.sum() < 20 or (above & differs).sum() < 0.3 * above.sum():
         return None, np.zeros(size, dtype=bool)
-    color = np.median(lab[above & differs].astype(float), axis=0)
+    pixels = lab[above & differs].astype(float)
+    color = np.median(pixels, axis=0)
     alike = np.linalg.norm((lab - color) * (0.7, 1.0, 1.0), axis=2) < 16
+    darkest, dark = np.percentile(pixels[:, 0], (10, 33))
+    if color[0] > skin[0] + 25 and darkest < color[0] - IN_THE_SUN:
+        # dark hair in bright sunlight
+        color = np.median(pixels[pixels[:, 0] <= dark], axis=0)
+        alike |= (np.linalg.norm((lab - color) * (0.7, 1.0, 1.0), axis=2) < 16) & face.oval(size, 1.7, 1.9, 0.15)
     # long hair reaches the shoulders
     around = face.oval(size, 2.0, 1.9, 2.0) & ~face.oval(size, 0.9, 0.85, 1.05)
     hair = closed(opened(around & where & alike & differs, 0.02 * face.height), 0.04 * face.height)

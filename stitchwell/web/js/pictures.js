@@ -40,8 +40,10 @@ export function motifOf(file, {crop, background} = {}) {
 }
 
 // Where the picture lies in the hoop, so that its motif is where the stitches are.  part: what lies at center, width: of this part in mm.
+// The converter tells it with the stitches, everything else is only an estimate.
 // It doesn't matter whether the converter counts the empty margin as a part of the design.
 export function placeOf(item, file, box) {
+  if (box.part) return {part: box.part, center: box.center, width: box.width};
   const crop = item.settings.crop || WHOLE;
   if (box.known && box.width < 0.94 * item.width) return {part: crop, center: [item.x, item.y], width: item.width};
   const {part, width, height} = motifOf(file, item.settings);

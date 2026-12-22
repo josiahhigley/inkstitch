@@ -602,6 +602,8 @@ test('the original lies where the stitches are', () => {
   assert.deepEqual(placeOf(item, file, box), part, 'the design is what is inside the margin');
   assert.deepEqual(placeOf(item, file, {...box, width: 20, height: 30}), {part: [0, 0, 1, 1], center: [10, 0], width: 100}, 'the design has the size of the whole picture');
   assert.equal(placeOf(item, file, {...box, height: 80}).width, 160, 'only a part of a photo is left');
+  const exact = [0.3, -0.01, 0.7, 0.9];
+  assert.deepEqual(placeOf(item, file, {...box, height: 80, part: exact}), {part: exact, center: [12, 0], width: 100}, 'the converter knows it');
   assert.deepEqual(motifOf(file, {background: 'keep'}).part, [0, 0, 1, 1]);
   assert.deepEqual(motifOf(file, {crop: [0.5, 0, 1, 1]}).part, [0.5, 0.2, 0.6, 0.8]);
 });
@@ -654,6 +656,25 @@ test('a slow picture is compared with a quicker style', async () => {
   changePicture((item) => { item.width = 90; });
   await until(() => app.setup.styles.quicker);
   assert.match(textOf(byClass(SetupScreen(), 'grade')), /This will sew all right About 1 hour 45 minutes at the machine\. The style “Sketch” takes about 21 minutes\.$/);
+});
+
+test('a sketch has only a few threads, and nothing is said twice', async () => {
+  openEmpty();
+  answers['POST /api/stitch'] = (project) => {
+    const preview = stitchesFor(project);
+    Object.assign(Object.values(preview.items)[0], {notes: ['Crop it.', 'Dots were left out.']});
+    return {...preview, verdict: {grade: 'fair', advice: 'Crop it.', slow: false}};
+  };
+  await add(picture({id: 'rex.jpg'}));
+  await until(() => app.setup.session.current);
+  const range = () => all(SetupScreen(), (node) => node.props?.type === 'range' && node.props['aria-label'] === 'Thread colors')[0];
+  for (const [style, most, now] of [['filled', 12, 6], ['sketch', 4, 4]]) {
+    changePicture((item, settings) => { item.settings = {...settings, style}; });
+    assert.deepEqual([Number(range().props.max), Number(range().props.value)], [most, now], style);
+  }
+  await until(() => app.setup.session.current);
+  assert.equal(words(SetupScreen()).filter((text) => text.includes('Crop it.')).length, 1);
+  assert.ok(words(SetupScreen()).includes('Dots were left out.'));
 });
 
 // --------------------------------------------------------------------------------------------------------------- units

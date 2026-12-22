@@ -13,11 +13,13 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 from stitchwell.artwork import Artwork, ArtShape
 from stitchwell.digitize import digitize
+from stitchwell.digitize import background
 from stitchwell.digitize import picture as picture_module
 from stitchwell.digitize import remarks
 from stitchwell.digitize.masks import components
 from stitchwell.digitize.picture import read_picture
 from stitchwell.digitize.shapes import Maker
+from stitchwell.digitize.words import Words
 from stitchwell.fabrics import get_fabric
 from stitchwell.model import PictureSettings
 from stitchwell.tests.helpers import FolderTest
@@ -67,6 +69,10 @@ class DigitizeTest(FolderTest):
         path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {header}>{content}</svg>')
         return str(path)
 
+    def compressed(self, path: str, quality: int) -> str:
+        Image.open(path).convert("RGB").save(path + ".jpg", quality=quality)
+        return path + ".jpg"
+
     def convert(self, path: str, width: float = 56, fabric: str = "cotton", **settings: object) -> Artwork:
         """width: of what is in the picture.  The pictures here are 80 mm wide with their margins, 25 pixels for each mm."""
         return digitize(path, width, PictureSettings(**settings), get_fabric(fabric))  # type: ignore[arg-type]
@@ -88,6 +94,101 @@ class FlatPictureTest(DigitizeTest):
         self.assertTrue(covers(white, 0, 13))
         self.assertTrue(covers(white, 0, -12))
         self.assertFalse(any(covers(artwork.shapes, x, y) for x, y in ((-14, -20), (14, 27), (-15, -3), (0, 31))))
+
+    def test_background_between_parts_is_fabric(self) -> None:
+        """Between two stems there is background, although it can't be reached from outside.  The eye of the flower stays white."""
+        def flower(draw: ImageDraw.ImageDraw) -> None:
+            for x in (650, 1350):
+                draw.line((x, 900, 1000, 1750), fill=GREEN, width=90)
+            draw.ellipse((500, 250, 1500, 1000), fill=RED, outline="black", width=60)
+            draw.ellipse((900, 450, 1100, 650), fill="white")
+
+        path = self.picture(flower)
+        for count in (6, 3):
+            shapes = self.convert(path, width=40, color_count=count).shapes
+            self.assertFalse(covers(shapes, 0, 3), count)
+            self.assertTrue(covers(shapes, 0, -18), count)
+
+    def test_nothing_vanishes_with_few_colors(self) -> None:
+        def flag(draw: ImageDraw.ImageDraw) -> None:
+            for x, color in ((300, BLUE), (760, "white"), (1220, YELLOW)):
+                draw.rectangle((x, 700, x + 480, 1300), fill=color)
+                draw.rectangle((x, 700, x + 480, 1300), outline="black", width=40)
+
+        artwork = self.convert(self.picture(flag), color_count=3)
+        self.assertLessEqual(len(colors(artwork)), 3)
+        for x in (-18, 0, 18):
+            self.assertTrue(covers(artwork.shapes, x, 0), x)
+
+    def test_logo_without_outlines(self) -> None:
+        """What is between its parts is fabric, also if the file was made as small as possible."""
+        def logo(draw: ImageDraw.ImageDraw) -> None:
+            for x, y, color in ((1000, 600, RED), (650, 1200, GREEN), (1350, 1200, BLUE)):
+                draw.ellipse((x - 345, y - 345, x + 345, y + 345), fill=color)
+
+        path = self.picture(logo, blur=1.5)
+        for quality in (25, 50):
+            artwork = self.convert(self.compressed(path, quality), width=55.6)
+            self.assertEqual(len(colors(artwork)), 3, quality)
+            self.assertFalse(covers(artwork.shapes, 0, 4), quality)
+
+    def test_gap_in_the_outline(self) -> None:
+        """The head stays white, because its outline is there except for a small gap."""
+        def with_gap(draw: ImageDraw.ImageDraw) -> None:
+            snowman(draw)
+            draw.rectangle((1180, 760, 1300, 780), fill="white")
+
+        artwork = self.convert(self.picture(with_gap), width=32)
+        self.assertTrue(covers(closest(artwork, "#ffffff"), 0, -12))
+        self.assertFalse(covers(artwork.shapes, 14, -20))
+
+    def test_pale_snowman(self) -> None:
+        """He has no outline, and his edge is only a little darker than the paper."""
+        big = np.full((1200, 1200, 3), 255.0)
+        y, x = np.mgrid[0:1200, 0:1200]
+        for center, radius in (((600, 420), 200), ((600, 800), 290)):
+            off = np.hypot(x - center[0], y - center[1]) / radius
+            shade = np.clip((off - 0.8) / 0.2, 0, 1) * 24
+            big[off <= 1] = (255 - np.stack([shade, shade, 0.5 * shade], axis=2))[off <= 1]
+        image = Image.fromarray(big.astype(np.uint8))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((440, 560, 760, 640), fill=RED)
+        draw.rectangle((480, 130, 720, 260), fill=BLUE)
+        path = str(self.folder / "picture.jpg")
+        image.resize((600, 600), Image.Resampling.LANCZOS).save(path, quality=85)
+        # 0, 0 is the middle of the hat and the body: 610, 600 pixels are 0.1 mm each
+        artwork = self.convert(path, width=58)
+        for x_mm, y_mm in ((0, 20), (-20, 20), (20, 20), (-12, -19), (12, -19)):
+            self.assertTrue(covers(artwork.shapes, x_mm, y_mm), (x_mm, y_mm))
+        self.assertFalse(covers(artwork.shapes, 24, -20))
+
+    def test_shadows_of_compressed_files(self) -> None:
+        path = self.compressed(self.picture(lambda draw: draw.ellipse((500, 500, 1500, 1500), fill=BLUE), blur=1), 15)
+        artwork = self.convert(path, width=60)
+        self.assertEqual(len(colors(artwork)), 1)
+
+    def test_page_with_a_hole(self) -> None:
+        """Somebody has deleted the white inside of a drawing, but not the one around it."""
+        path = self.picture(lambda draw: draw.ellipse((500, 500, 1500, 1500), outline="black", width=40))
+        image = Image.open(path).convert("RGBA")
+        ImageDraw.floodfill(image, (250, 250), (0, 0, 0, 0))
+        image.save(path)
+        artwork = self.convert(path, width=50)
+        self.assertEqual((len(colors(artwork)), round(artwork.width), round(artwork.height)), (1, 50, 50))
+        self.assertFalse(covers(artwork.shapes, 0, 0) or covers(artwork.shapes, 24, 24))
+
+    def test_line_drawing_with_eyes(self) -> None:
+        """Only the pen is stitched, like in a coloring book."""
+        def face(draw: ImageDraw.ImageDraw) -> None:
+            draw.ellipse((400, 400, 1600, 1600), outline="black", width=20)
+            for x in (800, 1200):
+                draw.ellipse((x - 70, 750, x + 70, 890), fill="black")
+            draw.arc((700, 800, 1300, 1350), 20, 160, fill="black", width=20)
+
+        artwork = self.convert(self.picture(face), width=48)
+        self.assertEqual(len(colors(artwork)), 1)
+        self.assertTrue(covers(artwork.shapes, -8, -7) and covers(artwork.shapes, 8, -7))
+        self.assertFalse(covers(artwork.shapes, 0, 0))
 
     def test_background_can_be_kept(self) -> None:
         artwork = self.convert(self.picture(snowman, background="#ffeecc"), width=80, background="keep")
@@ -192,6 +293,37 @@ class FlatPictureTest(DigitizeTest):
         self.assertIn("Add a name", " ".join(self.convert(self.picture(words(80)), width=16).notes))
         self.assertEqual(self.convert(self.picture(words(300))).notes, [])
 
+    def test_widths_for_words_fit_into_the_hoop(self) -> None:
+        words = Words(3.0, 0, np.zeros((10, 10), dtype=bool))
+        for width, said in ((60.0, True), (110.0, False)):
+            result = Artwork(width, width, [])
+            remarks.about_words(result, [words], np.zeros((10, 10), dtype=bool), False, get_fabric("cotton"), 1.0)
+            self.assertEqual(("mm wide on" in result.notes[0], "Add a name" in result.notes[0]), (said, True))
+
+    def test_grass_is_not_a_word(self) -> None:
+        """Letters stand on a line."""
+        random = np.random.default_rng(3)
+
+        def grass(draw: ImageDraw.ImageDraw) -> None:
+            for x in range(300, 1700, 50):
+                top, high, lean = (int(random.integers(*limits)) for limits in ((900, 1000), (70, 110), (-15, 15)))
+                draw.line((x, top, x + lean, top + high), fill="black", width=14)
+
+        self.assertFalse(any("Add a name" in note for note in self.convert(self.picture(grass)).notes))
+
+    def test_thin_parts_of_letters(self) -> None:
+        """Without them an o would be two lines."""
+        def letters(draw: ImageDraw.ImageDraw) -> None:
+            for left in range(300, 1700, 240):
+                draw.rectangle((left, 900, left + 160, 1150), outline="black", width=8)
+                for x in (left, left + 115):
+                    draw.rectangle((x, 900, x + 45, 1150), fill="black")
+
+        shapes = self.convert(self.picture(letters)).shapes
+        for x in np.linspace(-24.8, 24.8, 6):
+            self.assertTrue(covers(shapes, x, -4.8) and covers(shapes, x, 4.8), x)
+            self.assertFalse(covers(shapes, x, 0), x)
+
 
 class LineTest(DigitizeTest):
     def line(self, width: int) -> str:
@@ -222,6 +354,79 @@ class LineTest(DigitizeTest):
         self.assertGreater(lines.length, 0)
         ring = Point(0, 0).buffer(30, quad_segs=64).exterior
         self.assertGreater(ring.intersection(lines.buffer(0.5)).length, 0.9 * ring.length)
+
+    def test_only_lines_with_solid_parts(self) -> None:
+        """Eyes and thick letters stay solid, and there are no lines around them."""
+        def face(draw: ImageDraw.ImageDraw) -> None:
+            draw.ellipse((200, 200, 1800, 1800), fill=YELLOW, outline="black", width=30)
+            draw.ellipse((600, 600, 740, 740), fill="black")
+            # wider than a line, but not wide enough for two of them
+            draw.polygon([(700, 1200), (1300, 1160), (1300, 1250), (1180, 1250), (1180, 1500), (1090, 1500), (1090, 1260), (700, 1290)], fill="black")
+
+        artwork = self.convert(self.picture(face), width=80, style="outline")
+        black = unary_union([shape.geometry for shape in artwork.shapes]).intersection(Point(0, 0).buffer(35))
+        self.assertEqual(len(colors(artwork)), 1)
+        self.assertAlmostEqual(black.area, (80 / 1630) ** 2 * (np.pi * 70 ** 2 + 74250), delta=0.03 * black.area)
+
+    def test_outlines_can_be_seen(self) -> None:
+        """One white bar on a blue sign is no reason for white outlines everywhere."""
+        def sign(draw: ImageDraw.ImageDraw) -> None:
+            draw.rounded_rectangle((200, 200, 1800, 1800), 200, fill=BLUE)
+            draw.ellipse((600, 400, 1400, 1100), fill="white")
+            draw.rectangle((500, 1400, 1500, 1460), fill="white")
+
+        artwork = self.convert(self.picture(sign), width=80, style="outline")
+        self.assertEqual(colors(artwork), {BLUE})
+
+    def test_outline_touches_an_area(self) -> None:
+        """The outline of the hair doesn't become a part of the jacket because of one wide corner."""
+        def person(draw: ImageDraw.ImageDraw) -> None:
+            draw.ellipse((300, 100, 1700, 1500), fill="#b8b8b8", outline="black", width=18)
+            draw.rectangle((950, 1490, 1050, 1700), fill="black")
+            draw.rectangle((400, 1630, 1600, 1900), fill="black")
+
+        artwork = self.convert(self.picture(person), width=60)
+        outline = unary_union([shape.geometry for shape in artwork.shapes if shape.color == "#000000"]).buffer(0.4)
+        middle = -artwork.height / 2 + artwork.width / 2
+        self.assertTrue(all(outline.contains(Point(x, middle + y)) for x, y in ((-29.6, 0), (29.6, 0), (0, -29.6), (-21, -21), (21, -21))))
+
+    def test_outline_between_two_colors(self) -> None:
+        """Black between gray and pink isn't a mixture of them."""
+        def head(draw: ImageDraw.ImageDraw) -> None:
+            draw.ellipse((300, 300, 1700, 1700), fill="#b8b8b8", outline="black", width=14)
+            draw.ellipse((600, 600, 1400, 1400), fill="#e6b394", outline="black", width=14)
+
+        path = self.compressed(self.picture(head, blur=0.7), 85)
+        for width in (56, 80):
+            lines = unary_union([shape.geometry for shape in closest(self.convert(path, width=width), "#000000")])
+            for radius in (0.49, 0.28):
+                ring = Point(0, 0).buffer(radius * width, quad_segs=64).exterior
+                self.assertGreater(ring.intersection(lines.buffer(0.4)).length, 0.97 * ring.length, (width, radius))
+
+    def test_hairlines_with_dots(self) -> None:
+        """A dot at the end of a line doesn't change how thin the line is."""
+        path = str(self.folder / "dots.jpg")
+        image = Image.new("RGB", (700, 700), "white")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((100, 100, 600, 600), outline="black", width=2)
+        draw.line((350, 350, 350, 100), fill="black", width=2)
+        for x in (100, 600):
+            draw.line((350, 350, x, 350), fill="black", width=2)
+            draw.ellipse((x - 14, 336, x + 14, 364), fill="black")
+        image.save(path, quality=85)
+        for width in (56, 80, 100):
+            artwork = self.convert(path, width=width)
+            lines = unary_union([shape.geometry for shape in artwork.shapes])
+            ring = Point(0, 0).buffer(artwork.height / 2, quad_segs=64).exterior
+            self.assertGreater(ring.intersection(lines.buffer(0.6)).length, 0.95 * ring.length, width)
+
+    def test_thin_lines_have_no_color_between(self) -> None:
+        """Where a thin line is blurry, it has a mixture of its color and the ones on both sides."""
+        def present(draw: ImageDraw.ImageDraw) -> None:
+            draw.rectangle((300, 500, 1700, 1500), fill=GREEN, outline="black", width=10)
+            draw.rectangle((850, 500, 1150, 1500), fill=RED, outline="black", width=10)
+
+        self.assertEqual(len(colors(self.convert(self.compressed(self.picture(present, blur=0.7), 90)))), 3)
 
     def test_one_stitched_line_without_jumps(self) -> None:
         def star(draw: ImageDraw.ImageDraw) -> None:
@@ -273,10 +478,39 @@ class StyleTest(DigitizeTest):
         # it doesn't touch what is inside
         self.assertTrue(all(border.geometry.distance(shape.geometry) > 0.5 for shape in artwork.shapes[:-1]))
 
+    def test_part_without_cuts(self) -> None:
+        path = self.picture(lambda draw: draw.line((600, 1000, 1700, 1000), fill="black", width=20))
+        picture = read_picture(path, 80, None)
+        for plain in (np.array([100.0, 0.0, 0.0]), None):
+            picture.plain = plain
+            self.assertFalse(background.cuts_through(picture, (0.2, 0.3, 0.9, 0.7)))
+            self.assertEqual(background.cuts_through(picture, (0.2, 0.3, 0.6, 0.7)), plain is not None)
+
     def test_crop(self) -> None:
         artwork = self.convert(self.picture(self.two_areas), width=80, crop=[0.2, 0.2, 0.48, 0.8], background="keep")
         self.assertEqual(len(colors(artwork)), 1)
         self.assertAlmostEqual(artwork.height / artwork.width, 0.6 / 0.28, delta=0.05)
+
+    def test_size_and_place(self) -> None:
+        """The width is the one of the stitches, and it is known where they are in the file."""
+        def parts(draw: ImageDraw.ImageDraw) -> None:
+            draw.rectangle((400, 600, 1000, 1000), fill=RED)
+            draw.rectangle((1000, 600, 1600, 1400), fill=BLUE)
+
+        transparent = self.picture(parts, name="clear.png", mode="RGBA", background=(0, 0, 0, 0))
+        for path in (self.picture(parts), self.picture(parts, name="picture.jpg"), transparent,
+                     self.svg('<rect x="20" y="30" width="30" height="20" fill="red"/><rect x="50" y="30" width="30" height="40" fill="blue"/>')):
+            for width in (30, 90):
+                for settings in ({}, {"crop": [0.1, 0.2, 1.0, 0.9]}, {"style": "outline"}, {"style": "sketch"}):
+                    artwork = self.convert(path, width=width, **settings)
+                    self.assertAlmostEqual(artwork.width, width, delta=0.1)
+                    self.assertAlmostEqual(artwork.height, width * 2 / 3, delta=1.5)
+                    # the lines of a sketch lie beside the edges
+                    tolerance = (2.0 if settings == {"style": "sketch"} else 1.5) * 0.6 / width
+                    np.testing.assert_allclose(artwork.part, [0.2, 0.3, 0.8, 0.7], atol=tolerance, err_msg=f"{path} {width} {settings}")
+        artwork = self.convert(transparent, width=60, border=True)
+        self.assertAlmostEqual(artwork.width, 60, delta=0.1)
+        self.assertTrue(artwork.part[0] < 0.19 and artwork.part[2] > 0.81)
 
     def test_detail(self) -> None:
         def dots(draw: ImageDraw.ImageDraw) -> None:
@@ -412,6 +646,8 @@ class DrawingTest(DigitizeTest):
         Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path, quality=92)
         self.assertEqual(read_picture(path, 90, None).kind, "drawing")
         artwork = self.convert(path, width=60)
+        self.assertAlmostEqual(artwork.width, 60, delta=0.1)
+        np.testing.assert_allclose(artwork.part, [1 / 6, 1 / 3, 5 / 6, 8 / 9], atol=0.02)
         self.assertEqual(len(colors(artwork)), 2)
         # the middle of what is drawn is at 45, 55 mm
         across = LineString([(-10, -35), (-10, -12)])
@@ -419,6 +655,52 @@ class DrawingTest(DigitizeTest):
         self.assertEqual(crossed.geom_type, "LineString")
         self.assertLess(crossed.length, 2.2)
         self.assertFalse(covers(artwork.shapes, 0, 0) or covers(artwork.shapes, -25, 20))
+
+    def test_line_at_the_edge(self) -> None:
+        """The arm of a child's drawing often ends where the paper ends.  A dark table doesn't belong to it."""
+        image = Image.new("RGB", (900, 900), "#d0c8c0")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((300, 200, 600, 500), outline="#2a2a60", width=12)
+        draw.line((450, 500, 450, 750), fill="#2a2a60", width=12)
+        draw.line((0, 560, 899, 600), fill="#2a2a60", width=12)
+        paper = np.linspace(1.0, 0.75, 900)[:, None, None]
+        for table in (False, True):
+            pixels = np.array(image, dtype=float) * paper
+            if table:
+                pixels[860:] = 40
+            path = str(self.folder / "arm.jpg")
+            Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path, quality=92)
+            artwork = self.convert(path, width=90)
+            self.assertAlmostEqual(artwork.height / artwork.width, 550 / 900, delta=0.06, msg=str(table))
+
+    def test_pencils_and_crayons(self) -> None:
+        random = np.random.default_rng(2)
+        grain = random.normal(0, 1, (400, 400, 3)).repeat(2, axis=0).repeat(2, axis=1)
+        strokes = random.normal(0, 9, (200, 200, 1)).repeat(4, axis=0).repeat(4, axis=1)
+        for filled, kind in ((False, "drawing"), (True, "flat")):
+            image = Image.new("RGB", (800, 800), "#ebe7e2")
+            draw = ImageDraw.Draw(image)
+            draw.ellipse((150, 120, 650, 680), outline="#6f8fc4", width=5, fill="#e0a030" if filled else None)
+            draw.line((250, 400, 550, 400), fill="#6f8fc4", width=5)
+            pixels = np.array(image, dtype=float) + grain
+            if filled:
+                crayon = np.abs(np.array(image, dtype=float) - rgb("#e0a030")).max(axis=2, keepdims=True) < 5
+                pixels = (pixels + strokes * crayon) * np.linspace(0.75, 0.7, 800)[:, None, None]
+            path = str(self.folder / "scan.png")
+            Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path)
+            picture = read_picture(path, 90, None)
+            self.assertEqual((picture.kind, picture.crayons), (kind, filled))
+        # thin lines, and not a bold one around every stroke of the crayon
+        self.assertEqual({shape.role for shape in self.convert(path, width=90, style="outline").shapes}, {"run"})
+
+    def test_sky_is_not_paper(self) -> None:
+        random = np.random.default_rng(2)
+        sky = np.linspace((120, 170, 230), (190, 210, 235), 600)[:, None] + random.normal(0, 3, (600, 800, 1))
+        image = Image.fromarray(sky.clip(0, 255).astype(np.uint8))
+        ImageDraw.Draw(image).line((100, 500, 700, 300), fill="#404850", width=14)
+        path = str(self.folder / "sky.jpg")
+        image.save(path, quality=92)
+        self.assertNotEqual(read_picture(path, 90, None).kind, "drawing")
 
 
 class MaskTest(TestCase):

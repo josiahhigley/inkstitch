@@ -122,7 +122,7 @@ class Service:
 
     def digitize(self, item: Item, fabric: Fabric) -> Artwork:
         settings = _without_angles(picture_settings(item))
-        key = json.dumps([item.file, item.width, asdict(settings), fabric.id], sort_keys=True)
+        key = _artwork_key(item, fabric)
         artwork = self._artworks.get(key)
         if artwork is None:
             path = prepared_picture(self.find_file(item.file))
@@ -130,6 +130,11 @@ class Service:
                 artwork = digitize.digitize(path, item.width, settings, fabric)
             self._artworks.put(key, artwork)
         return artwork
+
+    def _part_of(self, item: Item, fabric: Fabric) -> Optional[List[float]]:
+        """What the design covers of the picture.  None if it isn't known any more, or for something else."""
+        artwork = self._artworks.get(_artwork_key(item, fabric)) if item.type == "picture" else None
+        return artwork.part if artwork and artwork.shapes else None
 
     def stitch(self, project: Project) -> Stitched:
         return self.engine.stitch(project)
@@ -150,9 +155,10 @@ class Service:
 
     def preview(self, project: Project) -> Dict[str, Any]:
         result = self.result(project)
-        speed = get_fabric(project.fabric).speed
+        fabric = get_fabric(project.fabric)
+        parts = {item.id: self._part_of(item, fabric) for item in project.items}
         return {
-            "blocks": [{**data, "minutes": round(block.minutes(speed), 2), "hint": hint}
+            "blocks": [{**data, "minutes": round(block.minutes(fabric.speed), 2), "hint": hint}
                        for data, block, hint in zip(blocks_to_json(result.blocks), result.blocks, result.hints)],
             "stats": asdict(result.stats),
             "checks": [asdict(check) for check in result.checks],
@@ -161,7 +167,7 @@ class Service:
                 "width": round(item.size[0], 2), "height": round(item.size[1], 2),
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
                 "colors": item.colors, "notes": item.notes, "errors": item.errors,
-                "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed,
+                "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed, "part": parts.get(item_id),
             } for item_id, item in result.stitched.items.items()},
         }
 
@@ -489,6 +495,10 @@ def _plain_errors(message: str) -> Iterator[None]:
             raise
         logger.exception("unexpected problem with an item")
         raise ValueError(message) from error
+
+
+def _artwork_key(item: Item, fabric: Fabric) -> str:
+    return json.dumps([item.file, item.width, asdict(_without_angles(picture_settings(item))), fabric.id], sort_keys=True)
 
 
 def _item_key(item: Item, fabric: Fabric) -> str:

@@ -3,126 +3,205 @@
 # Copyright (c) 2026 Authors
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
-"""How much of a picture is still there once it is thread, and what to do if it isn't enough."""
+"""Is this good enough to be given away?  And if it isn't: what helps?
+
+"good": stitch it.  "fair": look at it before you do, "poor": it will be a disappointment.  This only says what the design looks like.
+Density, trims and time are known when there are stitches, see verdict in checks.py.
+"""
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from ..artwork import ArtShape, Artwork
+from ..artwork import Artwork
 from ..fabrics import Fabric
+from ..machine import HOOP_MM
 from ..model import PictureSettings
-from . import photo, subject
+from . import background, features, photo, remarks
+from . import faces as face_finder
 from .color import to_lab
-from .masks import closed, parts_of
+from .faces import Face
+from .masks import closed, convex_hull, distance_to, opened
 from .picture import Picture
+from .words import is_rough
 
-# what an eye can see from an arm's length away
-PIXELS_PER_MM = 4.0
+PIXELS_PER_MM = 6.0
+
+# There has to be thread this close to everything (mm)
+NEAR = 0.6
+# another color, and not only another shade of it (Lab)
+OTHER_COLOR = 40.0
+# how much the color changes where an area ends (Lab on 1 mm)
+EDGE = 15.0
+# More pieces than that on a square centimeter are a mess
+CROWDED = 4.5
+# Lines have to be this much darker or brighter than the fabric (lightness)
+VISIBLE_LINES = 25.0
+# Eyes and a mouth need this height of a face (mm).  Below the second one only somebody who fills the picture alone can be recognized.
+CLEAR_FACE, SMALL_FACE = 34.0, 17.0
+# from one eye of an animal to the other one (mm)
+EYES_APART = 10.0
+# Two eyes and a nose which were drawn have much more than that, dark places which only look like a face by chance less
+DRAWN_PET = 135.0
+# Eyes and mouth have to be this much darker than the skin around them, or nobody sees them (lightness)
+VISIBLE = 15.0
+# How much skin can differ from the photo (Lab).  Everybody is very exact about faces.
+SKIN = 13.0
+# In a darker photo there is hardly anything to see (lightness of its brightest places)
+DARK = 45.0
+# A thing which touches the edge of the photo on so much of a side is only partly there
+CUT = 0.3
 
 NOTHING_LEFT = "There is nothing to stitch in this picture. Another picture with clear shapes will work better."
+MISSING = "Some parts of the picture get no stitches. Choose more detail or more colors, or make the picture bigger."
+MISSING_LINES = "Some lines of the picture are missing. Allow more colors, or try the style \"Filled\"."
 SMALL_PARTS = "Some small parts get lost in thread. Make the picture bigger, or crop it to the part you like best."
-MORE_COLORS = "Some colors look quite different in thread. Allow more colors, or pick a thread for each color yourself."
-TINY_PIECES = "This picture has very many tiny pieces. Fewer colors or a bigger size will look much cleaner."
-STIFF = "This gets a lot of stitches and may feel stiff. Make it smaller, or try the style \"Outline\"."
-STIFF_PHOTO = "Covering the whole photo takes a lot of stitches and gets stiff. The style \"Sketch\" is much lighter and often looks better."
-USE_SKETCH = "A photo loses a lot when it is filled with thread. Try the style \"Sketch\", or use a simple drawing instead."
-BUSY = "There is a lot going on in this photo for its size. Crop closer to what matters most, or make it bigger."
-UNCLEAR = "This photo is too dark to show much. A brighter photo, taken in daylight, will look much better."
-SMALL_FACE = "The face is only {:.0f} mm high, too small for eyes and a smile. Crop closer to the face, or make the picture bigger."
-OUTLINE_IS_LITTLE = "Only a few clear lines were found in this photo. The style \"Sketch\" shows more of it."
+MORE_COLORS = "Some colors look quite different in thread. Allow more colors to get closer to the picture."
+CROWDED_PIECES = "There are many tiny pieces close together, and thread needs some room. Make the picture bigger, or choose less detail."
+PALE_LINES = "These lines are pale and hard to see on light fabric. A darker thread color shows them better."
+USE_FILLED = "The style \"Sketch\" is made for photos. Drawings and clip art look best with \"Filled\" or \"Outline\"."
+FACE_IS_LOST = "A face lost its eyes and mouth in thread. {advice}."
+FACE_IS_SMALL = "The face is only {height:.0f} mm high, which is small for eyes and a smile. {advice}."
+FACES_ARE_SMALL = "The faces are only {height:.0f} mm high, too small for eyes and a smile. {advice}."
+PET_IS_SMALL = "The face is small, so the eyes are only dots. {advice}."
+PET_LOOKS_AWAY = "The face of this animal is not clear in thread. A photo where it looks at the camera and both eyes can be seen works best."
+MORE_ANIMALS = "Not every animal in this photo got a clear face. Crop it to the one you like best."
+CROP_CLOSER = "crop closer to the face"
+CROP_CLOSER_TO_SOME = "crop closer to one or two of them"
+BIGGER = "make the picture {width} mm wide"
+USE_SKETCH = "try the style \"Sketch\""
+MORE_LIGHT = "take a photo with more light on the face"
+FACE_HAS_PATCHES = "Light and shadow make patches on this face. The style \"Sketch\" shows it more clearly, or take a photo in softer light."
+FUR_HAS_PATCHES = "Fur gets patches when it is filled with thread. Compare it with the style \"Sketch\", which often looks more alive."
+NO_FACE = ("Without a clear face a photo is hard to recognize in thread, so look closely before you stitch. "
+           "People and pets who look at the camera, drawings and clip art work best.")
+FILLED_THING = ("A photo without a clear face loses a lot when it is filled with thread. "
+                "Try the style \"Sketch\" or \"Outline\", or use a drawing or clip art instead.")
+CUT_OFF = "Only a part of it is in the photo, so it is hard to recognize in thread. A photo which shows all of it works better."
+NO_SUBJECT = "Nothing stands out clearly in this photo. Crop closer to what matters most, or take one thing in front of a plain wall."
+TOO_DARK = "This photo is too dark to show much. A brighter photo, taken in daylight, will look much better."
+THIN_LINES = "Thin lines sink into this fabric. They look much better on smooth fabrics like cotton."
+
+# how bad something is: 1 makes a picture "fair", 2 makes it "poor"
+Problem = Tuple[int, str]
 
 
 @dataclass
-class Measures:
-    # 0...1: how well the lines and small features, and the light and dark areas are the ones of the picture
+class View:
+    """What somebody expects and what she gets, both on her fabric.  All images have PIXELS_PER_MM and Lab colors."""
+    seen: np.ndarray
+    drawn: np.ndarray
+    # where there is thread, and what belongs to the picture and not to its background
+    thread: np.ndarray
+    content: np.ndarray
+
+    @property
+    def size(self) -> Tuple[int, int]:
+        height, width = self.thread.shape
+        return height, width
+
+
+@dataclass
+class Losses:
+    """All of them are 0...1."""
+    # how much of the picture has no thread, and how much of the thread has another color
+    missing: float
+    recolored: float
+    # how much the small things look like the ones of the picture
     details: float
-    tones: float
-    # difference of the colors, 10 is another shade
-    colors: float
-    # small areas and lines on 100 cm²
-    pieces: float
-    # everything which starts somewhere else, large or small, on 100 cm²
-    starts: float
-    # an estimate
-    stitches: float
-    # height of the biggest face in mm, 0: none
-    face: float
-    # 0...1: how much of the photo is full of small things
-    busy: float
-    # 0...100: the brightest places of the picture
-    light: float
 
 
-def measure(picture: Picture, result: Artwork, fabric: Fabric) -> Measures:
-    seen, drawn, thread = _views(picture, result, fabric)
-    # single lines stand for the area between them
-    where = closed(thread, 3 * PIXELS_PER_MM)
-    details, tones = (_alike(_band(seen[..., 0], where, *sizes), _band(drawn[..., 0], where, *sizes), where) for sizes in ((0.5, 2.0), (1.5, 9.0)))
-    soft = [cv2.GaussianBlur(image, (0, 0), 1.0 * PIXELS_PER_MM) for image in (seen, drawn)]
-    colors = float(np.linalg.norm((soft[0] - soft[1])[thread], axis=1).mean()) if thread.any() else 100.0
-    per_area = 1e4 / (result.width * result.height)
-    pieces = sum(_pieces_of(shape) for shape in result.shapes) * per_area
-    starts = sum(max(1, _pieces_of(shape)) for shape in result.shapes) * per_area
-    stitches = sum(_stitches_of(shape, fabric) for shape in result.shapes)
-    texture = np.sqrt(cv2.GaussianBlur(_band(seen[..., 0], where, 0.3, 1.5) ** 2, (0, 0), 2 * PIXELS_PER_MM))
-    # an outline leaves most of a face empty
-    face = _height_of_face(seen, _hull(thread)) if picture.kind == "photo" else 0.0
-    busy = float((texture[where] > 4).mean()) if where.any() else 0.0
-    return Measures(details, tones, colors, pieces, starts, stitches, face, busy, float(np.percentile(seen[..., 0], 98)))
+# Inkscape's library lets numpy raise errors for things which are harmless here
+@np.errstate(invalid="ignore", divide="ignore")
+def judge(picture: Picture, result: Artwork, settings: PictureSettings, fabric: Fabric) -> None:
+    """Sets the grade and the advice: the worst problem, and what to do about it."""
+    view = _view(picture, result, fabric)
+    if not view.thread.any():
+        result.grade, result.advice = "poor", result.notes[-1] if result.notes else NOTHING_LEFT
+        return
+    if picture.kind == "photo":
+        problems = _of_photo(picture, view, result, settings, fabric)
+    else:
+        problems = _of_words(result) + _of_flat(picture, view, result, settings)
+    worst, advice = max(problems, key=lambda problem: problem[0], default=(0, ""))
+    result.grade, result.advice = ("good", "fair", "poor")[worst], advice if worst else ""
 
 
-def _hull(mask: np.ndarray) -> np.ndarray:
-    points = np.argwhere(mask)[:, ::-1].astype(np.int32)
-    return cv2.fillConvexPoly(np.zeros(mask.shape, dtype=np.uint8), cv2.convexHull(points), 1) > 0 if len(points) else mask
+def measure(picture: Picture, result: Artwork, fabric: Fabric) -> Losses:
+    return _losses(_view(picture, result, fabric))
 
 
-def _stitches_of(shape: ArtShape, fabric: Fabric) -> float:
-    if shape.params.get("stroke_method") == "manual_stitch":
-        return shape.d.count("L")
-    area = shape.geometry.area
-    if shape.role == "fill":
-        # rows are cut into stitches of 2.5 mm on average
-        return area * (1 / fabric.fill_spacing + 1 / fabric.underlay_spacing) / 2.5
-    if shape.role == "satin":
-        return area * 1.1 / fabric.satin_spacing
-    return area / 0.4 / 1.6
+def _level(value: float, fair: float, poor: float) -> int:
+    """0, 1 or 2.  Higher values are worse, use negative ones for what should be high."""
+    return int(value > fair) + int(value > poor)
 
 
-def _pieces_of(shape: ArtShape) -> int:
-    """Small things, and lines which start somewhere else, so that the thread has to be cut."""
-    if shape.params.get("stroke_method") == "manual_stitch":
-        return shape.d.count("M")
-    return int(shape.role != "run" and shape.geometry.area < 6)
+# ----------------------------------------------------------------------------------------------------------- the pictures
 
-
-def _views(picture: Picture, result: Artwork, fabric: Fabric) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Lab colors of the picture and of the thread on the fabric, and where there is thread."""
-    size = (round(picture.width_mm * PIXELS_PER_MM), round(picture.height_mm * PIXELS_PER_MM))
-    seen = cv2.resize(picture.lab, size, interpolation=cv2.INTER_AREA)
-    ground = [int(fabric.color[start:start + 2], 16) for start in (1, 3, 5)]
-    drawn = np.full((size[1], size[0], 3), ground, dtype=np.uint8)
+def _view(picture: Picture, result: Artwork, fabric: Fabric) -> View:
+    # there can be an empty margin around the picture which isn't a part of its width
+    scale = PIXELS_PER_MM / picture.pixels_per_mm
+    size = max(1, round(picture.size[1] * scale)), max(1, round(picture.size[0] * scale))
+    drawn = np.full((size[1], size[0], 3), _rgb(fabric.color), dtype=np.uint8)
+    ground = to_lab(drawn[:1, :1])[0, 0]
     thread = np.zeros((size[1], size[0]), dtype=np.uint8)
     middle = np.array(size) / 2 - 0.5
     for shape in result.shapes:
-        color = [int(shape.color[start:start + 2], 16) for start in (1, 3, 5)]
         for part in getattr(shape.geometry, "geoms", [shape.geometry]):
             if part.geom_type == "Polygon" and not part.is_empty:
                 rings = [((np.array(ring.coords) * PIXELS_PER_MM + middle) * 16).round().astype(np.int32)
                          for ring in (part.exterior, *part.interiors)]
-                cv2.fillPoly(drawn, rings, color, cv2.LINE_AA, 4)
+                cv2.fillPoly(drawn, rings, _rgb(shape.color), cv2.LINE_AA, 4)
                 cv2.fillPoly(thread, rings, 1, cv2.LINE_8, 4)
-    return seen, to_lab(drawn), thread > 0
+    seen = cv2.resize(picture.lab, size, interpolation=cv2.INTER_AREA)
+    content = _content(picture, seen)
+    if picture.kind != "photo":
+        seen[~content & (thread == 0)] = ground
+    return View(seen, to_lab(drawn), thread > 0, content)
 
 
-def _band(light: np.ndarray, where: np.ndarray, fine: float, coarse: float) -> np.ndarray:
-    """What is darker or brighter than its surroundings.  The background which isn't stitched doesn't count."""
+def _rgb(color: str) -> List[int]:
+    return [int(color[start:start + 2], 16) for start in (1, 3, 5)]
+
+
+def _content(picture: Picture, seen: np.ndarray) -> np.ndarray:
+    size = seen.shape[1], seen.shape[0]
+    if picture.opaque is not None:
+        content = cv2.resize(picture.opaque.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+    elif picture.plain is not None:
+        content = cv2.resize(background.is_like(picture, picture.plain).astype(np.float32), size, interpolation=cv2.INTER_AREA) < 0.5
+    elif picture.kind == "drawing":
+        # what is darker than the paper around it, or has another color
+        window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(size) // 25 * 2 + 1,) * 2)
+        paper = cv2.morphologyEx(cv2.medianBlur(seen[..., 0], 5), cv2.MORPH_CLOSE, window)
+        usual = np.median(seen[..., 1:].reshape(-1, 2), axis=0)
+        content = (paper - seen[..., 0] > 10) | (np.linalg.norm(seen[..., 1:] - usual, axis=2) > 14)
+    else:
+        return np.ones(seen.shape[:2], dtype=bool)
+    return opened(content, 0.2 * PIXELS_PER_MM)
+
+
+def _losses(view: View) -> Losses:
+    content = max(int(view.content.sum()), 1)
+    missing = view.content & (distance_to(view.thread) > NEAR * PIXELS_PER_MM)
+    # nobody sees thinner things from an arm's length away
+    seen, drawn = (cv2.GaussianBlur(image, (0, 0), 0.8 * PIXELS_PER_MM) for image in (view.seen, view.drawn))
+    covered = view.thread & view.content
+    recolored = covered & (np.linalg.norm(seen - drawn, axis=2) > OTHER_COLOR)
+    # with a little of the fabric around it, because the outline is what somebody recognizes first
+    where = distance_to(closed(view.thread | view.content, 2 * PIXELS_PER_MM)) < 2 * PIXELS_PER_MM
+    return Losses(float(missing.sum() / content), float(recolored.sum() / max(int(covered.sum()), 1)),
+                  _alike(_small_things(view.seen[..., 0], where), _small_things(view.drawn[..., 0], where), where))
+
+
+def _small_things(light: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """What is darker or brighter than its surroundings."""
     weight = where.astype(np.float32)
     small, wide = (cv2.GaussianBlur(light * weight, (0, 0), size * PIXELS_PER_MM) / (cv2.GaussianBlur(weight, (0, 0), size * PIXELS_PER_MM) + 1e-3)
-                   for size in (fine, coarse))
-    return small - wide
+                   for size in (0.5, 2.0))
+    return np.asarray(small - wide)
 
 
 def _alike(first: np.ndarray, second: np.ndarray, where: np.ndarray) -> float:
@@ -133,91 +212,145 @@ def _alike(first: np.ndarray, second: np.ndarray, where: np.ndarray) -> float:
     return float(max(0.0, (first * second).mean() / max(first.std() * second.std(), 1e-6)))
 
 
-def _height_of_face(lab: np.ndarray, where: np.ndarray) -> float:
-    ppm = 0.75 * PIXELS_PER_MM
-    small = cv2.resize(lab, None, fx=0.75, fy=0.75, interpolation=cv2.INTER_AREA)
-    # faces in photos which were taken indoors are often dark
-    bright = float(np.percentile(np.asarray(small[..., 0], dtype=float), 98))
-    small *= min(max(88 / max(bright, 1.0), 1.0), 2.2)
-    stitched = cv2.resize(where.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-    # eyes can divide a face, but without a gap it can be connected with a wall of the same color
-    found = subject.faces(small, stitched, 0.004) + subject.faces(small, stitched, 0.004, 2 * ppm)
-    if not any(_has_eyes(small[top:top + part.shape[0], left:left + part.shape[1], 0], part) for top, left, part in found):
-        return 0.0
-    return max(part.shape[0] / ppm for _top, _left, part in found)
+# ----------------------------------------------------------------------------------------------------- clip art and drawings
+
+def _of_words(result: Artwork) -> List[Problem]:
+    """The note says from which size on the words can be read."""
+    return [(1, note) for text in remarks.ABOUT_WORDS if text in result.remarks
+            for note in result.notes if note.startswith(text.split("{")[0])]
 
 
-def _has_eyes(light: np.ndarray, skin: np.ndarray) -> bool:
-    """A hand and an ear have the color of skin too, but not two dark spots next to each other."""
-    height, width = light.shape
-    inside = _hull(skin)
-    spots = cv2.GaussianBlur(light, (0, 0), 0.03 * height) - cv2.GaussianBlur(light, (0, 0), 0.12 * height) < -5
-    middles = [((box[1].start + box[1].stop) / 2, (box[0].start + box[0].stop) / 2) for box, part, area in parts_of(spots)
-               if area > 0.002 * light.size and inside[box][part].mean() > 0.6]
-    return any(0.2 * width < abs(first[0] - second[0]) < 0.75 * width and abs(first[1] - second[1]) < 0.15 * height
-               and 0.12 * height < first[1] < 0.7 * height for first in middles for second in middles)
-
-
-# --------------------------------------------------------------------------------------------------------------- judge
-
-# how bad something is: 1 makes a picture "fair", 2 makes it "poor"
-Problem = Tuple[int, str]
-
-
-# Inkscape's library lets numpy raise errors for things which are harmless here
-@np.errstate(invalid="ignore", divide="ignore")
-def judge(picture: Picture, result: Artwork, settings: PictureSettings, fabric: Fabric) -> None:
-    """Sets the grade and the advice: the worst problem, and what to do about it."""
-    if not result.shapes:
-        result.grade, result.advice = "poor", result.notes[-1] if result.notes else NOTHING_LEFT
-        return
-    found = measure(picture, result, fabric)
-    if picture.kind != "photo":
-        if picture.kind == "drawing":
-            # paper isn't white and pencils are pale, the thread is what was meant
-            found.colors = 0.0
-        problems = _of_flat(found, settings, fabric)
-    elif settings.style == "filled":
-        problems = _of_photo(found, fabric)
-    else:
-        problems = _of_sketch(found, settings)
-    if picture.kind == "photo" and found.light < 50:
-        problems.append((1, UNCLEAR))
-    # an outline has thread only where things are busy, so this says nothing about it
-    if photo.ROUND_FRAME in result.notes and settings.style != "outline" and found.busy > 0.8:
-        problems.append((1, BUSY))
-    worst, advice = max(problems, key=lambda problem: problem[0], default=(0, ""))
-    result.grade, result.advice = ("good", "fair", "poor")[worst], advice
-
-
-def _level(value: float, fair: float, poor: float) -> int:
-    """0, 1 or 2.  Higher values are worse, use negative ones for what should be high."""
-    return int(value > fair) + int(value > poor)
-
-
-def _of_flat(found: Measures, settings: PictureSettings, fabric: Fabric) -> List[Problem]:
+def _of_flat(picture: Picture, view: View, result: Artwork, settings: PictureSettings) -> List[Problem]:
     if settings.style != "filled":
-        problems = [(_level(-found.details, -0.45, -0.3), SMALL_PARTS)]
-    else:
-        problems = [(_level(-found.details, -0.78, -0.55), SMALL_PARTS), (_level(found.colors, 14, 28), MORE_COLORS)]
-    problems += [(_level(found.pieces, 45, 110), TINY_PIECES), (_level(found.stitches, 2.5 * fabric.many_stitches, 6 * fabric.many_stitches), STIFF)]
-    return [problem for problem in problems if problem[0]]
+        return _of_lines(view, settings)
+    lost = _losses(view)
+    problems = [(_level(lost.missing, 0.05, 0.15), MISSING), (_level(-lost.details, -0.75, -0.55), SMALL_PARTS),
+                (int(_pieces_on_a_centimeter(view, result) > CROWDED), CROWDED_PIECES)]
+    # paper has another color than the fabric, and that is as it should be
+    return problems if picture.kind == "drawing" else [(_level(lost.recolored, 0.04, 0.4), MORE_COLORS), *problems]
 
 
-def _of_photo(found: Measures, fabric: Fabric) -> List[Problem]:
-    problems = [(_level(-found.details, -0.71, -0.5), USE_SKETCH), (_level(-found.tones, -0.8, -0.6), USE_SKETCH),
-                (2 if 12 < found.face < 24 else int(24 <= found.face < 30), SMALL_FACE.format(found.face)),
-                (_level(found.pieces, 58, 82), BUSY), (_level(found.stitches, 1.6 * fabric.many_stitches, 5 * fabric.many_stitches), STIFF_PHOTO)]
-    return [problem for problem in problems if problem[0]]
+def _of_lines(view: View, settings: PictureSettings) -> List[Problem]:
+    light = view.drawn[..., 0]
+    around, lines = light[~view.thread], light[view.thread]
+    pale = len(around) > 0 and len(lines) > 0 and float(np.abs(lines - np.median(around)).mean()) < VISIBLE_LINES
+    return [(_level(_lost_edges(view), 0.2, 0.4), MISSING_LINES), (int(settings.style == "sketch"), USE_FILLED), (int(pale), PALE_LINES)]
 
 
-def _of_sketch(found: Measures, settings: PictureSettings) -> List[Problem]:
-    if settings.style == "outline":
-        # there are no tones, and not everything has an edge
-        problems = [(_level(-found.details, -0.3, -0.15), OUTLINE_IS_LITTLE), (_level(found.starts, 75, 110), BUSY)]
-    else:
-        unlike = BUSY if found.busy > 0.6 else UNCLEAR
-        problems = [(_level(-found.details, -0.42, -0.25), unlike), (_level(-found.tones, -0.62, -0.4), unlike),
-                    (_level(found.starts, 90, 120), BUSY)]
-    problems.append((int(12 < found.face < 26), SMALL_FACE.format(found.face)))
-    return [problem for problem in problems if problem[0]]
+def _lost_edges(view: View) -> float:
+    """0...1: there is no line where one color of the picture ends and another one begins"""
+    seen = cv2.GaussianBlur(view.seen, (0, 0), 0.4 * PIXELS_PER_MM)
+    steps = [cv2.Sobel(seen, cv2.CV_32F, x, y) * PIXELS_PER_MM / 8 for x, y in ((1, 0), (0, 1))]
+    edges = np.sqrt(sum((step ** 2).sum(axis=2) for step in steps)) > EDGE
+    lost = edges & (distance_to(view.thread) > 1.5 * PIXELS_PER_MM)
+    return float(lost.sum() / max(int(edges.sum()), 1))
+
+
+def _pieces_on_a_centimeter(view: View, result: Artwork) -> float:
+    pieces = sum(len(getattr(shape.geometry, "geoms", [shape.geometry])) for shape in result.shapes)
+    # the room between lines belongs to them
+    used = float(closed(view.thread, 3 * PIXELS_PER_MM).sum()) / (10 * PIXELS_PER_MM) ** 2
+    return pieces / max(used, 1e-6)
+
+
+# ------------------------------------------------------------------------------------------------------------------- photos
+
+def _of_photo(picture: Picture, view: View, result: Artwork, settings: PictureSettings, fabric: Fabric) -> List[Problem]:
+    """Thread can show a face and not much more, so the face decides."""
+    filled = settings.style == "filled"
+    people = face_finder.important(face_finder.find(picture.rgb), picture.size)
+    problems = _of_people(picture, view, people, filled) if people else _of_pet_or_thing(picture, view, result, filled)
+    if is_rough(fabric) and not filled:
+        problems.append((1, THIN_LINES))
+    worst = max((level for level, _advice in problems), default=0)
+    if worst and float(np.percentile(picture.lab[..., 0].astype(float), 98)) < DARK:
+        return [(worst, TOO_DARK)]
+    return problems
+
+
+def _of_people(picture: Picture, view: View, people: List[Face], filled: bool) -> List[Problem]:
+    height = people[0].height / picture.pixels_per_mm
+    alone = len(people) == 1
+    fills_it = people[0].height > 0.5 * picture.size[0]
+    problems: List[Problem] = []
+    faces = [face.moved(0, 0, PIXELS_PER_MM / picture.pixels_per_mm) for face in people]
+    if any(_strongest_feature(view, face) < VISIBLE for face in faces):
+        problems.append((2, FACE_IS_LOST.format(advice=_either(None if fills_it else CROP_CLOSER, USE_SKETCH if filled else MORE_LIGHT))))
+    if height < CLEAR_FACE:
+        closer = None if fills_it else CROP_CLOSER if alone else CROP_CLOSER_TO_SOME
+        problems.append((1 if alone or height >= SMALL_FACE else 2, (FACE_IS_SMALL if alone else FACES_ARE_SMALL).format(
+            height=height, advice=_either(closer, _bigger(view, CLEAR_FACE / height)))))
+    if filled and _difference_of(view, faces[0]) > SKIN:
+        problems.append((1, FACE_HAS_PATCHES))
+    return problems
+
+
+def _bigger(view: View, factor: float) -> Optional[str]:
+    """None, if it isn't possible"""
+    width, height = (float(np.ptp(np.flatnonzero(view.thread.any(axis=axis)))) / PIXELS_PER_MM * factor for axis in (0, 1))
+    fits = min(width, height) <= min(HOOP_MM) and max(width, height) <= max(HOOP_MM)
+    return BIGGER.format(width=5 * int(np.ceil(width / 5))) if fits else None
+
+
+def _either(*ways: Optional[str]) -> str:
+    text = ", or ".join(way for way in ways if way) or MORE_LIGHT
+    return text[0].upper() + text[1:]
+
+
+def _strongest_feature(view: View, face: Face) -> float:
+    """How much darker the eyes or the mouth are than what is around them."""
+    places = (face.points[0], face.points[1], (face.points[3] + face.points[4]) / 2)
+    return max(_darker(view.drawn[..., 0], place, 0.09 * face.height, 0.22 * face.height) for place in places)
+
+
+def _darker(light: np.ndarray, place: np.ndarray, near: float, far: float) -> float:
+    rows, columns = np.mgrid[0:light.shape[0], 0:light.shape[1]].astype(np.float32)
+    distance = np.hypot(columns - place[0], rows - place[1])
+    inside, around = light[distance < near], light[(distance > 0.55 * far) & (distance < far)]
+    return float(np.median(around) - np.percentile(inside, 10)) if len(inside) and len(around) else 0.0
+
+
+def _difference_of(view: View, face: Face) -> float:
+    inside = face.oval(view.size)
+    seen, drawn = (cv2.GaussianBlur(image, (0, 0), 0.08 * face.height) for image in (view.seen, view.drawn))
+    return float(np.linalg.norm(seen - drawn, axis=2)[inside].mean()) if inside.any() else 0.0
+
+
+def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool) -> List[Problem]:
+    pets, seen = _faces_of_pets(picture, view)
+    clear = [pet for pet in pets if len(pet.eyes) == 2 and pet.nose is not None and pet.score > DRAWN_PET]
+    unclear = [face for face in seen if all(np.hypot(*(pet.middle - face.center)) > 0.8 * face.height for pet in clear)]
+    problems: List[Problem] = [(1, FUR_HAS_PATCHES)] if filled else []
+    if clear:
+        apart = min(pet.size for pet in clear) / PIXELS_PER_MM
+        if unclear:
+            problems.append((1, MORE_ANIMALS))
+        if apart < EYES_APART:
+            fills_it = apart > 0.15 * max(view.size) / PIXELS_PER_MM
+            problems.append((1, PET_IS_SMALL.format(advice=_either(None if fills_it else CROP_CLOSER, _bigger(view, EYES_APART / apart)))))
+        return problems
+    if unclear and (pets or not filled and not _is_cut_off(picture, view)):
+        return [*problems, (1, PET_LOOKS_AWAY)]
+    if photo.ROUND_FRAME in result.notes:
+        return [(2, NO_SUBJECT)]
+    if _is_cut_off(picture, view):
+        return [(2, CUT_OFF)]
+    return [(2, FILLED_THING) if filled else (1, NO_FACE)]
+
+
+def _faces_of_pets(picture: Picture, view: View) -> Tuple[List[features.PetFace], List[Face]]:
+    """The ones somebody can find in the design, and the ones in the photo."""
+    whole = convex_hull(view.thread)
+    mask = cv2.resize(whole.astype(np.uint8), (picture.size[1], picture.size[0]), interpolation=cv2.INTER_NEAREST) > 0
+    likely = face_finder.maybe_animals(picture.rgb, mask) + [face for face in face_finder.find(picture.rgb) if not face.person]
+    faces = [face.moved(0, 0, PIXELS_PER_MM / picture.pixels_per_mm) for face in likely]
+    return features.draw_pet(view.drawn[..., 0], whole, faces, PIXELS_PER_MM).pets, [face for face in faces if face.score >= face_finder.ANIMAL]
+
+
+def _is_cut_off(picture: Picture, view: View) -> bool:
+    """The thing goes on where the photo ends.  Below it there is often a table, and that is no problem."""
+    whole = convex_hull(view.thread)
+    edge = round(2.5 * PIXELS_PER_MM)
+    left, top, right, _bottom = picture.region
+    sides = (left < 0.003, whole[:, :edge], 1), (right > 0.997, whole[:, -edge:], 1), (top < 0.003, whole[:edge], 0)
+    return any(is_end and strip.any(axis=axis).mean() > CUT for is_end, strip, axis in sides)

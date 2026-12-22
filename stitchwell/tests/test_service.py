@@ -102,6 +102,19 @@ class ResultTest(ServiceTest):
         self.assertEqual(self.digitizer.calls, [])
 
 
+class OriginalTest(FolderTest):
+    def test_what_the_design_covers_of_the_picture(self) -> None:
+        """The page lays the original exactly under the stitches."""
+        (self.folder / "logo.png").write_bytes(picture_bytes())
+        (self.folder / "rose.pes").write_bytes(design_bytes(30, 30))
+        items = [Item(type="picture", file="logo.png", width=80, settings={"style": "filled"}), Item(type="design", file="rose.pes")]
+        preview = Service(str(self.folder)).preview(Project(items=items))
+        # the red and the blue shape in picture_bytes
+        for found, wanted in zip(preview["items"][items[0].id]["part"], (0.1, 0.1, 0.9, 0.9)):
+            self.assertAlmostEqual(wanted, found, delta=0.012)
+        self.assertIsNone(preview["items"][items[1].id]["part"])
+
+
 class NewestRequestTest(ServiceTest):
     seconds = 0.4
 

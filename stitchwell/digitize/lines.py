@@ -131,11 +131,15 @@ def choose_kinds(arts: Sequence[LineArt], narrowest: float, hand_drawn: bool = F
 
 
 def _lively_widths(strands: List[Strand], ppm: float) -> None:
-    """Pen lines get thicker and thinner slowly."""
+    """Pen lines get thicker and thinner slowly.  Several of them over each other are not much bolder than a single one."""
+    if not strands:
+        return
+    points = np.concatenate([strand.widths for strand in strands])
+    widest = max(1.9 * ppm, 1.2 * float(np.median(points)))
     for strand in strands:
         inner = slice(strand.ends[0], len(strand.widths) - strand.ends[1])
-        strand.widths[inner] = np.minimum(smooth_values(strand.widths[inner], 2.5 / STEP_MM), 1.9 * ppm)
-        strand.widths = np.minimum(strand.widths, 1.9 * ppm)
+        strand.widths[inner] = smooth_values(strand.widths[inner], 2.5 / STEP_MM)
+        strand.widths = np.minimum(strand.widths, widest)
 
 
 def _round_holes(mask: np.ndarray, ppm: float) -> List[np.ndarray]:
@@ -532,8 +536,13 @@ def without_double_underlay(lines: Sequence[ArtShape], areas: Sequence[ArtShape]
     """The stitches of an area hold the lines on top of it well enough.  More of them would only make it stiff."""
     below = unary_union([area.geometry.buffer(0) for area in areas])
     for line in lines:
-        if line.role == "satin" and line.geometry.intersection(below).area > 0.6 * line.geometry.area:
-            line.params.update(contour_underlay="false", zigzag_underlay="false")
+        if line.role != "satin":
+            continue
+        share = line.geometry.intersection(below).area / line.geometry.area
+        if share > 0.2:
+            line.params["zigzag_underlay"] = "false"
+        if share > 0.6:
+            line.params["contour_underlay"] = "false"
 
 
 def _first_strand(art: LineArt) -> Strand:

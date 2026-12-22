@@ -7,7 +7,7 @@
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -176,11 +176,14 @@ def box_around(shapes: Sequence[ArtShape]) -> Tuple[float, float, float, float]:
     return left, top, right, bottom
 
 
-def place(result: Artwork, width: float) -> None:
+def place(result: Artwork, picture: Picture, width: float) -> None:
     """Moves the shapes to the middle and gives them exactly this width, if it is nearly right already.  Sets the real size."""
     if not result.shapes:
         return
     left, top, right, bottom = box_around(result.shapes)
+    x1, y1, x2, y2 = picture.region
+    result.part = [float(low + (value / size + 0.5) * (high - low)) for value, size, low, high in (
+        (left, picture.width_mm, x1, x2), (top, picture.height_mm, y1, y2), (right, picture.width_mm, x1, x2), (bottom, picture.height_mm, y1, y2))]
     factor = width / max(right - left, 1e-6)
     factor = factor if NEARLY_RIGHT[0] < factor < NEARLY_RIGHT[1] else 1.0
     x, y = (left + right) / 2, (top + bottom) / 2

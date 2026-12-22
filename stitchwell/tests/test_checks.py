@@ -14,6 +14,7 @@ from shapely.geometry import box
 from stitchwell import service as service_module
 from stitchwell.artwork import ArtShape, Artwork
 from stitchwell.checks import NO_COLORS, TINY_MOVE_MM, Check, Verdict, stiffness, verdict
+from stitchwell.digitize.grade import PALE_LINES
 from stitchwell.fabrics import get_fabric
 from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
@@ -281,6 +282,15 @@ class ChecksTest(FolderTest):
         self.assertEqual([block["machine_name"] for block in preview["blocks"]], ["Royal Purple", "Magenta"])
         self.assertIn("Use one royal purple for both", preview["checks"][0]["detail"])
 
+    def test_name_of_another_color(self) -> None:
+        item = self.design(40, 40, ["#8d5a4a", "#ed171f"])
+        [check] = self.checks(item)
+        self.assertEqual((check["id"], check["level"]), ("thread-names", "tip"))
+        self.assertIn("“Amber Red” should look like", check["detail"])
+        # who has chosen a thread knows it
+        item.colors = {"#8d5a4a": "#8d5a4a"}
+        self.assertEqual(self.ids(item), [])
+
     def test_one_thread_saves_as_much_as_promised(self) -> None:
         # The second green of the flower shares the thread of the leaf, but it can't as soon as the first one does
         leaf = self.design(20, 20, ["#3a9e3d"], item={"x": -40})
@@ -313,6 +323,14 @@ class ChecksTest(FolderTest):
         self.assertEqual(self.ids(self.design(40, 40, ["#ed171f"], spacing=0.2)), [])
         self.assertIn("density", self.ids(self.design(40, 40, ["#ed171f", "#000000", "#ffff00", "#0a55a3"], spacing=0.2)))
 
+    def test_advice_is_only_said_once(self) -> None:
+        (self.folder / "rex.png").write_bytes(picture_bytes())
+        shapes = [ArtShape("#ed171f", "M -30,-15 h 60 v 30 h -60 Z", "fill", box(-30, -15, 30, 15))]
+        artwork = Artwork(60, 30, shapes, notes=["Crop it.", "Dots were left out."], grade="poor", advice="Crop it.")
+        with patch.object(service_module.digitize, "digitize", lambda *_: artwork):
+            checks = self.checks(Item(type="picture", name="Rex", file="rex.png", width=60))
+        self.assertEqual([check["detail"] for check in checks if check["item"]], ["Crop it.", "Dots were left out."])
+
     def test_missing_file(self) -> None:
         [check] = self.checks(Item(type="design", name="Rose", file="gone.pes"))
         self.assertEqual((check["id"], check["level"], check["title"]), ("item-error", "error", "“Rose” has a problem"))
@@ -333,8 +351,8 @@ class VerdictTest(FolderTest):
     """What the page says about a picture before it is used."""
 
     def verdict(self, grade: str = "good", advice: str = "", others: Sequence[Item] = (), found: Sequence[str] = (),
-                **changes: Any) -> Optional[Verdict]:
-        item = Item(type="picture", file="rex.png", width=60)
+                colors: Optional[Dict[str, Optional[str]]] = None, **changes: Any) -> Optional[Verdict]:
+        item = Item(type="picture", file="rex.png", width=60, colors=colors or {})
         shapes = [ArtShape("#ed171f", "M -30,-15 h 60 v 30 h -60 Z", "fill", box(-30, -15, 30, 15))]
         (self.folder / "rex.png").write_bytes(picture_bytes())
         with patch.object(service_module.digitize, "digitize", lambda *_: Artwork(60, 30, shapes, grade=grade, advice=advice)):
@@ -355,10 +373,18 @@ class VerdictTest(FolderTest):
         self.assertEqual(self.verdict("fair", "Crop it.", minutes=105), slow)
         # an hour is normal for a big design, but it isn't more important than how it looks
         self.assertEqual(self.verdict("fair", "Crop it.", minutes=70), Verdict("fair", "Crop it."))
-        many_trims = self.verdict(trims=200)
-        assert many_trims
-        self.assertEqual(many_trims.grade, "fair")
-        self.assertIn("200 times", many_trims.advice)
+
+    def test_many_trims(self) -> None:
+        for grade, advice in (("good", ""), ("fair", "Crop it.")):
+            result = self.verdict(grade, advice, trims=200)
+            assert result
+            self.assertEqual(result.grade, "fair")
+            self.assertTrue(result.advice.startswith(advice))
+            self.assertIn("200 times", result.advice)
+
+    def test_lines_with_another_thread_are_not_pale(self) -> None:
+        self.assertEqual(self.verdict("fair", PALE_LINES), Verdict("fair", PALE_LINES))
+        self.assertEqual(self.verdict("fair", PALE_LINES, colors={"#ed171f": "#0e1f7c"}), Verdict("good", ""))
 
     def test_other_checks_say_nothing_about_the_picture(self) -> None:
         self.assertEqual(self.verdict(found=["position", "too-large"]), Verdict("good", ""))

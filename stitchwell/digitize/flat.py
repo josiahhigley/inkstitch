@@ -56,13 +56,14 @@ def _like_background(picture: Picture, color: np.ndarray, same: float) -> np.nda
 def thicken_hairlines(picture: Picture) -> np.ndarray:
     """Lines which are thinner than thread would get lost between the colors on both sides.  Returns everything which is that thin."""
     ppm = picture.pixels_per_mm
-    lightness = picture.lab[..., 0]
-    window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * round(0.17 * ppm) + 1,) * 2)
+    lightness = picture.lab[..., 0] if picture.opaque is None else np.where(picture.opaque, picture.lab[..., 0], np.float32(100))
+    window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * round(0.3 * ppm) + 1,) * 2)
     depth = cv2.morphologyEx(lightness, cv2.MORPH_CLOSE, window) - lightness
     hairs = np.zeros(depth.shape, dtype=bool)
-    for box, part, area in parts_of(depth > 7):
-        length = np.hypot(*part.shape)
-        if depth[box][part].max() > 18 and distance_inside(part).max() < max(0.2 * ppm, 2.1) and length > 2.5 * ppm and area < 0.4 * ppm * 2 * length:
+    dark = depth > 7
+    # a line can end in a big dot
+    for box, part, _area in parts_of(dark & ~opened(dark, max(0.33 * ppm, 2.1))):
+        if depth[box][part].max() > 18 and np.hypot(*part.shape) > 2.5 * ppm:
             hairs[box] |= part
     if not hairs.any():
         return depth > 18
@@ -75,9 +76,20 @@ def thicken_hairlines(picture: Picture) -> np.ndarray:
     _distance, nearest = cv2.distanceTransformWithLabels((~middle).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL)
     colors = np.zeros((nearest.max() + 1, 3), dtype=np.float32)
     colors[nearest[middle]] = _darkest_alike(picture.lab[middle])
-    half_width = float(np.percentile(distance_inside(hairs)[middle], 60))
-    wide = grow(hairs, max(0.24 * ppm - half_width, 1.5))
+    inside = distance_inside(hairs)
+    center = hairs & (inside >= cv2.dilate(inside, np.ones((3, 3), dtype=np.uint8)) - 0.01)
+    wide = hairs | grow(center, 0.24 * ppm)
+    # colors on both sides take a part of the line away, the fabric doesn't
+    ground = ~picture.opaque if picture.opaque is not None else np.zeros(dark.shape, dtype=bool)
+    if picture.plain is not None:
+        ground |= difference(picture.lab, picture.plain) < 12
+    colored = opened(~ground & ~grow(dark, 1.0), 0.15 * ppm)
+    wide |= grow(center, 0.34 * ppm) & grow(colored, 0.8 * ppm)
+    # in a small face the lines would become one black patch
+    wide &= cv2.blur((wide | dark).astype(np.float32), (round(2.5 * ppm),) * 2) < 0.55
     picture.lab[wide] = colors[nearest[wide]]
+    if picture.opaque is not None:
+        picture.opaque = picture.opaque | wide
     return depth > 18
 
 
@@ -123,7 +135,8 @@ def _find_edges(picture: Picture) -> Edges:
         between = (size > 12) & (along > 0.1) & (along < 0.9) & (off < 0.25)
         if radius < 10:
             edges.any = edges.any | between
-        edges.levels.append((radius, (size > 12) & (along > -0.1) & (along < 1.1), along > 0.5))
+        # a black line between gray and pink is no mixture of them
+        edges.levels.append((radius, (size > 12) & (along > -0.1) & (along < 1.1) & (off < 0.4), along > 0.5))
     return edges
 
 
@@ -135,17 +148,34 @@ def _beside(edges: Edges, distance: float) -> Tuple[np.ndarray, np.ndarray]:
 
 def _drop_halos(picture: Picture, sure: np.ndarray, colors: np.ndarray, areas: np.ndarray,
                 fixed: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
-    """JPEG files have pale shadows around everything.  Such a color has no solid area and is similar to a color which has one."""
+    """JPEG files have pale shadows around everything, and thin lines are blurry.  Such a color has no solid area and is similar to colors
+    which have one, or between two of them."""
     everything = colors if fixed is None else np.vstack([colors, fixed])
     labels = np.where(sure, _closest(picture.lab, everything)[0], NOTHING)
-    solid = np.array([opened(labels == index, picture.pixels(0.3)).sum() for index in range(len(everything))]) / picture.pixels_per_mm ** 2
+    radius = picture.pixels(max(0.3, picture.shadow_width))
+    solid = np.array([opened(labels == index, radius).sum() for index in range(len(everything))]) / picture.pixels_per_mm ** 2
     keep = np.ones(len(colors), dtype=bool)
-    for index in range(len(colors)):
+    if fixed is not None:
+        keep = (np.linalg.norm(colors - fixed, axis=1) > picture.noise) | (solid[:-1] > 0.02 * solid.max())
+    for index in np.flatnonzero(keep):
         others = (solid > max(3 * solid[index], 1.0)) & (np.arange(len(everything)) != index)
         if solid[index] < 0.3 * areas[index] and others.any():
             distances = difference(everything[others], colors[index])
-            keep[index] = distances.min() > 18
+            # lines are never solid, but they are blurry too
+            common = others | (np.append(areas, [0.0] * (len(everything) - len(colors))) > 5 * areas[index])
+            keep[index] = distances.min() > 18 and not _is_mixture(colors[index], everything[common], 0.15 if solid[index] else 0.25)
     return (colors[keep], areas[keep]) if keep.any() else (colors, areas)
+
+
+def _is_mixture(color: np.ndarray, others: np.ndarray, tolerance: float) -> bool:
+    """tolerance: how far the color can be off the straight line between two others, as a part of their distance"""
+    for number, first in enumerate(others):
+        for second in others[number + 1:]:
+            span = second - first
+            along = float((color - first) @ span) / max(float(span @ span), 1e-6)
+            if 0.1 < along < 0.9 and np.linalg.norm(color - first - along * span) < tolerance * np.linalg.norm(span):
+                return True
+    return False
 
 
 def _closest(lab: np.ndarray, colors: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:

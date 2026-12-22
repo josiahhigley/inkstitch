@@ -230,7 +230,7 @@ export class Scene {
     const world = (x, y) => [item.x + cos * x - sin * y, item.y + sin * x + cos * y];
     const corners = [world(bounds.left, bounds.top), world(bounds.right, bounds.top), world(bounds.right, bounds.bottom), world(bounds.left, bounds.bottom)];
     return {...bounds, item, angle, corners, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top,
-      center: world((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2), known: Boolean(known)};
+      center: world((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2), known: Boolean(known), part: known?.info.part};
   }
 
   // The width and height which somebody sees, also of something which lies on its side

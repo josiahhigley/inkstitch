@@ -25,9 +25,17 @@ STITCH_MM = 2.2
 LONGEST_WAY = 70.0
 # steps up to this length between two lines are hardly seen
 SHORT_STEP = 1.3
-# thin lines end this much earlier when the next one starts beside them.  A slanted step looks like a pen which isn't lifted, a square one
-# like a maze.
-SHORTER = 0.7
+# these two lines look like one
+TOUCHING = 0.4
+# Thin lines which are connected bend to each other over this length (mm).  Their pointed end looks like a lock of hair or a pen which isn't
+# lifted, a square one like a maze.
+BEND = 5.0
+# longer ones catch on everything
+LONGEST_STITCH = 7.0
+# A spot which is wider is an area: long stitches from side to side would catch on everything.  Length of its stitches (mm)
+WIDEST_SATIN, FILL_STITCH = 10.0, 3.6
+# how far the line of stitches below such an area is from its edge (mm)
+INSET = 0.7
 # wider stripes need a line of stitches below them
 NEEDS_UNDERLAY = 1.3
 
@@ -40,6 +48,10 @@ class Line:
     bold: bool = False
     # stitches go from side to side.  Both have the same number of points.
     rails: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    # how much 1 mm of it would be missed
+    weight: float = 1.0
+    # A part of a face.  A step from the nose to the mouth would change it, so it is only connected with what it touches.
+    alone: bool = False
 
 
 # a line and if it is stitched from its end to its start, or the way to the next one
@@ -60,8 +72,14 @@ class _Web:
         for first in range(len(self.points) - 1):
             if self.line_of[first] == self.line_of[first + 1]:
                 self._link(first, first + 1, 1.0)
+        close_to_end = np.zeros(len(self.points), dtype=bool)
+        for ends in (self.starts[:-1], self.starts[1:] - 1):
+            for shift in (-1, 0, 1):
+                node = np.clip(ends + shift, 0, len(self.points) - 1)
+                close_to_end[node[self.line_of[node] == self.line_of[ends]]] = True
         for first, second in self._steps(reach, hidden, maker):
-            self._link(first, second, 3.0)
+            # steps between the middles of two lines look like a ladder
+            self._link(first, second, 3.0 if close_to_end[first] and close_to_end[second] else 9.0)
 
     def _link(self, first: int, second: int, factor: float) -> None:
         cost = factor * float(np.hypot(*(self.points[first] - self.points[second])))
@@ -86,8 +104,33 @@ class _Web:
         for share in (0.2, 0.4, 0.6, 0.8):
             place = (((1 - share) * self.points[first] + share * self.points[second] + middle) * maker.picture.pixels_per_mm).astype(int)
             seen += ~hidden[np.clip(place[:, 1], 0, height - 1), np.clip(place[:, 0], 0, width - 1)]
-        good = (sizes < SHORT_STEP) | (seen <= 1)
+        alone = np.array([line.alone for line in self.lines])[self.line_of]
+        good = np.where(alone[first] | alone[second], sizes < TOUCHING, (sizes < SHORT_STEP) | (seen <= 1))
         return list(zip(first[good].tolist(), second[good].tolist()))
+
+    def bend(self, node: int, end: np.ndarray) -> None:
+        """Move the end of a line."""
+        index = int(self.line_of[node])
+        nodes = slice(self.starts[index], self.starts[index + 1])
+        at_start = node == nodes.start
+        self.points[nodes] = bent(self.points[nodes], end, at_start, BEND)
+        self.lines[index].center = bent(self.lines[index].center, end, at_start, BEND)
+
+    def is_thin(self, node: int) -> bool:
+        line = self.lines[self.line_of[node]]
+        return line.rails is None and not line.bold
+
+    def go(self, way: List[int]) -> np.ndarray:
+        """The points of a way.  Thin lines bend to where the thread comes from."""
+        start, before, node = way[0], way[-2], way[-1]
+        if self.is_thin(node):
+            # both of them if it goes from one end to another one
+            both = before == start and self.is_thin(start)
+            meeting = (self.points[before] + self.points[node]) / 2 if both else self.points[before].copy()
+            if both:
+                self.bend(start, meeting)
+            self.bend(node, meeting)
+        return self.points[way]
 
     def ends(self, line: int) -> Tuple[int, int]:
         return int(self.starts[line]), int(self.starts[line + 1]) - 1
@@ -122,11 +165,13 @@ def _back(before: Dict[int, int], node: int) -> List[int]:
     return result[::-1]
 
 
-def _without_corners(way: List[int], line_of: np.ndarray) -> List[int]:
-    """Leaves a line one point (1 mm) before the place which is closest to the next line, so that the step is slanted."""
-    lines = line_of[way]
-    return [node for number, node in enumerate(way)
-            if not (1 < number < len(way) - 1 and lines[number - 2] == lines[number - 1] == lines[number] != lines[number + 1])]
+def bent(points: np.ndarray, end: np.ndarray, at_start: bool, reach: float) -> np.ndarray:
+    """The same line with another end, and without a corner on the way to it.  reach: how much of the line moves"""
+    along = lengths(points)
+    away = along if at_start else along[-1] - along
+    share = np.clip(1 - away / min(reach, 0.5 * along[-1]), 0, 1) ** 2
+    result: np.ndarray = points + share[:, None] * (end - points[0 if at_start else -1])
+    return result
 
 
 def connected(lines: List[Line], reach: float, hidden: np.ndarray, maker: Maker) -> List[List[Step]]:
@@ -147,7 +192,7 @@ def connected(lines: List[Line], reach: float, hidden: np.ndarray, maker: Maker)
         else:
             node = way[-1]
             if len(way) > 1:
-                result[-1].append(web.points[_without_corners(way, web.line_of)])
+                result[-1].append(web.go(way))
         index = int(web.line_of[node])
         start, end = web.ends(index)
         result[-1].append((lines[index], node != start))
@@ -156,14 +201,9 @@ def connected(lines: List[Line], reach: float, hidden: np.ndarray, maker: Maker)
     return result
 
 
-def size_of(chain: List[Step]) -> float:
-    """mm of lines, without the way between them"""
-    return sum(float(lengths(step[0].center)[-1]) for step in chain if isinstance(step, tuple))
-
-
-def worth_a_cut(chains: List[List[Step]], smallest: float) -> List[List[Step]]:
-    """Without what is too small to be missed.  smallest: mm² of thread"""
-    return [chain for chain in chains if sum(_area_of(step[0]).area for step in chain if isinstance(step, tuple)) >= smallest]
+def value_of(chain: List[Step]) -> float:
+    """How much it would be missed.  The way between its lines doesn't count."""
+    return sum(step[0].weight * float(lengths(step[0].center)[-1]) for step in chain if isinstance(step, tuple))
 
 
 def to_shape(chains: List[List[Step]], color: str, fabric: Fabric, on_thread: bool = False) -> Optional[ArtShape]:
@@ -172,7 +212,7 @@ def to_shape(chains: List[List[Step]], color: str, fabric: Fabric, on_thread: bo
     on_thread: the lines lie on areas which are stitched already, which hold the fabric
     """
     paths, areas = [], []
-    for chain in map(_with_slanted_steps, chains):
+    for chain in chains:
         stitches: List[np.ndarray] = []
         for step in chain:
             line, backwards = step if isinstance(step, tuple) else (Line(step), False)
@@ -185,26 +225,6 @@ def to_shape(chains: List[List[Step]], color: str, fabric: Fabric, on_thread: bo
     if not paths:
         return None
     return ArtShape(color, " ".join(paths), "run", unary_union(areas), THREAD_MM, {"stroke_method": "manual_stitch"})
-
-
-def _with_slanted_steps(chain: List[Step]) -> List[Step]:
-    result = list(chain)
-    for index, (first, second) in enumerate(zip(chain, chain[1:])):
-        if isinstance(first, tuple) and isinstance(second, tuple) and all(line.rails is None and not line.bold for line, _backwards in (first, second)):
-            result[index] = _shortened(result[index], at_end=True)
-            result[index + 1] = _shortened(second, at_end=False)
-    return result
-
-
-def _shortened(step: Step, at_end: bool) -> Step:
-    assert isinstance(step, tuple)
-    line, backwards = step
-    along = lengths(line.center)
-    if along[-1] < 6 * SHORTER:
-        return step
-    start, end = (SHORTER, along[-1]) if at_end == backwards else (0.0, along[-1] - SHORTER)
-    at = np.concatenate([[start], along[(along > start) & (along < end)], [end]])
-    return Line(np.stack([np.interp(at, along, line.center[:, axis]) for axis in (0, 1)], axis=1)), backwards
 
 
 def _area_of(line: Line) -> BaseGeometry:
@@ -222,6 +242,8 @@ def _stitches_of(line: Line, backwards: bool, spacing: float, underlay: bool) ->
         there, back = points[1:], points[:-1]
         return np.vstack([points[:1], np.stack([there, back, there], axis=1).reshape(-1, 2)])
     left, right = (rail[::-1] if backwards else rail for rail in line.rails)
+    if np.hypot(*(right - left).T).max() > WIDEST_SATIN:
+        return _filled(left, right, spacing, underlay)
     points = _from_side_to_side(left, right, spacing)
     if underlay and np.median(np.hypot(*(left - right).T)) > NEEDS_UNDERLAY and lengths(center)[-1] > 1.5:
         below = _even(center[2:-2] if len(center) > 8 else center)
@@ -235,7 +257,35 @@ def _from_side_to_side(left: np.ndarray, right: np.ndarray, spacing: float) -> n
     at = np.interp(np.linspace(0, along[-1], count), along, np.arange(len(along)))
     index = np.arange(len(left))
     sides = [np.stack([np.interp(at, index, rail[:, axis]) for axis in (0, 1)], axis=1) for rail in (left, right)]
-    return np.where((np.arange(count) % 2 == 0)[:, None], sides[0], sides[1])
+    result = np.where((np.arange(count) % 2 == 0)[:, None], sides[0], sides[1])
+    if np.hypot(*(sides[1] - sides[0]).T).max() < LONGEST_STITCH:
+        return result
+    # one stitch more in every row of a big nose, not always at the same place
+    between = result[:-1] + (result[1:] - result[:-1]) * np.array([0.4, 0.5, 0.6])[np.arange(count - 1) % 3, None]
+    return np.vstack([np.stack([result[:-1], between], axis=1).reshape(-1, 2), result[-1:]])
+
+
+def _filled(left: np.ndarray, right: np.ndarray, spacing: float, underlay: bool) -> np.ndarray:
+    """An open mouth: rows of short stitches.  All lines from the left to the right side are parallel."""
+    across = (right - left).sum(axis=0)
+    axis = across / np.hypot(*across)
+    down = np.array([-axis[1], axis[0]])
+    down = down if (left[-1] - left[0]) @ down > 0 else -down
+    heights = left @ down
+    rows = np.arange(heights[0] + spacing / 2, heights[-1], spacing)
+    starts, ends = (np.interp(rows, heights, side @ axis) for side in (left, right))
+    result = []
+    if underlay:
+        inside = [np.stack([side @ axis + inset, heights], axis=1) for side, inset in ((left, INSET), (right, -INSET))]
+        inside = [side[(right - left) @ axis > 3 * INSET] for side in inside]
+        result += [_even(np.vstack([inside[0], inside[1][::-1], inside[0][:1]]))]
+    for number, (row, start, end) in enumerate(zip(rows, starts, ends)):
+        # the needle never makes holes side by side, they would be seen as a line
+        holes = (np.arange(np.floor(start / FILL_STITCH), end / FILL_STITCH + 1) + (0, 0.5, 0.25, 0.75)[number % 4]) * FILL_STITCH
+        along = np.array([start, *holes[(holes > start + 0.8) & (holes < end - 0.8)], end])
+        result.append(np.stack([along if number % 2 == 0 else along[::-1], np.full(len(along), row)], axis=1))
+    points: np.ndarray = np.vstack(result) @ np.stack([axis, down])
+    return points
 
 
 def _even(line: np.ndarray) -> np.ndarray:

@@ -24,6 +24,8 @@ const GRADES = {
   fair: ['tip', 'This will sew all right'],
   poor: ['warning', 'This will be hard to sew well'],
 };
+// With more threads a sketch looks like a colored drawing which isn't finished
+const MOST_COLORS = {sketch: 4};
 // while a slider moves
 const pending = {};
 
@@ -79,6 +81,11 @@ export function SetupScreen() {
     onInput: (value) => { pending[name] = value; app.update(); },
     onChange: (value) => { delete pending[name]; set({[name]: value}, {when: 'later'}); },
   });
+  const mostColors = MOST_COLORS[settings.style] || 12;
+  const count = Math.min(settings.color_count, mostColors);
+  // the most important one is said below, beside the button
+  const {advice} = session.preview?.verdict || info || {};
+  const notes = (info?.notes || []).filter((note) => note !== advice);
   const errors = info?.errors || [];
   // nobody has to wait for the stitches
   const early = !session.preview && session.busy && Date.now() - session.busy.since > 3000;
@@ -111,7 +118,7 @@ export function SetupScreen() {
             }, StylePicture(id), h('span', null, name)))),
             h('p', {class: 'hint'}, STYLES.find(([id]) => id === settings.style)?.[2])),
           h('section', {class: 'panel-section'},
-            Slider({label: 'Thread colors', value: settings.color_count, min: 2, max: 12, text: String(settings.color_count), ...slide('color_count')}),
+            Slider({label: 'Thread colors', value: count, min: 2, max: mostColors, text: String(count), ...slide('color_count')}),
             h('div', {class: 'color-row', 'aria-label': `${colors.length} threads`}, colors.map((color) => Swatch({color, size: 20})),
               colors.length > 0 && h('span', null, colors.length === 1 ? 'No thread changes' : `${plural(session.preview.stats.thread_changes, 'thread change')}`, `, ${duration(session.preview.stats.minutes)}`)),
             Slider({label: 'Detail', value: settings.detail, min: 0, max: 1, step: 0.1, ends: ['Simple', 'Detailed'], ...slide('detail')})),
@@ -121,7 +128,7 @@ export function SetupScreen() {
             h('div', {class: 'row'}, h('span', null, 'Use only a part of the picture'), Button({
               label: settings.crop ? 'Change' : 'Crop', icon: 'crop', small: true, onClick: () => { setup.cropping = true; app.update(); },
             }))),
-          (info?.notes || []).length > 0 && h('ul', {class: 'notes'}, info.notes.map((note) => h('li', null, said(note))))),
+          notes.length > 0 && h('ul', {class: 'notes'}, notes.map((note) => h('li', null, said(note))))),
         h('div', {class: 'panel-foot'},
           errors.length || nothing ? h('div', {class: 'grade poor'}, icon('warning', 20), h('div', null, h('b', null, errors[0] || 'There is nothing to stitch'),
             h('p', null, 'Try to keep the background, more colors or another style.'))) :

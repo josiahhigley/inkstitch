@@ -47,3 +47,5 @@ class Artwork:
     advice: str = ""
     # there was a background and it is not stitched
     background_removed: bool = False
+    # Left, top, right and bottom of the original file which the design covers.  0...1, but a border can reach out of the picture.
+    part: List[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])

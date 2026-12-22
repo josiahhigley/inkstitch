@@ -239,7 +239,7 @@ class ContractTest(ServerTest):
             "stitches", "width", "height", "thread_changes", "trims", "bounds", "stiffness", "minutes", "stitching_minutes", "changing_minutes",
             "longest_minutes", "thread_length", "bobbin_length", "bobbins", "stabilizer", "offset"})
         self.assertEqual(set(preview["items"]["item0"]), {"width", "height", "natural_width", "natural_height", "colors", "notes", "errors", "grade",
-                                                          "advice", "background_removed"})
+                                                          "advice", "background_removed", "part"})
         self.assertEqual((preview["stats"]["width"], preview["stats"]["height"], preview["stats"]["thread_changes"]), (60, 80, 1))
         too_large = self.ok("POST", "/api/stitch", self.design(200, 200))["checks"][0]
         self.assertEqual((set(too_large), too_large["level"]), ({"id", "level", "title", "detail", "item", "fix"}, "error"))

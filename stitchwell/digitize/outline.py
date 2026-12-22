@@ -5,7 +5,7 @@
 
 """Lines which are not in the picture: only outlines like in a coloring book, and the satin border of a patch."""
 
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -23,25 +23,32 @@ BORDER_OUTSIDE, BORDER_INSIDE = 2.2, 1.0
 BESIDE = 2.4
 # Parts which are further away from each other than this get their own border (mm)
 FAR_APART = 12.0
+# Lines which are lighter than this (Lab) are hard to see on most fabrics
+PALE = 65.0
 
 
-def add_edges(labels: np.ndarray, colors: np.ndarray, line_masks: Dict[int, np.ndarray], width_mm: float, ppm: float) -> int:
-    """Draw a line where areas without an outline end.  Returns the color of the lines (index)."""
-    main = _main_color(colors, line_masks)
-    lines = np.zeros(labels.shape, dtype=bool)
-    for mask in line_masks.values():
-        lines |= mask
-    if lines.any():
-        # the thicker the outlines of the picture are, the bolder are the new ones
-        width_mm = max(width_mm, min(1.5, 2 * float(np.median(_ridge(lines))) / ppm))
+def add_edges(labels: np.ndarray, colors: np.ndarray, line_masks: Dict[int, np.ndarray], width_mm: float,
+              ppm: float) -> Tuple[int, np.ndarray]:
+    """Draw a line where areas without an outline end.  Returns the color of the lines (index) and its parts which stay solid, like eyes."""
     padded = np.pad(labels, 1, constant_values=NOTHING)
     edge = np.zeros(padded.shape, dtype=bool)
     for shift, axis in ((1, 0), (1, 1)):
         other = np.roll(padded, shift, axis)
         edge |= padded != other
     edge = edge[1:-1, 1:-1]
+    main = _main_color(labels, colors, line_masks, edge, ppm)
+    lines = _all_lines(line_masks, labels)
+    if lines.any():
+        # the thicker the outlines of the picture are, the bolder are the new ones
+        width_mm = max(width_mm, min(1.5, 2 * float(np.median(_ridge(lines))) / ppm))
+    solid = np.zeros(labels.shape, dtype=bool)
+    for box, part, _area in parts_of((labels == main) & ~lines, margin=1):
+        inside = distance_inside(part)
+        # what is as narrow as the stroke of a letter has no room for two lines
+        if inside.max() < 2.3 * ppm or (inside > width_mm * ppm / 2).sum() < 60 * ppm ** 2:
+            solid[box] |= part
     # Edges next to a line are the edges of the line
-    edge &= distance_to(lines) > 0.9 * ppm
+    edge &= distance_to(lines | solid) > 0.9 * ppm
     result = np.zeros(labels.shape, dtype=bool)
     for box, part, _area in parts_of(edge, margin=round(2 * ppm)):
         rows, columns = np.nonzero(part)
@@ -49,15 +56,26 @@ def add_edges(labels: np.ndarray, colors: np.ndarray, line_masks: Dict[int, np.n
             result[box] |= grow(part, width_mm * ppm / 2)
     # they have to touch the lines which are there already
     gaps = closed(result | lines, 0.8 * ppm) & ~lines & grow(result, 1.2 * ppm)
-    line_masks[main] = line_masks.get(main, np.zeros(labels.shape, dtype=bool)) | result | gaps
-    return main
+    line_masks[main] = line_masks.get(main, np.zeros(labels.shape, dtype=bool)) | (result | gaps) & ~solid
+    return main, solid
 
 
-def _main_color(colors: np.ndarray, line_masks: Dict[int, np.ndarray]) -> int:
-    if line_masks:
-        areas = {index: mask.sum() * (1.5 - colors[index][0] / 100) for index, mask in line_masks.items()}
-        return max(areas, key=lambda index: areas[index])
-    return int(np.argmin(colors[:, 0]))
+def _all_lines(line_masks: Dict[int, np.ndarray], labels: np.ndarray) -> np.ndarray:
+    return np.logical_or.reduce([np.zeros(labels.shape, dtype=bool), *line_masks.values()])
+
+
+def _main_color(labels: np.ndarray, colors: np.ndarray, line_masks: Dict[int, np.ndarray], edge: np.ndarray, ppm: float) -> int:
+    """The color of the lines.  A few pale ones, like the shine on a cup, become areas if there is a color which can be seen better."""
+    visible = 1.5 - colors[:, 0] / 100
+    of_lines = np.array([line_masks[index].sum() if index in line_masks else 0 for index in range(len(colors))]) * visible
+    main = int(np.argmax(of_lines)) if of_lines.any() else int(np.argmin(colors[:, 0]))
+    areas = np.array([(labels == index).sum() for index in range(len(colors))], dtype=float)
+    darker = (colors[:, 0] < min(PALE, colors[main][0] - 15)) & (areas > 0.05 * areas.sum())
+    if colors[main][0] < PALE or not darker.any() or (distance_to(_all_lines(line_masks, labels))[edge] < 0.9 * ppm).mean() > 0.5:
+        return main
+    for index in [index for index in line_masks if colors[index][0] > PALE]:
+        del line_masks[index]
+    return int(np.argmax(areas * visible * darker))
 
 
 def _ridge(mask: np.ndarray) -> np.ndarray:

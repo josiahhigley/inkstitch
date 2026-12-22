@@ -8,6 +8,7 @@
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+import cv2
 import numpy as np
 
 from ..fabrics import Fabric
@@ -55,15 +56,36 @@ def find_words(labels: np.ndarray, count: int, ppm: float) -> List[Words]:
     for index in range(count):
         number, parts, stats = components(labels == index)
         if number > 4:
+            pieces = [(*box, part) for part, box in enumerate(stats[1:, :4].tolist(), 1)]
             # small letters often touch each other
-            boxes = [(*box, part) for part, box in enumerate(stats[1:, :4].tolist(), 1)
-                     if 0.8 * ppm < box[3] < 25 * ppm and box[2] < (12 if box[3] < 4 * ppm else 2.2) * box[3]]
-            for row in _rows_of_letters(boxes):
-                found.append(Words(float(np.percentile([box[3] for box in row], 75)) / ppm, index, np.isin(parts, [box[4] for box in row])))
+            boxes = [box for box in pieces if 0.8 * ppm < box[3] < 25 * ppm and box[2] < (12 if box[3] < 4 * ppm else 2.2) * box[3]]
+            for row in _complete(_rows_of_letters(boxes), pieces):
+                mask = np.isin(parts, [box[4] for box in row])
+                words = Words(_height_of(row, mask) / ppm, index, mask)
+                if _stands_on_a_line(row, words.height * ppm) and _stroke_width(mask) < 0.42 * words.height * ppm:
+                    found.append(words)
     return found
 
 
-def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric, background: int = NOTHING) -> SmallWords:
+def add_hairlines(words: List[Words], labels: np.ndarray, colors: np.ndarray, lab: np.ndarray, ppm: float) -> None:
+    """Many letters have parts which are much thinner than thread, and without them an o becomes two lines and an e a c."""
+    window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * round(0.25 * ppm) + 1,) * 2)
+    for row in words:
+        near = grow(row.mask, 0.6 * ppm) & ~row.mask
+        ground = labels[near & (labels != NOTHING) & (labels != row.label)]
+        if not len(ground) or not is_written(row, ppm):
+            continue
+        paper = colors[np.bincount(ground).argmax()]
+        span = colors[row.label] - paper
+        along = (lab - paper) @ span / max(float(span @ span), 1e-6)
+        # neither the blurry edges of what is there already nor the gaps between letters
+        hairs = near & (cv2.morphologyEx(along.astype(np.float32), cv2.MORPH_TOPHAT, window) > 0.2)
+        hairs = grow(hairs, max(1.5, 0.12 * ppm)) & near
+        row.mask |= hairs
+        labels[hairs] = row.label
+
+
+def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric, ppm: float, background: int = NOTHING) -> SmallWords:
     """Removes small letters from the labels.  Those which can't be read stay there if there is nearly nothing else.
 
     background: the label of what will not be stitched.
@@ -71,7 +93,7 @@ def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric, background:
     result = SmallWords({})
     content = (labels != NOTHING) & (labels != background)
     # thick things in a row are windows or wheels
-    small = [row for row in words if row.height < fabric.min_letter_height and _is_written(row.mask)]
+    small = [row for row in words if row.height < fabric.min_letter_height and is_written(row, ppm)]
     tiny = np.zeros(labels.shape, dtype=bool)
     for row in small:
         if row.height < readable_height(fabric):
@@ -89,10 +111,23 @@ def take_out(labels: np.ndarray, words: List[Words], fabric: Fabric, background:
     return result
 
 
-def _is_written(mask: np.ndarray) -> bool:
+def _stands_on_a_line(row: List[Box], height: float) -> bool:
+    """Windows, tufts of hair and stones aren't as orderly as letters."""
+    bottoms = np.array([box[1] + box[3] for box in sorted(row)], dtype=float)
+    # words can also be in a bow
+    neighbours = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(bottoms, 3, mode="edge"), 7), axis=1)
+    return any((abs(bottoms - line) < 0.15 * height).mean() > 0.55 for line in (np.median(bottoms), neighbours))
+
+
+def _stroke_width(mask: np.ndarray) -> float:
+    distance = distance_inside(mask)
+    ridge = mask & (distance >= cv2.dilate(distance, np.ones((3, 3), np.uint8)) - 0.001)
+    return 2 * float(np.median(distance[ridge]))
+
+
+def is_written(row: Words, ppm: float) -> bool:
     """Letters are made of lines."""
-    _count, _parts, stats = components(mask)
-    return bool(2 * distance_inside(mask).max() < 0.42 * np.median(stats[1:, 3]))
+    return bool(2 * distance_inside(row.mask).max() < 0.42 * row.height * ppm)
 
 
 def _rows_of_letters(boxes: List[Box]) -> List[List[Box]]:
@@ -108,6 +143,36 @@ def _rows_of_letters(boxes: List[Box]) -> List[List[Box]]:
         # a row of dots or stripes is not a word
         if len(row) >= 4 and np.ptp(widths) > 0.15 * widths.mean():
             result.append(row)
+    return result
+
+
+def _height_of(row: List[Box], mask: np.ndarray) -> float:
+    """Of letters like a, e and m.  Whoever can read them can read the higher ones as well."""
+    ink = mask.sum(axis=1)
+    # small letters often touch each other, but only a few reach out of the others
+    high = np.flatnonzero(ink > 0.45 * np.percentile(ink[ink > 0], 90))
+    # in a bow or uphill the row is higher than its letters
+    return min(float(np.ptp(high)) + 1, float(np.percentile([box[3] for box in row], 90)))
+
+
+def _complete(rows: List[List[Box]], pieces: List[Box]) -> List[List[Box]]:
+    """With everything else on the same line: broken letters, dots and the other words."""
+    result: List[List[Box]] = []
+    for row in rows:
+        if any(row[0] in other for other in result):
+            continue
+        top, bottom = min(box[1] for box in row), max(box[1] + box[3] for box in row)
+        height = bottom - top
+        rest = [box for box in pieces if box not in row and top - 0.1 * height < box[1] + box[3] / 2 < bottom + 0.1 * height
+                and box[3] < 1.3 * height and box[2] < 12 * height]
+        while True:
+            left, right = min(box[0] for box in row), max(box[0] + box[2] for box in row)
+            near = [box for box in rest if left - 1.5 * height < box[0] + box[2] and box[0] < right + 1.5 * height]
+            if not near:
+                break
+            row = row + near
+            rest = [box for box in rest if box not in near]
+        result.append(row)
     return result
 
 

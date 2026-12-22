@@ -10,7 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
+from shapely.geometry.base import BaseGeometry
 
 from .areas import slice_into_rails
 from .chains import Line
@@ -151,7 +152,8 @@ def dots(mask: np.ndarray, maker: Maker) -> List[Line]:
 def spot(outline: np.ndarray, maker: Maker) -> Optional[Line]:
     """One filled spot.  outline: pixels of the picture"""
     ppm = maker.picture.pixels_per_mm
-    rails = slice_into_rails(Polygon(outline).buffer(0), maker.fabric.max_satin_width * ppm, 0.2 * ppm)
+    polygon = Polygon(outline).buffer(0)
+    rails = slice_into_rails(polygon, maker.fabric.max_satin_width * ppm, 0.2 * ppm) or _rows(polygon, 0.2 * ppm)
     if rails is None:
         return None
     left, right = (maker.to_mm(rail) for rail in rails)
@@ -159,6 +161,14 @@ def spot(outline: np.ndarray, maker: Maker) -> Optional[Line]:
     return Line((left + right) / 2, rails=(left - across, right + across))
 
 
-def is_dot(part: np.ndarray, area: int) -> bool:
-    """A spot has no direction which a line could follow."""
-    return area < 2.8 * (2 * float(distance_inside(part).max())) ** 2
+def _rows(polygon: BaseGeometry, step: float) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The left and the right end of horizontal rows."""
+    left, top, right, bottom = polygon.bounds
+    ends = []
+    for y in np.linspace(top, bottom, max(4, round((bottom - top) / step)) + 1)[:-1] + 0.5 * step:
+        row = polygon.intersection(LineString([(left - 1, y), (right + 1, y)]))
+        pieces = [piece for piece in getattr(row, "geoms", [row]) if piece.length > 0]
+        if pieces:
+            widest = max(pieces, key=lambda piece: piece.length).bounds
+            ends.append(((widest[0], y), (widest[2], y)))
+    return (np.array([start for start, _end in ends]), np.array([end for _start, end in ends])) if len(ends) > 2 else None

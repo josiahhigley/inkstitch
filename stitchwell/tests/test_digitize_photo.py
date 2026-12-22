@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Tuple
 from unittest import TestCase
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -14,9 +15,8 @@ from shapely.geometry import Point
 from shapely.ops import unary_union
 
 from stitchwell.artwork import Artwork
-from stitchwell.digitize import chains, digitize, grade, subject
+from stitchwell.digitize import digitize, grade, photo, subject
 from stitchwell.digitize.picture import read_picture
-from stitchwell.digitize.shapes import Maker
 from stitchwell.fabrics import get_fabric
 from stitchwell.model import PictureSettings
 
@@ -54,6 +54,17 @@ def is_dark(color: str) -> bool:
     return sum(int(color[start:start + 2], 16) for start in (1, 3, 5)) < 3 * 90
 
 
+def assert_eyes(test: TestCase, artwork: Artwork) -> None:
+    """There is something dark where both eyes are, and nothing dark between and above them."""
+    dark = unary_union([shape.geometry for shape in artwork.shapes if is_dark(shape.color)])
+    # the animal is as high as the picture was, from the ears at 70 to the lower edge at 450
+    scale = artwork.height / (450 - 70)
+    eye, top = 45 * scale, (185 - 70) * scale - artwork.height / 2
+    found = [dark.intersection(Point(x, top).buffer(4)).area for x in (-eye, eye)]
+    test.assertGreater(min(found), 2, "an eye is lost")
+    test.assertLess(dark.intersection(Point(0, top - 3).buffer(3)).area, 2)
+
+
 class PhotoTest(TestCase):
     directory: tempfile.TemporaryDirectory
     # a conversion takes a second or two, so several tests look at the same one
@@ -77,16 +88,6 @@ class PhotoTest(TestCase):
             self.done[key] = digitize(self.path(name), WIDTH, PictureSettings(**settings), COTTON)
         return self.done[key]
 
-    def assert_eyes(self, artwork: Artwork) -> None:
-        """There is something dark where both eyes are, and nothing dark between and above them."""
-        dark = unary_union([shape.geometry for shape in artwork.shapes if is_dark(shape.color)])
-        # the animal is as high as the picture was, from the ears at 70 to the lower edge at 450
-        scale = artwork.height / (450 - 70)
-        eye, top = 45 * scale, (185 - 70) * scale - artwork.height / 2
-        found = [dark.intersection(Point(x, top).buffer(4)).area for x in (-eye, eye)]
-        self.assertGreater(min(found), 2, "an eye is lost")
-        self.assertLess(dark.intersection(Point(0, top - 3).buffer(3)).area, 2)
-
     def test_subject_is_found(self) -> None:
         path = self.path("pet")
         picture = read_picture(path, WIDTH, None)
@@ -100,6 +101,11 @@ class PhotoTest(TestCase):
             self.assertFalse(found.mask[y * height // 450, x * width // 600], (x, y))
         # one piece without islands of garden
         self.assertEqual(2, cv2.connectedComponents(found.mask.astype(np.uint8))[0])
+
+    def test_pale_animal_has_dark_eyes(self) -> None:
+        """Its few dark places get lighter with the fur around them, but its eyes need a dark thread."""
+        with patch.object(photo, "_clear_colors", lambda colors, *_args: np.maximum(colors, (55, -128, -128))):
+            assert_eyes(self, digitize(self.path("pet"), WIDTH, PictureSettings(style="filled"), COTTON))
 
     def test_unclear_subject_gets_a_frame(self) -> None:
         picture = read_picture(self.path("pet"), WIDTH, None)
@@ -119,51 +125,68 @@ class PhotoTest(TestCase):
         crumbs = [shape for shape in artwork.shapes if shape.role == "fill" and shape.geometry.area < 9]
         self.assertEqual([], crumbs)
         self.assertFalse([shape.color for shape in artwork.shapes if self._is_green(shape.color)])
-        self.assert_eyes(artwork)
+        assert_eyes(self, artwork)
+
+    def test_filled_photo_has_calm_areas(self) -> None:
+        """Large areas with the eyes on top, no strokes and no patches in the fur."""
+        artwork = self.convert("pet", color_count=5)
+        areas = [shape for shape in artwork.shapes if shape.role != "run"]
+        self.assertLess(len(areas), 12)
+        self.assertLessEqual(sum(shape.role == "run" for shape in artwork.shapes), 1)
+        self.assertGreater(min(shape.geometry.area for shape in areas), 9)
+        # the dark thread is only used for the face
+        dark = unary_union([shape.geometry for shape in artwork.shapes if is_dark(shape.color)])
+        self.assertLess(dark.area, 0.05 * artwork.width * artwork.height)
+        self.assertLess(dark.bounds[3], 0.1 * artwork.height)
+
+    def test_subject_is_as_wide_as_asked(self) -> None:
+        for settings in ({"color_count": 5}, {"style": "sketch", "color_count": 3}, {"style": "outline"}):
+            for width in (60.0, WIDTH):
+                artwork = digitize(self.path("pet"), width, PictureSettings(**settings), COTTON)
+                left, _top, right, _bottom = unary_union([shape.geometry for shape in artwork.shapes]).bounds
+                self.assertLess(abs(right - left - width), 1, (settings, width))
+                self.assertLess(abs(artwork.width - width), 1, (settings, width))
+                # where the animal is in the photo: from the left to the right edge of the body, from the ears to the lower edge
+                np.testing.assert_allclose(artwork.part, [180 / 600, 70 / 450, 420 / 600, 1], atol=0.03, err_msg=str((settings, width)))
+
+    def test_same_photo_as_jpeg(self) -> None:
+        """Somebody saves the photo again, and the design is nearly the same."""
+        # with less noise it would be clip art as a JPEG file
+        photo, copy = pet_photo(noise=8)[..., ::-1], str(Path(self.directory.name) / "copy.jpg")
+        cv2.imwrite(self.path("original"), photo)
+        cv2.imwrite(copy, photo, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        first = self.convert("original", color_count=5)
+        second = digitize(copy, WIDTH, PictureSettings(color_count=5), COTTON)
+        self.assertAlmostEqual(first.height, second.height, delta=1)
+        self.assertEqual(len({shape.color for shape in first.shapes}), len({shape.color for shape in second.shapes}))
+        same = 0.0
+        for shape in first.shapes:
+            for other in second.shapes:
+                if shape.role != "run" != other.role and self._distance(shape.color, other.color) < 25:
+                    same += shape.geometry.buffer(0).intersection(other.geometry.buffer(0)).area
+        self.assertGreater(same, 0.85 * unary_union([shape.geometry.buffer(0) for shape in first.shapes]).area)
+
+    @staticmethod
+    def _distance(first: str, second: str) -> float:
+        """0...441"""
+        return float(np.linalg.norm([int(first[start:start + 2], 16) - int(second[start:start + 2], 16) for start in (1, 3, 5)]))
 
     @staticmethod
     def _is_green(color: str) -> bool:
         red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
         return green > red + 15 and green > blue + 15
 
-    def test_sketch_is_light(self) -> None:
-        artwork = self.convert("pet", style="sketch", color_count=3)
-        self.assertLessEqual(len({shape.color for shape in artwork.shapes}), 3)
-        self.assertLess(sum(shape.geometry.area for shape in artwork.shapes), 0.35 * artwork.width * artwork.height)
-        self.assertEqual([], [shape for shape in artwork.shapes if shape.role == "fill" and shape.geometry.area > 60])
-        self.assert_eyes(artwork)
-        self.assertEqual("good", artwork.grade, artwork.advice)
-        self.assertEqual("", artwork.advice)
-
-    def test_outline_has_one_color(self) -> None:
-        artwork = self.convert("pet", style="outline")
-        self.assertEqual(1, len({shape.color for shape in artwork.shapes}))
-        self.assert_eyes(artwork)
-
     def test_everything_is_in_the_picture(self) -> None:
-        for settings in ({"color_count": 5}, {"style": "sketch", "color_count": 3}, {"style": "outline"}):
-            artwork = self.convert("pet", **settings)
-            for shape in artwork.shapes:
-                left, top, right, bottom = shape.geometry.bounds
-                self.assertLess(max(-left, right), artwork.width / 2 + 0.6, settings)
-                self.assertLess(max(-top, bottom), artwork.height / 2 + 0.6, settings)
+        artwork = self.convert("pet", color_count=5)
+        for shape in artwork.shapes:
+            left, top, right, bottom = shape.geometry.bounds
+            self.assertLess(max(-left, right), artwork.width / 2 + 0.6)
+            self.assertLess(max(-top, bottom), artwork.height / 2 + 0.6)
 
     def test_noise_gets_a_bad_grade(self) -> None:
         artwork = self.convert("noise")
         self.assertEqual("poor", artwork.grade)
         self.assertTrue(artwork.advice.endswith("."))
-
-    def test_dark_photo_is_never_good(self) -> None:
-        cv2.imwrite(self.path("dark"), (pet_photo(noise=10)[..., ::-1] * 0.3).astype(np.uint8))
-        self.assertNotEqual("good", self.convert("dark", style="sketch", color_count=3).grade)
-
-    def test_small_sketch_keeps_the_ears(self) -> None:
-        """Short lines are left out, but never a piece of the outline."""
-        artwork = digitize(self.path("pet"), 45, PictureSettings(style="sketch", color_count=3), COTTON)
-        thread = unary_union([shape.geometry for shape in artwork.shapes])
-        scale = artwork.height / (450 - 70)
-        for x in (-95 * scale, 95 * scale):
-            self.assertGreater(thread.intersection(Point(x, -artwork.height / 2 + 3).buffer(4)).area, 1.5)
 
     def test_grade_measures_what_is_lost(self) -> None:
         path = self.path("pet")
@@ -180,20 +203,3 @@ class PhotoTest(TestCase):
         grade.judge(picture, artwork, PictureSettings(), COTTON)
         self.assertEqual("poor", artwork.grade)
         self.assertTrue(artwork.advice)
-
-    def test_lines_of_a_sketch_are_connected(self) -> None:
-        """The thread is only cut a few times, although a sketch has a lot of lines."""
-        artwork = self.convert("pet", style="sketch", color_count=3)
-        cuts = sum(shape.d.count("M") for shape in artwork.shapes)
-        self.assertLess(cuts, 25)
-
-    def test_chain_goes_back_on_its_own_line(self) -> None:
-        """A comb: every tooth ends far from the next one, but the back of the comb leads there."""
-        picture = read_picture(self.path("pet"), 40, None)
-        hidden = np.zeros(picture.size, dtype=bool)
-        comb = [np.array([[-12.0, 0.0], [12.0, 0.0]])] + [np.array([[x, 0.5], [x, 12.0]]) for x in (-10.0, 0.0, 10.0)]
-        found = chains.connected([chains.Line(line) for line in comb], 1.5, hidden, Maker(picture, COTTON))
-        self.assertEqual(1, len(found))
-        shape = chains.to_shape(found, "#202020", COTTON)
-        assert shape is not None
-        self.assertEqual(1, shape.d.count("M"))

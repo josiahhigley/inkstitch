@@ -5,14 +5,14 @@
 
 """Photos of drawings: remove shadows and the table around the paper, and make the ink clear."""
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from .color import to_lab
+from .color import difference, to_lab
 from .flat import groups, merge_colors
-from .masks import NOTHING, closed, components, distance_to, fill_from_neighbours, grow, parts_of
+from .masks import NOTHING, closed, components, distance_to, fill_from_neighbours, grow, opened, parts_of
 from .picture import Picture
 
 # measured on a small copy of this size, shadows are big and soft
@@ -49,7 +49,7 @@ def content_box(picture: Picture) -> Optional[Tuple[float, float, float, float]]
     """Left, top, right and bottom (0...1) of what has been drawn, with the same margin of paper on opposite sides."""
     ink = clean(picture)[1]
     box = []
-    for along in (ink.any(axis=0), ink.any(axis=1)):
+    for along in (np.atleast_1d(ink.any(axis=0)), np.atleast_1d(ink.any(axis=1))):
         used = np.flatnonzero(along)
         if not len(used):
             return None
@@ -75,8 +75,9 @@ def _same_pen_along_lines(labels: np.ndarray, lab: np.ndarray, ink: np.ndarray, 
 
 
 def _without_mixtures(colors: np.ndarray, areas: np.ndarray) -> np.ndarray:
-    """Where two pens cross there is a color which belongs to none of them."""
-    keep = areas > min(0.03, areas.max())
+    """Where two pens cross there is a color which belongs to none of them, and in a shadow the same pen looks a bit different."""
+    keep = areas >= min(0.03, areas.max())
+    keep &= ~((difference(colors[:, None], colors[None]) < 11) & (areas[:, None] < 0.1 * areas[None])).any(axis=1)
     for index in np.argsort(areas):
         others = [other for other in range(len(colors)) if other != index and keep[other] and areas[other] > areas[index]]
         for first in others:
@@ -125,10 +126,7 @@ def _paper(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     small = cv2.medianBlur(small, 5)
     brightness = small.min(axis=2)
     dark = brightness < 0.62 * np.median(brightness)
-    _count, parts, stats = components(np.pad(dark, 1, mode='edge'))
-    at_edge = np.unique(np.concatenate([parts[0], parts[-1], parts[:, 0], parts[:, -1]]))
-    # a line which leaves the picture is not a table
-    table = np.isin(parts, [part for part in at_edge if part and stats[part, cv2.CC_STAT_AREA] > 0.002 * dark.size])[1:-1, 1:-1]
+    table = _table(dark)
     paper = cv2.morphologyEx(small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
     dark = paper.min(axis=2) < 0.62 * np.median(paper.min(axis=2))
     # what is painted dark in the middle of the paper is not a shadow
@@ -141,6 +139,33 @@ def _paper(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     paper = cv2.GaussianBlur(paper, (0, 0), 4)
     size = (width, height)
     return cv2.resize(paper, size, interpolation=cv2.INTER_CUBIC), cv2.resize(table.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+
+
+def _table(dark: np.ndarray) -> np.ndarray:
+    """What is dark at the edge of the photo and wider than a pen.  Lines which leave the picture belong to the drawing."""
+    radius = round(0.02 * SMALL)
+    margin = 4 * radius
+    around = np.pad(dark, margin, mode="edge")
+    inner = (slice(margin, -margin),) * 2
+    result = np.zeros(around.shape, dtype=bool)
+    for wide, _area in _parts_at_edge(opened(around, radius)):
+        height, width = wide[inner].any(axis=1).sum(), wide[inner].any(axis=0).sum()
+        # a line which touches the edge from inside is neither deep nor long
+        if min(height, width) > 2 * radius or max(height, width) > 0.15 * SMALL:
+            result |= grow(wide, radius) & around
+    if result.any():
+        for part, area in sorted(_parts_at_edge(around), key=lambda found: -found[1]):
+            # the rest of the table, like the folds of a cloth
+            near = area > 0.002 * dark.size and not (result & part).any() and (result & grow(part, 0.06 * SMALL)).any()
+            if near or result[part].sum() > 0.5 * area:
+                result |= part
+    return result[inner]
+
+
+def _parts_at_edge(mask: np.ndarray) -> List[Tuple[np.ndarray, int]]:
+    _count, parts, stats = components(mask)
+    numbers = np.unique(np.concatenate([parts[0], parts[-1], parts[:, 0], parts[:, -1]]))
+    return [(parts == number, int(stats[number, cv2.CC_STAT_AREA])) for number in numbers if number]
 
 
 def _without_dirt(ink: np.ndarray, strongest: np.ndarray, typical: float, ppm: float) -> np.ndarray:

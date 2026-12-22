@@ -17,7 +17,7 @@ from ..artwork import ArtShape
 from ..fabrics import Fabric
 from .color import difference
 from .curves import polygons_of
-from .masks import (NOTHING, closed, components, distance_inside, distance_to, fill_from_neighbours, grow, opened, parts_of)
+from .masks import (NOTHING, Slices, closed, components, distance_inside, distance_to, fill_from_neighbours, grow, opened, parts_of)
 from .shapes import Maker
 
 UNKNOWN = -2
@@ -38,6 +38,9 @@ class Limits:
     contrast: float = 22.0
     # smaller holes are filled, compared with specks
     hole: float = 0.5
+    # Lines which are wider than this have the same width everywhere, unless they are long lines of a pen
+    bold: float = 2.6
+    bold_pen: float = 2.6
     # Outlines this close to a circle, an ellipse or a straight line become perfect
     tolerance: float = 0.12
 
@@ -108,8 +111,12 @@ def find_line_masks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm:
     for index in np.argsort(colors[:, 0]):
         mask = labels == index
         lines = np.zeros(labels.shape, dtype=bool)
-        for box, part, _area in parts_of(mask, margin=2):
-            for piece in _rays_of(part, ppm) if hand_drawn and np.hypot(*part.shape) < 9 * ppm else _thin_parts(part, limits, ppm):
+        parts = [(box, part, _rays_of(part, ppm) if hand_drawn and np.hypot(*part.shape) < 9 * ppm else _thin_parts(part, limits, ppm))
+                 for box, part, _area in parts_of(mask, margin=2)]
+        if hand_drawn:
+            _treat_pairs_alike(parts)
+        for box, part, pieces in parts:
+            for piece in pieces:
                 if piece is not part and _is_in_between(piece, part, labels[box], colors, int(index)):
                     continue
                 # Something thin between outlines is an area, the outlines lie on top of its edges
@@ -123,27 +130,41 @@ def find_line_masks(labels: np.ndarray, colors: np.ndarray, limits: Limits, ppm:
     return result
 
 
+def _treat_pairs_alike(parts: List[Tuple[Slices, np.ndarray, List[np.ndarray]]]) -> None:
+    """Two eyes are never quite equal in a drawing.  If one of them is an area, the other one is no line."""
+    sizes = np.array([(*part.shape, part.sum()) for _box, part, _pieces in parts], dtype=float).reshape(-1, 3)
+    is_line = np.array([sum(piece.sum() for piece in pieces) > 0.5 * part.sum() for _box, part, pieces in parts], dtype=bool)
+    for index in np.flatnonzero(is_line):
+        ratios = sizes[~is_line] / sizes[index]
+        if ((ratios > 0.6) & (ratios < 1.7)).all(axis=1).any():
+            parts[index][2].clear()
+
+
 def _thin_parts(part: np.ndarray, limits: Limits, ppm: float) -> List[np.ndarray]:
     distance = distance_inside(part)
     widest = 2 * float(distance.max())
     limit = limits.line_max * ppm
+    # something small like an eye is painted
+    bold = limits.bold_pen if np.hypot(*part.shape) > 20 * ppm else limits.bold
     if widest <= limit:
-        return [part] if part.sum() > 3.0 * widest ** 2 and _is_stripe(distance, part, ppm) else []
+        return [part] if part.sum() > 3.0 * widest ** 2 and _is_stripe(distance, part, ppm, bold) else []
     core = grow(distance > limit / 2, limit / 2 + 1) & part
     _drop_meeting_points(core, part, distance, ppm)
     result = []
     # without the thin crust around the area
-    for box, piece, area in parts_of(opened(part & ~core, 0.35 * ppm), margin=3):
+    rest = part & ~core
+    for box, piece, area in parts_of(opened(rest, 0.35 * ppm) | rest & ~grow(core, 0.6 * ppm), margin=3):
         width = 4 * float(distance[box][piece].mean())
-        if area < 2.5 * width ** 2 or area / max(width, 1) < 3 * ppm or not _is_stripe(distance[box], piece, ppm, 1.4):
+        if area < 2.5 * width ** 2 or area / max(width, 1) < 3 * ppm or not _is_stripe(distance[box], piece, ppm, bold - 1.2):
             continue
-        # a corner of an area is wide where it starts
+        # a corner of an area is wide where it starts, but there can also be a long outline behind it
         contact = grow(core[box], 1.5) & piece
         count, _parts, stats = components(contact)
         # a short bridge between two parts of an area
         if count > 2 and area / max(width, 1) < 9 * ppm:
             continue
-        if len(stats) > 1 and stats[1:, cv2.CC_STAT_AREA].max() > 2.1 * width * 1.5:
+        widest_contact = stats[1:, cv2.CC_STAT_AREA].max() if count > 1 else 0
+        if widest_contact > 2.1 * width * 1.5 and area / max(width, 1) < 5 * widest_contact:
             continue
         whole = np.zeros(part.shape, dtype=bool)
         whole[box] = piece
@@ -159,11 +180,11 @@ def _drop_meeting_points(core: np.ndarray, part: np.ndarray, distance: np.ndarra
         return
     typical = float(np.median(distance[ridge]))
     for box, piece, area in parts_of(core):
-        if distance[box][piece].max() < 1.8 * typical and area < 0.25 * thin.sum():
+        if distance[box][piece].max() < 1.9 * typical and area < 0.25 * thin.sum():
             core[box] &= ~piece
 
 
-def _is_stripe(distance: np.ndarray, piece: np.ndarray, ppm: float, bold: float = 2.6) -> bool:
+def _is_stripe(distance: np.ndarray, piece: np.ndarray, ppm: float, bold: float) -> bool:
     """Lines which are wider than bold (mm) have the same width everywhere, otherwise it is an area which happens to be narrow."""
     ridge = piece & (distance >= cv2.dilate(distance, np.ones((3, 3), dtype=np.uint8)) - 1e-3)
     widths = 2 * distance[ridge] / ppm
@@ -203,7 +224,7 @@ def _overlap(fabric: Fabric) -> float:
 
     Both sides also get wider by the compensation for the fabric.
     """
-    return max(0.3, 0.9 - 1.5 * fabric.pull_compensation)
+    return max(0.1, 1.1 - 2.5 * fabric.pull_compensation)
 
 
 def _wide_line(fabric: Fabric) -> float:
