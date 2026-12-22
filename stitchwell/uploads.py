@@ -30,6 +30,7 @@ from lxml import etree
 from PIL import Image, ImageCms, ImageOps, features
 
 from .designs import Design, DesignError, load_design, readable_extensions
+from .digitize.picture import read_picture
 from .model import Hoop
 from .render import render_stitches
 
@@ -53,6 +54,8 @@ FILE_ID = re.compile(r"[0-9a-f]{32}\.[a-z0-9]{1,5}")
 MAX_PICTURE_PIXELS = 120_000_000
 # Pictures are never needed bigger than this
 PICTURE_SIZE = 2400
+# distance of Lab colors, more than the noise of a JPEG file
+SAME_COLOR = 12.0
 THUMBNAIL_SIZE = 512
 MAX_DESIGN_BYTES = 30_000_000
 MAX_SVG_BYTES = 30_000_000
@@ -100,6 +103,15 @@ class File:
     colors: List[str] = field(default_factory=list)
     stitches: int = 0
     note: str = ""
+    # of a picture: "photo", "drawing" (on paper) or "flat" (clip art and logos)
+    kind: str = ""
+    # The part of a picture without its empty margin: left, top, right, bottom (0...1).  Only the converter knows it exactly.
+    content: List[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])
+
+    @property
+    def is_complete(self) -> bool:
+        """The first version of the app didn't look at the kind of a picture."""
+        return bool(self.kind) or self.type == "design"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -145,7 +157,7 @@ class Uploads:
         file_id = f"{hashlib.sha256(content).hexdigest()[:32]}.{kind}"
         path = self.directory / file_id
         known = self._read_info(file_id)
-        if known is not None and path.is_file():
+        if known is not None and path.is_file() and known.is_complete:
             # Used again: it isn't old any more
             os.utime(path)
             file = replace(known, name=title, note=note or known.note)
@@ -170,14 +182,16 @@ class Uploads:
     def _examine(path: Path, title: str) -> File:
         if path.suffix == ".svg":
             width, height = _svg_size(path)
-            return File(path.name, title, "picture", round(width), round(height))
+            kind, content = _look_at(str(path))
+            return File(path.name, title, "picture", round(width), round(height), kind=kind, content=content)
         if path.suffix[1:] in PICTURE_FORMATS.values():
             with _open_picture(path) as image:
                 turned = image.getexif().get(0x0112, 1) >= 5
                 width, height = image.size[::-1] if turned else image.size
-            # finds out whether it is damaged, and it is needed soon anyway
-            prepared_picture(str(path))
-            return File(path.name, title, "picture", width, height)
+            # it is needed soon anyway
+            prepared = prepared_picture(str(path))
+            kind, content = _look_at(prepared)
+            return File(path.name, title, "picture", width, height, kind=kind, content=content)
         design = load_design(str(path))
         return File(path.name, title, "design", round(design.width, 1), round(design.height, 1), design.colors, design.stitches,
                     _color_note(design, path))
@@ -193,8 +207,8 @@ class Uploads:
     def info(self, file_id: str) -> File:
         path = self.path(file_id)
         file = self._read_info(file_id)
-        if file is None:
-            file = self._examine(path, "Picture" if path.suffix[1:] in PICTURE_EXTENSIONS else "Design")
+        if file is None or not file.is_complete:
+            file = self._examine(path, file.name if file else "Picture" if path.suffix[1:] in PICTURE_EXTENSIONS else "Design")
             self._write_info(file)
         return file
 
@@ -464,16 +478,21 @@ def _open_picture(path: Path) -> Image.Image:
 
 
 def prepared_picture(path: str) -> str:
-    """The picture in a form everything understands: upright, sRGB with 8 bits, not too big, PNG or JPEG.  SVG files stay as they are."""
+    """The picture in a form everything understands: upright, sRGB with 8 bits, not too big, PNG or JPEG.  SVG files stay as they are.
+
+    A picture which is like that already is used itself, because writing it once more would change its pixels."""
     source = Path(path)
     if source.suffix.lower() in (".svg", ".svgz"):
         return path
-    for ending in ("picture.jpg", "picture.png"):
+    for ending in ("ready.jpg", "ready.png"):
         if _cache_path(source, ending).is_file():
             return str(_cache_path(source, ending))
     with _open_picture(source) as image:
         try:
-            lossy = image.format in ("JPEG", "MPO", "HEIF", "AVIF", "WEBP")
+            if _is_ready(image):
+                return path
+            # what gets smaller has new pixels anyway, everything else has to keep them
+            as_jpeg = image.format in ("JPEG", "MPO", "HEIF", "AVIF", "WEBP") and max(image.size) > PICTURE_SIZE
             if image.format in ("JPEG", "MPO"):
                 # much faster for photos of a camera
                 image.draft("RGB", (PICTURE_SIZE, PICTURE_SIZE))
@@ -482,10 +501,49 @@ def prepared_picture(path: str) -> str:
             raise
         except Exception as error:
             raise UploadError("This picture is damaged.") from error
-    as_jpeg = lossy and picture.mode == "RGB"
-    target = _cache_path(source, "picture.jpg" if as_jpeg else "picture.png")
+    as_jpeg = as_jpeg and picture.mode == "RGB"
+    target = _cache_path(source, "ready.jpg" if as_jpeg else "ready.png")
     write_atomically(target, _encoded(picture, "JPEG" if as_jpeg else "PNG"))
     return str(target)
+
+
+def _is_ready(image: Image.Image) -> bool:
+    return (image.format in ("JPEG", "PNG") and image.mode == "RGB" and max(image.size) <= PICTURE_SIZE
+            and image.getexif().get(0x0112, 1) == 1 and _is_srgb(image.info.get("icc_profile")))
+
+
+def _is_srgb(profile: Optional[bytes]) -> bool:
+    if not profile:
+        return True
+    try:
+        return "srgb" in ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(BytesIO(profile))).lower()
+    except (ImageCms.PyCMSError, OSError):
+        return False
+
+
+def _look_at(path: str) -> Tuple[str, List[float]]:
+    """The kind of the picture and where it isn't empty, see File."""
+    whole = [0.0, 0.0, 1.0, 1.0]
+    try:
+        picture = read_picture(path, 100.0, None)
+    except Exception as error:
+        if path.endswith(".svg"):
+            # it was read before, so there is something in it which can't be drawn
+            return "flat", whole
+        raise UploadError("This picture is damaged.") from error
+    visible = picture.opaque
+    if visible is None:
+        edge = np.concatenate([picture.lab[0], picture.lab[-1], picture.lab[:, 0], picture.lab[:, -1]])
+        margin = np.median(edge, axis=0)
+        if picture.kind != "flat" or (np.linalg.norm(edge - margin, axis=1) < SAME_COLOR).mean() < 0.98:
+            return picture.kind, whole
+        visible = np.linalg.norm(picture.lab - margin, axis=2) > SAME_COLOR
+    rows, columns = (np.flatnonzero(visible.any(axis=axis)) for axis in (1, 0))
+    if not len(rows):
+        return picture.kind, whole
+    height, width = visible.shape
+    box = columns[0] / width, rows[0] / height, (columns[-1] + 1) / width, (rows[-1] + 1) / height
+    return picture.kind, [round(float(value), 4) for value in box]
 
 
 def _upright_srgb(image: Image.Image) -> Image.Image:
@@ -522,7 +580,7 @@ def _upright_srgb(image: Image.Image) -> Image.Image:
 
 def _encoded(image: Image.Image, image_format: str) -> bytes:
     file = BytesIO()
-    options: Dict[str, Any] = {"quality": 94, "subsampling": 0} if image_format == "JPEG" else {"compress_level": 3}
+    options: Dict[str, Any] = {"quality": 97, "subsampling": 0} if image_format == "JPEG" else {"compress_level": 3}
     image.save(file, image_format, **options)
     return file.getvalue()
 

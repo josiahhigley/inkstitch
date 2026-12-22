@@ -33,6 +33,7 @@ export function newItem(type, values = {}) {
   return {type, id: newId(), name: '', file: '', x: 0, y: 0, rotation: 0, mirrored: false, width: 0, hidden: false, colors: {}, settings: {}, ...values};
 }
 
+// The style is always saved: the page starts photos in another one, see setUpPictures
 export const pictureSettings = (item) => ({style: 'filled', color_count: 6, background: 'auto', detail: 0.5, crop: null, border: false, angles: {}, ...item.settings});
 export const textSettings = (item) => ({text: '', font: '', height: 20, letter_spacing: 0, line_spacing: 1, align: 'center', curve: 'straight', curve_amount: 0.5, monogram: 'none', frame: 'none', ...item.settings});
 export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
@@ -314,11 +315,29 @@ export class Editor extends Session {
     return this.change(label, (project) => project.items.filter((item) => ids.has(item.id)).forEach(change), options);
   }
 
-  addItems(items, label) {
+  addItems(items, label, options = {}) {
     return this.change(label, (project) => {
       if (!project.items.length && project.name === 'Untitled') project.name = projectName(items[0]);
       project.items.push(...items);
-    }, {select: items.map((item) => item.id)});
+    }, {...options, select: items.map((item) => item.id)});
+  }
+
+  // The settings of a new picture are not finished yet: they are saved, but there is nothing to undo and nobody needs its stitches
+  keep(id, values) {
+    const next = copy(this.project);
+    Object.assign(next.items.find((item) => item.id === id), values);
+    this.show(next, 'no');
+  }
+
+  // Somebody has changed her mind about something which was added by the last step
+  takeBack(id) {
+    const {project: before} = this.past[this.past.length - 1];
+    const next = copy(this.project);
+    const [gone] = next.items.splice(next.items.findIndex((item) => item.id === id), 1);
+    const nothingLeft = next.items.length === before.items.length;
+    if (nothingLeft) this.past.pop();
+    else if (next.name === projectName(gone)) next.name = projectName(next.items[0]);
+    this.show(nothingLeft ? before : next, 'no');
   }
 
   editText(id, values) {

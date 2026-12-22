@@ -17,8 +17,8 @@ from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name, machine_threads
 from .service import Result, blocks_to_json
+from .units import MM_PER_INCH, duration, in_unit
 
-MM_PER_INCH = 25.4
 METERS_PER_YARD = 0.9144
 # There is room for the threads next to a picture which isn't wider than this
 NARROW_MM = 134
@@ -71,11 +71,11 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .wide .fabric { grid-template-columns: auto 1fr auto 1fr; }
 .fabric dt { color: #57534c; } .fabric dd { margin: 0; }
 .foot { display: flex; align-items: center; gap: 4mm; margin-top: 3mm; color: #57534c; font-size: 8pt; }
-.ruler { width: 50mm; height: 2.2mm; border: 0.2mm solid #1f1d1a; border-top: 0; flex: none; }
+.ruler { height: 2.2mm; border: 0.2mm solid #1f1d1a; border-top: 0; flex: none; }
 """
 
 
-def color_sheet(result: Result) -> str:
+def color_sheet(result: Result, unit: str = "in") -> str:
     project, stats = result.stitched.project, result.stats
     fabric = get_fabric(project.fabric)
     blocks = blocks_to_json(result.blocks)
@@ -83,20 +83,23 @@ def color_sheet(result: Result) -> str:
     wide = stats.width + 2 * PICTURE_MARGIN_MM > NARROW_MM
     layout = ("wide" if wide else "") + (" compact" if rows > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
-    threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks, result.hints))}</ol>"
-    recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats)}</dl>"
+    threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks, result.hints, unit))}</ol>"
+    recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats, unit)}</dl>"
     left, side = ("", threads + recipe) if wide or rows <= MAX_ROWS_AND_RECIPE else (recipe, threads)
     turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
     changes = f"{stats.thread_changes} thread change{'' if stats.thread_changes == 1 else 's'}"
+    digits = 0 if unit == "mm" else 2
+    size = in_unit(f"{stats.width:.{digits}f} × {stats.height:.{digits}f} mm", unit)
+    ruler, length = ("50mm", "5 cm") if unit == "mm" else ("2in", "2 in")
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title><style>{STYLE}</style></head>
 <body><div class="sheet {layout}">
 <header class="head"><div><h1>{title}</h1><p>On the machine: {escape(file_name(project.name))}</p></div>
-<p class="facts">{_size(stats.width, stats.height)}<br>{stats.stitches:,} stitches, {changes}<br>
-about {_duration(stats.minutes)}, {escape(project.hoop.name)} hoop{turned}</p>
+<p class="facts">{size}<br>{stats.stitches:,} stitches, {changes}<br>
+about {duration(stats.minutes)}, {escape(project.hoop.name)} hoop{turned}</p>
 </header>
 <div class="main"><div class="left">{_picture(result)}{left}</div><div class="side">{side}</div></div>
-<footer class="foot"><span class="ruler"></span><span>This line is 5 cm (2 in) long if the page is printed in real size (100%).
+<footer class="foot"><span class="ruler" style="width:{ruler}"></span><span>This line is {length} long if the page is printed in real size (100%).
 Then you can cut out the picture and use it to find the right place: the marks show the middle.</span></footer>
 </div></body></html>"""
 
@@ -111,13 +114,13 @@ def _picture(result: Result) -> str:
             f'<img alt="" src="data:image/png;base64,{b64encode(image).decode()}">{marks}</div>')
 
 
-def _threads(blocks: List[Dict[str, Any]], hints: List[str]) -> List[str]:
+def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[str]:
     numbers = {thread.name: thread.number for thread in machine_threads()}
     rows = []
     previous: Dict[str, Any] = {}
     for index, (block, hint) in enumerate(zip(blocks, hints)):
         name = block["machine_name"]
-        detail = f"{block['stitches']:,}<span> stitches, {_yards(block['thread_length'])}</span>"
+        detail = f"{block['stitches']:,}<span> stitches, {_thread_length(block['thread_length'], unit)}</span>"
         if previous.get("stop"):
             detail = "<span>Same thread. </span>" + detail
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
@@ -127,43 +130,31 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str]) -> List[str]:
     return rows
 
 
-def _recipe(fabric: Fabric, stats: Stats) -> str:
-    rows = [("Stabilizer", stats.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", fabric.hooping),
-            ("Position", _position(stats.offset)), ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
+def _recipe(fabric: Fabric, stats: Stats, unit: str) -> str:
+    rows = [("Stabilizer", stats.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", in_unit(fabric.hooping, unit)),
+            ("Position", _position(stats.offset, unit)), ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
     return "".join(f"<dt>{name}</dt><dd>{escape(text)}</dd>" for name, text in rows if text)
 
 
-def _position(offset: Optional[List[float]]) -> str:
+def _position(offset: Optional[List[float]], unit: str) -> str:
     """The same words as in positionText in send.js"""
     if offset is None:
         return ("It starts in the middle, and there is no room to move it. "
                 "Hoop the fabric so that the middle of the design is in the middle of the hoop.")
-    moves = [f"{whole_mm(value)} mm ({abs(value) / MM_PER_INCH:.1f} in) {words[value > 0]}"
+    moves = [f"{whole_mm(value) if unit == 'mm' else f'{abs(value) / MM_PER_INCH:.1f}'} {unit} {words[value > 0]}"
              for value, words in ((offset[1], ("up", "down")), (offset[0], ("left", "right"))) if value]
     return f"It starts in the middle. Move it {' and '.join(moves)} with the arrows on the screen of the machine." if moves else ""
 
 
-def _yards(meters: float) -> str:
-    yards = max(meters / METERS_PER_YARD, 0.1)
-    return f"{yards:.1f} yd" if yards < 10 else f"{yards:.0f} yd"
+def _thread_length(meters: float, unit: str) -> str:
+    length = max(meters if unit == "mm" else meters / METERS_PER_YARD, 0.1)
+    return f"{length:.{1 if length < 10 else 0}f} {'m' if unit == 'mm' else 'yd'}"
 
 
 def _bobbin(bobbins: float) -> str:
     if bobbins > 0.9:
         return f"{bobbins:.1f} full ones"
     return "less than 10% of a full one" if bobbins < 0.1 else f"about {round(bobbins * 20) * 5}% of a full one"
-
-
-def _size(width: float, height: float) -> str:
-    return f"{width:.0f} × {height:.0f} mm ({width / MM_PER_INCH:.1f} × {height / MM_PER_INCH:.1f} in)"
-
-
-def _duration(minutes: int) -> str:
-    """Rounded like in the app"""
-    if minutes < 60:
-        return f"{minutes} minute{'' if minutes == 1 else 's'}"
-    hours, rest = divmod(round(minutes / 5) * 5, 60)
-    return f"{hours} hour{'' if hours == 1 else 's'}" + (f" {rest} minutes" if rest else "")
 
 
 def _lower(name: str) -> str:

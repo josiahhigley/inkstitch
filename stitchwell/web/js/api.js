@@ -39,6 +39,7 @@ async function call(method, path, {body, signal, keepalive, as = 'json'} = {}) {
     throw new ApiError(message || 'That did not work. Please try again.', response.status);
   }
   if (as === 'text') return response.text();
+  if (as === 'blob') return response.blob();
   return response.status === 204 ? {} : response.json();
 }
 
@@ -53,7 +54,9 @@ export const api = {
     for (const file of files) form.append('file', file, file.name || 'Picture.png');
     return call('POST', '/api/files', {body: form});
   },
+  file: (id) => call('GET', `/api/files/${part(id)}`),
   stitch: (project, signal) => call('POST', '/api/stitch', {body: project, signal}),
+  stylePicture: (project, signal) => call('POST', '/api/style-picture', {body: project, signal, as: 'blob'}),
   fonts: () => call('GET', '/api/fonts'),
   projects: () => call('GET', '/api/projects'),
   deletedProjects: () => call('GET', '/api/projects?trash=1'),
@@ -69,7 +72,7 @@ export const api = {
   exportDesign: (body) => call('POST', '/api/export', {body}),
   reveal: () => call('POST', '/api/reveal', {body: {}}),
   share: () => call('POST', '/api/share', {body: {}}),
-  sheet: (project) => call('POST', '/api/sheet', {body: project, as: 'text'}),
+  sheet: (project, unit) => call('POST', `/api/sheet?unit=${unit}`, {body: project, as: 'text'}),
 
   thumbnailUrl: (file) => withToken(`/api/files/${part(file)}/thumbnail`),
   pictureUrl: (file) => withToken(`/api/files/${part(file)}/picture`),

@@ -6,6 +6,7 @@
 // The hoop on the screen: moving around in it, and moving, resizing and turning what is in it.
 
 import {api} from './api.js';
+import {fileOf, placeOf, WHOLE} from './pictures.js';
 import {createRenderer, HOOP_EDGE} from './renderer.js';
 import {turnItem} from './session.js';
 import {calm, clamp, inUnit, isLight, isMac, round} from './util.js';
@@ -980,26 +981,28 @@ export class Stage {
   paintPicture(item, alpha = 1) {
     const {pen, view} = this;
     const box = this.session.scene.box(item);
-    let [width, height] = [box.width * view.zoom, box.height * view.zoom];
+    const size = [box.width * view.zoom, box.height * view.zoom];
     const picture = item.file && this.picture(item.file, item.type);
-    if (!picture?.complete || !picture.naturalWidth) return [width, height];
-    const [left, top, right, bottom] = item.settings?.crop || [0, 0, 1, 1];
-    const [w, h] = [picture.naturalWidth, picture.naturalHeight];
-    let {center} = box;
-    if (item.type === 'picture' && item.width) {
-      // the stitches may cover less than the whole picture
-      center = [item.x, item.y];
-      width = item.width * view.zoom;
-      height = width * (bottom - top) * h / ((right - left) * w);
-    }
+    if (!picture?.complete || !picture.naturalWidth) return size;
+    const [left, top, right, bottom] = item.settings?.crop || WHOLE;
+    const file = item.type === 'picture' && fileOf(item.file);
+    // browsers can only guess the size of some SVG files
+    const [w, h] = file ? [file.width, file.height] : [picture.naturalWidth, picture.naturalHeight];
+    const {part, center, width} = file ? placeOf(item, file, box) : {part: WHOLE, center: box.center, width: box.width};
+    const scale = width * view.zoom / ((part[2] - part[0]) * w);
     pen.save();
     pen.translate(...this.toScreen(center));
     pen.rotate(box.angle);
     pen.globalAlpha = alpha;
     if (item.mirrored) pen.scale(-1, 1);
-    pen.drawImage(picture, left * w, top * h, (right - left) * w, (bottom - top) * h, -width / 2, -height / 2, width, height);
+    const at = (x, y) => [(x - (part[0] + part[2]) / 2) * w * scale, (y - (part[1] + part[3]) / 2) * h * scale];
+    // for the same reason a part of an SVG can only be drawn by covering the rest
+    pen.beginPath();
+    pen.rect(...at(left, top), (right - left) * w * scale, (bottom - top) * h * scale);
+    pen.clip();
+    pen.drawImage(picture, ...at(0, 0), w * scale, h * scale);
     pen.restore();
-    return [width, height];
+    return size;
   }
 
   picture(file, type) {

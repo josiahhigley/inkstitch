@@ -15,7 +15,7 @@ import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {openSend} from './send.js';
 import {itemName, pictureSettings} from './session.js';
-import {app, fabricOf, setSetting, stabilizerOf, unit} from './state.js';
+import {app, fabricOf, said, setSetting, stabilizerOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, isThread, stiffness, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
@@ -49,7 +49,7 @@ export function Panel() {
 function FabricSection() {
   const {project} = app.editor;
   const fabric = fabricOf(project);
-  const facts = [['layers', 'Stabilizer', stabilizerOf(app.editor)], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', fabric.tip || fabric.hooping]];
+  const facts = [['layers', 'Stabilizer', stabilizerOf(app.editor)], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', said(fabric.tip || fabric.hooping)]];
   return h('section', {class: 'panel-section', 'aria-label': 'Fabric'},
     h('h2', null, 'Fabric'),
     h('button', {type: 'button', class: 'fabric-now', 'aria-haspopup': 'dialog', onClick: (event) => openPopover({
@@ -80,7 +80,7 @@ function FabricChooser() {
       type: 'color', value: project.fabric_color, 'aria-label': 'Any color', onInput: (event) => editor.change('Change fabric color', (next) => { next.fabric_color = event.target.value; }, {series: 'fabric color', when: 'no'}),
       onChange: remember,
     }))),
-    h('p', {class: 'hint fabric-tip'}, icon('hoop', 18), fabricOf(project).tip || fabricOf(project).hooping),
+    h('p', {class: 'hint fabric-tip'}, icon('hoop', 18), said(fabricOf(project).tip || fabricOf(project).hooping)),
   ];
 }
 
@@ -112,6 +112,11 @@ function isSensible({width, height}, factor) {
   return factor * longest >= Math.min(SMALLEST, longest) && factor * longest <= Math.max(2 * hoop.width, 2 * hoop.height, longest);
 }
 
+// The stitches are up to half a millimeter wider or narrower than asked for.  A 4 which turns into 4.01 looks like a mistake.
+let typed = null;
+const typedKey = () => JSON.stringify(app.editor.targets.map(({id, width, rotation, settings}) => [id, width, rotation, settings]));
+const shownSize = (size, side) => (typed?.side === side && Math.abs(typed.wanted - size[side]) < 0.5 && typed.key === typedKey() ? typed.wanted : size[side]);
+
 // side: 'width' or 'height', wanted: what was typed, in mm
 function resizeTo(side, wanted) {
   const {editor} = app;
@@ -120,6 +125,7 @@ function resizeTo(side, wanted) {
   if (isSensible(size, wanted / size[side])) {
     dismiss('size');
     resizeBy(wanted / size[side]);
+    typed = {side, wanted, key: typedKey()};
     return;
   }
   // it is easy to forget which unit is chosen
@@ -143,7 +149,7 @@ function SizeSection() {
   const heading = editor.selected.length === 1 ? `Size of “${itemName(editor.selected[0])}”` : editor.selected.length ? `Size of ${editor.selected.length} items` : 'Size';
   const size = editor.scene.size(items);
   const single = items.length === 1 ? items[0] : null;
-  const field = (label, side, value = size[side]) => Field({
+  const field = (label, side, value = shownSize(size, side)) => Field({
     label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal',
     onCommit: (text) => { const wanted = parseLength(text, shown); if (wanted) resizeTo(side, wanted); },
     onStep: (step) => {
@@ -360,8 +366,8 @@ export function CheckList(checks, onFix = null) {
   const {editor} = app;
   return h('ul', {class: 'checks'}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
-    h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, check.title), check.detail && h('p', null, check.detail),
-      check.fix && Button({label: check.fix.label, small: true, onClick: () => { editor.fix(check); onFix?.(); }})))));
+    h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, said(check.title)), check.detail && h('p', null, said(check.detail)),
+      check.fix && Button({label: said(check.fix.label), small: true, onClick: () => { editor.fix(check); onFix?.(); }})))));
 }
 
 function CheckSection() {

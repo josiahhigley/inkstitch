@@ -4,7 +4,7 @@
 // Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
 import {api} from './api.js';
-import {debounce} from './util.js';
+import {debounce, inUnits} from './util.js';
 
 // What the page knows.  update() draws the page again with the next frame.
 export const app = {
@@ -40,6 +40,8 @@ export function setSetting(name, value) {
 }
 
 export const unit = () => (app.settings.unit === 'mm' ? 'mm' : 'in');
+// A sentence of the server with its lengths in the unit which is chosen
+export const said = (text) => inUnits(text, unit());
 export const fabricOf = (project) => app.info.fabrics.find((fabric) => fabric.id === project.fabric) || app.info.fabrics[0];
 // What has to be below the fabric.  Many stitches need more of it than usual, but the stitches may still be those for another fabric.
 export function stabilizerOf({project, preview, scene}) {

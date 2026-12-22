@@ -17,7 +17,7 @@ import {Stage} from './stage.js';
 import {chooseFiles, StartScreen} from './start.js';
 import {app, setSetting, unit} from './state.js';
 import {Button, closeDialog, closePopover, DialogHost, openDialog, openMenu, placePopover, PopoverHost, SewingLine, ToastHost} from './ui.js';
-import {isMac} from './util.js';
+import {isMac, MM_PER_INCH} from './util.js';
 
 const root = document.getElementById('app');
 
@@ -126,7 +126,7 @@ function shortcuts() {
   const command = isMac ? '⌘' : 'Ctrl';
   const groups = [
     ['Tools', [['Select and move', 'V'], ['Move around', 'H'], ['Move around for a moment', 'Space'], ['Add a name', 'T'], ['Show this list', '?']]],
-    ['Items', [['Move by 1 mm, 10 mm', '← ↑ ↓ →, with Shift'], ['Duplicate', `${command} D`], ['Duplicate while dragging', isMac ? 'Option' : 'Alt'], ['Delete', 'Delete'], ['Select everything', `${command} A`], ['Undo, redo', `${command} Z, Shift ${command} Z`]]],
+    ['Items', [[unit() === 'mm' ? 'Move by 1 mm, 10 mm' : 'Move by 0.05 in, 0.5 in', '← ↑ ↓ →, with Shift'], ['Duplicate', `${command} D`], ['Duplicate while dragging', isMac ? 'Option' : 'Alt'], ['Delete', 'Delete'], ['Select everything', `${command} A`], ['Undo, redo', `${command} Z, Shift ${command} Z`]]],
     ['View', [['Pan in every direction', 'Two fingers'], ['Zoom at the pointer', `Pinch, or ${command} and scroll`], ['Whole hoop', `${command} 0`], ['Real size', `${command} 1`], ['Zoom in, out', `${command} +, ${command} −`]]],
   ];
   openDialog({label: 'Keyboard and trackpad', class: 'shortcuts', content: () => [
@@ -196,7 +196,8 @@ window.addEventListener('keydown', (event) => {
   if (arrow) {
     if (isRange(event.target) || event.target.closest?.('[role="radiogroup"]')) return;
     const step = event.shiftKey ? 10 : 1;
-    if (editor.selection.size) editor.nudge(arrow[0] * step, arrow[1] * step);
+    const length = unit() === 'mm' ? step : 0.05 * MM_PER_INCH * step;
+    if (editor.selection.size) editor.nudge(arrow[0] * length, arrow[1] * length);
     else stage.pan(arrow[0] * step * 24, arrow[1] * step * 24);
     event.preventDefault();
   } else if (key === 'Delete' || key === 'Backspace') {

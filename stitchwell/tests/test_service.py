@@ -6,9 +6,12 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from io import BytesIO
 from threading import enumerate as enumerate_threads
 from typing import Any, Callable, Dict, List
 from unittest.mock import patch
+
+from PIL import Image
 
 from lib.utils.threading import ExitThread
 from stitchwell import service as service_module
@@ -134,6 +137,30 @@ class NewestRequestTest(ServiceTest):
         self.assertEqual(len({str(request.result(SLOW)["blocks"]) for request in requests}), 1)
         # and the same picture is converted only once
         self.assertEqual(len(self.digitizer.calls), 1)
+
+    def ask_for_style(self, project: Project, **options: Any) -> "Future[bytes]":
+        return self.threads.submit(self.service.style_picture, project, **options)
+
+    def test_picture_of_a_style(self) -> None:
+        picture = self.ask_for_style(self.project(settings={"style": "outline"}, colors={"#ed171f": "#ffffff"})).result(SLOW)
+        with Image.open(BytesIO(picture)) as image:
+            self.assertEqual(image.size, (240, 120))
+            self.assertEqual([image.convert("RGB").getpixel((x, 60)) for x in (60, 180)], [(255, 255, 255), (10, 85, 163)])
+        # choosing this style next takes no time
+        self.service.preview(self.project(settings={"style": "outline"}))
+        self.assertEqual(len(self.digitizer.calls), 1)
+
+    def test_pictures_of_styles_never_keep_somebody_waiting(self) -> None:
+        style = self.ask_for_style(self.project(settings={"style": "outline"}))
+        self.wait_for(lambda: self.digitizer.calls)
+        newer = self.ask(self.project(width=50))
+        self.assertIsInstance(style.exception(SLOW), ExitThread)
+        self.assertTrue(newer.result(SLOW)["blocks"])
+        self.assertEqual((len(self.digitizer.calls), self.digitizer.finished), (2, 1))
+        # and it ends without delay when the page doesn't want it any more
+        style = self.ask_for_style(self.project("tom"), is_gone=lambda: len(self.digitizer.calls) > 2)
+        self.assertIsInstance(style.exception(SLOW), ExitThread)
+        self.assertEqual((len(self.digitizer.calls), self.digitizer.finished), (3, 1))
 
     def test_progress(self) -> None:
         project = self.project()

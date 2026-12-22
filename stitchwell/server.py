@@ -308,6 +308,13 @@ def _add_stitches(app: Flask, server: Backend) -> None:
         server.picture_has_changed()
         return jsonify(preview)
 
+    @app.post("/api/style-picture")
+    def style_picture() -> Response:
+        project = read_project(_json())
+        if [item.type for item in project.items] != ["picture"]:
+            raise LibraryError("This is not possible.")
+        return Response(server.service.style_picture(project, _page_is_gone()), mimetype="image/png")
+
     @app.get("/api/progress/<project_id>")
     def progress(project_id: str) -> Response:
         return jsonify(server.service.progress(project_id))
@@ -386,7 +393,7 @@ def _add_machine(app: Flask, server: Backend) -> None:
         result = server.service.result(read_project(_json()))
         if not result.blocks:
             raise LibraryError("There is nothing to stitch yet.")
-        return Response(color_sheet(result), mimetype="text/html")
+        return Response(color_sheet(result, "mm" if request.args.get("unit") == "mm" else "in"), mimetype="text/html")
 
 
 def _last_file(server: Backend) -> Path:

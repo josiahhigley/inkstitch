@@ -16,6 +16,7 @@ The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES 
 | `engine.py` | project → stitches in the order with the fewest thread changes |
 | `machine.py` | thread colors, limits and files of the machine |
 | `checks.py` | the quick review: problems in plain words, with fixes; the stabilizer and the place on the machine |
+| `layers.py` | what lies on top of what, so fewer thread changes are needed |
 | `applique.py` | what has to be done with the fabric when the machine stops |
 | `render.py` | realistic pictures of stitches |
 | `progress.py` | what slow code tells the user meanwhile |
@@ -23,6 +24,7 @@ The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES 
 | `server.py` | HTTP on 127.0.0.1 |
 | `library.py` | saved projects, uploaded files, USB sticks, export |
 | `uploads.py`, `sheet.py` | checking uploaded pictures, designs and zip files; the page to print |
+| `units.py`, `miniature.py` | lengths in inches or mm; small pictures of a picture in every style |
 | `app.py` | the Mac window |
 | `web/` | the page: plain HTML, CSS and JavaScript modules, no build step, nothing is loaded from the internet |
 
@@ -55,13 +57,16 @@ Programs on the same computer can: they are able to read the token from the page
 ```
 File: {"id": "3f2a….jpg", "name": "Rex", "type": "picture" | "design",
        "width", "height": pixels of a picture or mm of a design, "colors": [...] (designs), "stitches" (designs),
-       "note": "" | "This file has no colors, so …"}          something the user should know, also about the choice from a zip file
+       "note": "" | "This file has no colors, so …",          something the user should know, also about the choice from a zip file
+       "kind": "photo" | "drawing" | "flat" | "",             what the converter takes a picture for, "" for designs
+       "content": [left, top, right, bottom]}                 0...1: a picture without its empty margin
 ```
 
 `GET /api/files/<id>` → File, for items of saved projects.
 
 `GET /api/files/<id>/thumbnail` → PNG (at most 512 px; stitches are drawn realistically).
-`GET /api/files/<id>/picture` → the original as something a browser can show (also for HEIC), upright and at most 2400 px.
+`GET /api/files/<id>/picture` → the original as something a browser can show (also for HEIC), upright and at most 2400 px. The converter
+reads the same file, so its pixels are the ones of the original as long as nothing has to be made smaller.
 SVG files stay SVG for both, without scripts.
 
 `POST /api/stitch` with a project (`model.Project`) → `service.Service.preview`:
@@ -80,12 +85,20 @@ SVG files stay SVG for both, without scripts.
                                                                 middle; [0, 0] if it is there, null if there is no room for it
  "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
              "fix": null | {"label", "changes": [{"item": id | null, "key": "width" | "settings.height", "value"}]}}],
+ "verdict": null | {"grade", "advice", "slow": bool},          for a project with only one picture: the grade of the converter together with
+                                                               what the stitches tell, and only the most important advice
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
 ```
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.
+
+All sentences have their lengths in mm, always written as "13 mm" or "60 × 80 mm". Whoever shows them changes that to the unit the user has
+chosen (at first inches): the page with `said()` in `state.js`, the sheet with `units.in_unit`. A test looks for sentences where that fails.
+
+A new picture starts with the style "sketch" if it is a photo and "filled" if not (`setUpPictures` in `flow.js`). It is a part of the saved
+project before its settings are chosen. The style is always saved: without one it is "filled", as in projects of the first version.
 
 An item with an impossible size (see `min_size` and `max_size`, for text it is the height of its capital letters) only has an error in
 `items`. The other items are stitched, and the project can be saved.
@@ -94,6 +107,10 @@ A newer request for the same project cancels the older one, which gets status 40
 a picture, goes on.  While an item is dragged the page moves its runs itself and asks for new stitches when it is dropped.
 When the page gives up a request (`AbortController`) and no other one needs the same work within two seconds, the work ends.
 After 40 seconds without a result the answer is 409, too, because WebKit gives up after 60: ask again, the work goes on meanwhile.
+
+`POST /api/style-picture` with a project which has only one picture → PNG of the shapes in thread colors (at most 240 px), without stitches.
+It ends with 409 as soon as the stitches of the same project are wanted or the page goes away, so the page can ask for the pictures of all
+styles after the preview.
 
 `GET /api/progress/<project id>` → `{"running": bool, "text": "Finding the colors and shapes of “Rex”", "fraction": 0...1, "seconds"}` while
 `/api/stitch` is busy.  Converting a picture takes 2 to 20 seconds, on an old Mac up to 40: ask every half second and show the text.
@@ -114,7 +131,7 @@ PUT → `{"id", "changed"}`.  A project with things only a newer version knows i
 which can't be stitched are refused.  What only fits into the hoop sideways is turned, and `note` says so.  If the stick is
 gone before it was ejected the answer is an error: nobody knows whether the file on it is complete.
 `POST /api/reveal` shows the last exported file in the Finder, `POST /api/share` opens the share menu (AirDrop).
-`POST /api/sheet` with a project → HTML page to print: picture in real size, threads in order, stabilizer, needle.
+`POST /api/sheet?unit=in` (or `mm`) with a project → HTML page to print: picture in real size, threads in order, stabilizer, needle.
 
 ## Working on it
 

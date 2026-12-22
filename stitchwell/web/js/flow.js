@@ -6,10 +6,12 @@
 // The way through the app: opening files, projects, setting up a picture, going back
 
 import {api} from './api.js';
+import {fileOf, motifOf, rememberFiles} from './pictures.js';
 import {copyName, Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
-import {app, say, setSetting} from './state.js';
+import {app, said, say, setSetting} from './state.js';
+import {StylePictures} from './styles.js';
 import {ask, closeDialog, closePopover, dismissProblems, toast} from './ui.js';
-import {copy, newId, plural, round} from './util.js';
+import {clamp, copy, newId, plural, round} from './util.js';
 
 // ------------------------------------------------------------------------------------------------------- projects
 
@@ -95,8 +97,7 @@ export async function goHome() {
 
 function showStart() {
   if (app.player.active) app.player.close();
-  if (app.setup) app.setup.session.close();
-  app.setup = null;
+  if (app.setup) closeSetup();
   app.editor = null;
   app.screen = 'start';
   setSetting('last_project', null);
@@ -168,7 +169,7 @@ export async function openFiles(files, at = null) {
   try {
     const result = await api.upload(files);
     for (const {name, error} of result.errors || []) toast(`${name}: ${error}`, {kind: 'problem', seconds: 10});
-    for (const {note} of result.files) if (note) toast(note, {seconds: 10});
+    for (const {note} of result.files) if (note) toast(said(note), {seconds: 10});
     useFiles(result.files, at);
   } catch (error) {
     toast(error.message, {kind: 'problem', seconds: 10});
@@ -179,6 +180,7 @@ export async function openFiles(files, at = null) {
 
 // Files the server knows already.  The Mac app calls this for files which were opened in the Finder.
 export function useFiles(files, at = null) {
+  rememberFiles(files);
   const designs = files.filter((file) => file.type === 'design');
   const pictures = files.filter((file) => file.type === 'picture');
   if (designs.length) addDesigns(designs, at);
@@ -224,20 +226,23 @@ function arrange(items, files, hoop) {
 // ------------------------------------------------------------------------------------------------ setting up a picture
 
 function setUp(item, options) {
-  const base = app.editor?.project || newProject(app.settings.defaults);
-  const project = {...copy(base), id: `setup-${newId()}`, items: [{...copy(item), x: 0, y: 0}]};
-  const session = new Session(project, () => {
+  const {editor} = app;
+  const project = {...copy(editor.project), id: `setup-${newId()}`, items: [{...copy(item), x: 0, y: 0}]};
+  const session = new Session(project, (kind) => {
+    if (kind === 'preview') fitNewPicture();
+    app.setup?.styles.follow();
     app.stage.draw();
     app.update();
   });
   closePopover(false);
   closeDialog();
   if (app.player.active) app.player.close();
-  app.setup = {session, id: item.id, original: item, view: 'stitches', cropping: false, queue: [], ...options};
+  app.setup = {session, styles: new StylePictures(session), id: item.id, view: 'stitches', cropping: false, queue: [], ...options};
   app.screen = 'setup';
   app.stage.attach(session);
-  if (options.file) session.scene.hints.set(item.id, {width: options.file.width, height: options.file.height});
-  const known = app.editor?.scene.known.get(item.id);
+  const file = fileOf(item.file);
+  if (file) session.scene.hints.set(item.id, motifOf(file, pictureSettings(item)));
+  const known = editor.scene.known.get(item.id);
   if (known) {
     // start with the stitches which are in the hoop
     session.scene.known.set(item.id, known);
@@ -247,63 +252,114 @@ function setUp(item, options) {
   app.update();
 }
 
+function closeSetup(options) {
+  const {session, styles} = app.setup;
+  styles.stop();
+  session.close(options);
+  app.setup = null;
+}
+
+// About 4 inches wide, and not higher than what looks good in the hoop
+const roomFor = ({width, height}, hoop) => round(Math.min(100, hoop.width * 0.85, hoop.height * 0.8 * width / height), 1);
+
+// Something which was dropped near the edge must not stick out of the hoop
+function inside({x, y}, {width, height}, hoop) {
+  const [across, down] = [hoop.width - width, hoop.height - height].map((room) => Math.max(0, room / 2 - 1));
+  return {x: round(clamp(x, -across, across), 1), y: round(clamp(y, -down, down), 1)};
+}
+
+// New pictures are in the project and saved before their settings are chosen, so none is lost when the app is closed
 function setUpPictures(files, at) {
-  const [file, ...queue] = files;
-  // about 4 inches wide, and not higher than what looks good in the hoop
-  const {hoop} = app.editor?.project || newProject(app.settings.defaults);
-  const width = round(Math.min(100, hoop.width * 0.85, hoop.height * 0.8 * file.width / file.height), 1);
-  setUp(newItem('picture', {name: file.name, file: file.id, width}), {file, queue, at, isNew: true});
+  const isFirst = !app.editor;
+  if (isFirst) startProject();
+  const {editor} = app;
+  const items = files.map((file) => {
+    const settings = {style: file.kind === 'photo' ? 'sketch' : 'filled'};
+    return newItem('picture', {name: file.name, file: file.id, settings, width: roomFor(motifOf(file, settings), editor.project.hoop)});
+  });
+  if (at) {
+    const [{width}, size] = [items[0], motifOf(files[0], items[0].settings)];
+    Object.assign(items[0], inside({x: at[0], y: at[1]}, {width, height: width * size.height / size.width}, editor.project.hoop));
+  }
+  editor.addItems(items, items.length > 1 ? 'Add pictures' : `Add “${itemName(items[0])}”`, {when: 'no'});
+  setUpNew(items.map((item) => item.id), isFirst);
+}
+
+// isFirst: the project was only started for these pictures
+function setUpNew([id, ...queue], isFirst) {
+  setUp(app.editor.item(id), {isNew: true, isFirst, queue});
+}
+
+// Nobody knows how much of a photo is left when its background is removed, so only the first stitches tell whether there is room for them
+function fitNewPicture() {
+  const {setup} = app;
+  if (!setup?.isNew || setup.fitted) return;
+  setup.fitted = true;
+  const [item] = setup.session.project.items;
+  const size = setup.session.preview.items[item.id];
+  const width = size?.height && round(item.width * roomFor(size, setup.session.project.hoop) / size.width, 1);
+  if (width && width < 0.95 * item.width) changePicture((picture) => { picture.width = width; });
 }
 
 export function adjustPicture(item) {
-  setUp(item, {file: null, isNew: false});
+  setUp(item, {isNew: false});
 }
 
 export function changePicture(change, options = {}) {
-  const {session} = app.setup;
+  const {session, isNew, id} = app.setup;
   const project = copy(session.project);
-  change(project.items[0], pictureSettings(project.items[0]));
+  const [picture] = project.items;
+  change(picture, pictureSettings(picture));
   session.setProject(project, options.when || 'now');
+  if (isNew) app.editor.keep(id, {settings: picture.settings, width: picture.width});
 }
 
-export function cancelSetup() {
-  const {setup} = app;
-  setup.session.close();
-  app.setup = null;
-  if (setup.queue.length) setUpPictures(setup.queue, setup.at);
-  else if (app.editor) showHoop();
-  else goHome();
+export async function cancelSetup() {
+  const {editor, setup} = app;
+  const {id, isNew, isFirst, queue} = setup;
+  if (isNew && isFirst && editor.project.items.length === 1) {
+    if (setup.leaving) return;
+    setup.leaving = true;
+    // The project was only made for this picture.  It goes to the trash with it, because she may have pressed the wrong button.
+    editor.close({giveUp: true});
+    await editor.saving;
+    await api.deleteProject(editor.project.id).catch(() => {});
+    showStart();
+    return;
+  }
+  closeSetup();
+  if (isNew) editor.takeBack(id);
+  if (queue.length) setUpNew(queue, isFirst);
+  else showHoopAgain();
+}
+
+function showHoopAgain() {
+  showHoop();
+  if (app.editor.project.items.length) app.editor.stitch();
 }
 
 export function finishSetup() {
-  const {setup} = app;
-  const [picture] = setup.session.project.items;
-  const {session} = setup;
-  const known = session.scene.known.get(setup.id);
-  if (!app.editor) startProject();
-  const {editor} = app;
+  const {editor, setup} = app;
+  const {session, id, isNew, isFirst, queue} = setup;
+  const [picture] = session.project.items;
+  const known = session.scene.known.get(id);
+  const hint = session.scene.hints.get(id);
   // The stitches may not be ready yet, then the hoop waits for them
   if (session.busy) editor.started = session.busy.since;
-  const hint = session.scene.hints.get(setup.id);
-  if (hint) editor.scene.hints.set(setup.id, hint);
-  session.close({needed: true});
-  for (const key of setup.session.converted) editor.converted.add(key);
-  if (setup.isNew) {
-    const [x, y] = setup.at || [0, 0];
-    if (known) editor.scene.known.set(setup.id, known);
-    editor.addItems([{...picture, x, y}], `Add “${itemName(picture)}”`);
-  } else {
-    if (known) editor.scene.known.set(setup.id, known);
-    editor.edit('Adjust picture', [picture], (item) => {
-      // colors which were chosen stay as far as they still exist
-      item.settings = picture.settings;
-      item.width = picture.width;
-    });
-  }
-  setup.isNew = false;
-  if (setup.queue.length) setUpPictures(setup.queue, null);
+  if (known) editor.scene.known.set(id, known);
+  if (hint) editor.scene.hints.set(id, hint);
+  for (const key of session.converted) editor.converted.add(key);
+  closeSetup({needed: true});
+  // colors which were chosen stay as far as they still exist
+  const {settings, width} = picture;
+  if (isNew) {
+    editor.keep(id, {settings, width});
+    const item = editor.item(id);
+    if (item.x || item.y) editor.keep(id, inside(item, editor.scene.size([item]), editor.project.hoop));
+  } else editor.edit('Adjust picture', [picture], (item) => Object.assign(item, {settings, width}));
+  if (queue.length) setUpNew(queue, isFirst);
   else {
-    showHoop();
+    showHoopAgain();
     say('Added to the hoop');
   }
 }

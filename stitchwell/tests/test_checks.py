@@ -4,18 +4,23 @@
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
 import hashlib
-from typing import Any, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Sequence
+from unittest.mock import patch
 
 import numpy as np
+from shapely.geometry import box
 
-from stitchwell.checks import NO_COLORS, TINY_MOVE_MM, stiffness
+from stitchwell import service as service_module
+from stitchwell.artwork import ArtShape, Artwork
+from stitchwell.checks import NO_COLORS, TINY_MOVE_MM, Check, Verdict, stiffness, verdict
 from stitchwell.fabrics import get_fabric
 from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
 
 from .appliques import circle, satin_circle, steps_bytes
-from .helpers import FolderTest, design_bytes
+from .helpers import FolderTest, design_bytes, picture_bytes
 
 
 def rows(width: float, height: float, spacing: float, layers: int = 1) -> MachineBlock:
@@ -322,6 +327,47 @@ class ChecksTest(FolderTest):
             [check] = self.checks(Item(type="picture", name="Rex", file="a.png"))
         self.assertIn("could not be turned into stitches", check["detail"])
         self.assertNotIn("broadcast", check["detail"])
+
+
+class VerdictTest(FolderTest):
+    """What the page says about a picture before it is used."""
+
+    def verdict(self, grade: str = "good", advice: str = "", others: Sequence[Item] = (), found: Sequence[str] = (),
+                **changes: Any) -> Optional[Verdict]:
+        item = Item(type="picture", file="rex.png", width=60)
+        shapes = [ArtShape("#ed171f", "M -30,-15 h 60 v 30 h -60 Z", "fill", box(-30, -15, 30, 15))]
+        (self.folder / "rex.png").write_bytes(picture_bytes())
+        with patch.object(service_module.digitize, "digitize", lambda *_: Artwork(60, 30, shapes, grade=grade, advice=advice)):
+            result = Service(str(self.folder)).result(Project(items=[item, *others]))
+        checks = [Check(name, "warning", f"About {name}", "Do this.") for name in found]
+        return verdict(result.stitched, replace(result.stats, **changes), checks)
+
+    def test_nothing_to_say(self) -> None:
+        self.assertEqual(self.verdict(), Verdict("good", ""))
+        self.assertEqual(self.verdict("fair", "Crop it."), Verdict("fair", "Crop it."))
+
+    def test_most_important_first(self) -> None:
+        worst: Dict[str, Any] = {"found": ["density"], "minutes": 105, "trims": 200}
+        self.assertEqual(self.verdict("poor", "Crop it.", **worst), Verdict("poor", "Crop it."))
+        self.assertEqual(self.verdict(**worst), Verdict("poor", "About density. Do this."))
+        slow = Verdict("fair", "About 1 hour 45 minutes at the machine.", slow=True)
+        self.assertEqual(self.verdict(minutes=105, trims=200), slow)
+        self.assertEqual(self.verdict("fair", "Crop it.", minutes=105), slow)
+        # an hour is normal for a big design, but it isn't more important than how it looks
+        self.assertEqual(self.verdict("fair", "Crop it.", minutes=70), Verdict("fair", "Crop it."))
+        many_trims = self.verdict(trims=200)
+        assert many_trims
+        self.assertEqual(many_trims.grade, "fair")
+        self.assertIn("200 times", many_trims.advice)
+
+    def test_other_checks_say_nothing_about_the_picture(self) -> None:
+        self.assertEqual(self.verdict(found=["position", "too-large"]), Verdict("good", ""))
+
+    def test_only_about_a_single_picture(self) -> None:
+        (self.folder / "rose.pes").write_bytes(design_bytes(30, 30))
+        rose = Item(type="design", file="rose.pes")
+        self.assertIsNone(self.verdict(others=[rose]))
+        self.assertEqual(self.verdict(others=[replace(rose, hidden=True)]), Verdict("good", ""))
 
 
 class StiffnessTest(FolderTest):

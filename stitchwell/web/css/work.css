@@ -273,19 +273,22 @@
 /* ---- setting up a picture ---- */
 
 .styles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.styles button { display: grid; justify-items: center; gap: 3px; padding: 7px 4px 6px; border-radius: 11px; background: var(--raised); box-shadow: 0 0 0 0.5px var(--line-strong), var(--shadow-1); font-weight: 500; }
+.styles button { display: grid; justify-items: center; gap: 4px; padding: 4px 4px 6px; border-radius: 11px; background: var(--raised); box-shadow: 0 0 0 0.5px var(--line-strong), var(--shadow-1); font-weight: 500; }
 .styles button[aria-checked="true"] { box-shadow: 0 0 0 2px var(--accent); }
-.style-picture { width: 100%; max-width: 84px; }
-.style-picture path { vector-effect: non-scaling-stroke; }
-.style-picture .line { fill: none; stroke: #4453a6; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.style-picture .thin { stroke-width: 1; }
-.style-picture.outline .line { stroke-dasharray: 4 1.6; }
-.style-picture.filled .line { stroke: #c98a2d; stroke-width: 2; }
-.style-picture .a { fill: #5a6bb8; }
-.style-picture .rows-a path { stroke: #7f8fd6; stroke-width: 1.1; }
-.style-picture .b { fill: #d6697c; }
-.style-picture .rows-b path { stroke: #ee9aa8; stroke-width: 1; }
-@media (prefers-color-scheme: dark) { .style-picture .line { stroke: #98a5f2; } }
+.style-picture { display: grid; place-items: center; width: 100%; height: 76px; border-radius: 7px; transition: opacity 0.2s; }
+.style-picture.old { opacity: 0.4; }
+.style-picture img { width: 100%; height: 76px; padding: 4px; object-fit: contain; animation: appear 0.25s; }
+.bird { width: 100%; max-width: 84px; }
+.bird path { vector-effect: non-scaling-stroke; }
+.bird .line { fill: none; stroke: #4453a6; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.bird .thin { stroke-width: 1; }
+.bird.outline .line { stroke-dasharray: 4 1.6; }
+.bird.filled .line { stroke: #c98a2d; stroke-width: 2; }
+.bird .a { fill: #5a6bb8; }
+.bird .rows-a path { stroke: #7f8fd6; stroke-width: 1.1; }
+.bird .b { fill: #d6697c; }
+.bird .rows-b path { stroke: #ee9aa8; stroke-width: 1; }
+@media (prefers-color-scheme: dark) { .bird .line { stroke: #98a5f2; } }
 
 .color-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-height: 22px; }
 .color-row > span:last-child:not(.swatch) { margin-left: auto; color: var(--text-2); font-size: 12px; }
@@ -331,6 +334,10 @@
   .columns { grid-template-columns: 196px minmax(0, 1fr) 292px; }
   .setup .columns { grid-template-columns: minmax(0, 1fr) 312px; }
   .panel-section { padding: 12px 14px; }
+  /* the advice may be to crop the picture, then the button has to be visible */
+  .setup .panel-section { gap: 5px; padding: 9px 14px; }
+  .style-picture, .style-picture img { height: 58px; }
+  .grade { padding: 9px 12px; }
   .panel-foot { padding: 12px 14px 14px; gap: 10px; }
 }
 @media (max-width: 940px) {

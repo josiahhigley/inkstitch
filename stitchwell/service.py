@@ -25,8 +25,9 @@ from .designs import DesignError, load_design
 from .engine import ITEM_TAG, Engine, Stitched, StitchedItem, Unit
 from .fabrics import Fabric, get_fabric
 from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, block_threads, bounds, machine_blocks, turned, write_pes
+from .miniature import miniature
 from .model import Item, PictureSettings, Project, picture_settings, text_settings
-from .uploads import prepared_picture
+from .uploads import png, prepared_picture
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class Result:
     # for each block what has to be done when the machine stops after it, or ""
     hints: List[str]
     stats: checks.Stats
+    verdict: Optional[checks.Verdict]
     checks: List[checks.Check]
 
 
@@ -70,8 +72,10 @@ class Interrupted(BaseException):
 class Request:
     """Somebody waits for the stitches of a project."""
 
-    def __init__(self, is_gone: Callable[[], bool] = lambda: False):
+    def __init__(self, is_gone: Callable[[], bool] = lambda: False, patience: Optional[float] = None):
         self.is_gone = is_gone
+        # how many seconds it goes on when the page is gone
+        self.patience = SECONDS_AFTER_PAGE_LEFT if patience is None else patience
         self._gone_since: Optional[float] = None
         self.stop = Event()
         self.started = monotonic()
@@ -93,7 +97,7 @@ class Request:
             self._gone_since = None
         elif self._gone_since is None:
             self._gone_since = now
-        elif now - self._gone_since > SECONDS_AFTER_PAGE_LEFT:
+        elif now - self._gone_since >= self.patience:
             raise ExitThread()
         if now - self.started > MAX_SECONDS_FOR_ANSWER:
             raise StillWorking("It takes a bit longer. Please wait.")
@@ -138,7 +142,8 @@ class Service:
             blocks = machine_blocks(stitched.plan, ITEM_TAG)
             stats = _stats(blocks, project)
             hints = applique.stop_hints(blocks, _applique_steps(stitched))
-            result = Result(stitched, blocks, hints, stats, checks.run_checks(stitched, stats, blocks))
+            found = checks.run_checks(stitched, stats, blocks)
+            result = Result(stitched, blocks, hints, stats, checks.verdict(stitched, stats, found), found)
             self._results.put(key, result)
         # Another project may have the same stitches, or this one had another name
         return replace(result, stitched=replace(result.stitched, project=project))
@@ -151,6 +156,7 @@ class Service:
                        for data, block, hint in zip(blocks_to_json(result.blocks), result.blocks, result.hints)],
             "stats": asdict(result.stats),
             "checks": [asdict(check) for check in result.checks],
+            "verdict": asdict(result.verdict) if result.verdict else None,
             "items": {item_id: {
                 "width": round(item.size[0], 2), "height": round(item.size[1], 2),
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
@@ -168,16 +174,35 @@ class Service:
         with _stoppable(request), self.engine.interest(project):
             # The older request is stopped after this one has told what it needs, so work which is needed by both goes on.
             with self._lock:
-                older = self._requests.get(project.id)
+                older = [self._requests.get(name) for name in (project.id, _for_styles(project))]
                 self._requests[project.id] = request
-            if older:
-                older.stop.set()
+            for other in older:
+                if other:
+                    other.stop.set()
             try:
                 return self.preview(project)
             finally:
                 with self._lock:
                     if self._requests.get(project.id) is request:
                         del self._requests[project.id]
+
+    def style_picture(self, project: Project, is_gone: Callable[[], bool] = lambda: False) -> bytes:
+        """What the converter makes of the only picture in the project as a small PNG file, without stitches: they take much longer.
+
+        It ends with ExitThread as soon as somebody wants the stitches of the project or nobody waits for it any more."""
+        [item] = project.items
+        request = Request(is_gone, 0)
+        name = _for_styles(project)
+        with _stoppable(request):
+            with self._lock:
+                self._requests[name] = request
+            try:
+                artwork = self.engine.find_shapes(item, get_fabric(project.fabric))
+            finally:
+                with self._lock:
+                    if self._requests.get(name) is request:
+                        del self._requests[name]
+        return png(miniature(artwork, item.colors, project.fabric_color))
 
     def progress(self, project_id: str) -> Dict[str, Any]:
         with self._lock:
@@ -233,9 +258,12 @@ class ItemJob(Thread):
         # the stop event isn't enough to end what it does now
         self.can_be_interrupted = False
 
+    def work(self) -> None:
+        self.result = self.engine.make(self.item, self.fabric)
+
     def run(self) -> None:
         try:
-            self.result = self.engine.make(self.item, self.fabric)
+            self.work()
         except Interrupted:
             self.error = ExitThread()
         except BaseException as error:
@@ -263,6 +291,14 @@ class ItemJob(Thread):
         self.stop.set()
         if self.can_be_interrupted and self.ident is not None:
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.ident), ctypes.py_object(Interrupted))
+
+
+class ShapesJob(ItemJob):
+    """Only finds the shapes of a picture."""
+    artwork: Optional[Artwork] = None
+
+    def work(self) -> None:
+        self.artwork = self.engine.digitize(self.item, self.fabric)
 
 
 @contextmanager
@@ -347,6 +383,20 @@ class SharedEngine(Engine):
                 raise job.error or RuntimeError("no stitches")
             # It has been stopped just before we wanted to wait for it.  Try again.
             check_stop_flag()
+
+    def find_shapes(self, item: Item, fabric: Fabric) -> Artwork:
+        """Nobody else gets this result, but the converter remembers it for the case that stitches are wanted next."""
+        _check_size(item)
+        job = ShapesJob(self, "", item, fabric)
+        job.waiting = 1
+        job.start()
+        try:
+            self._wait(job)
+        finally:
+            self._leave(job)
+        if job.artwork is None:
+            raise job.error or RuntimeError("no shapes")
+        return job.artwork
 
     def _wait(self, job: ItemJob) -> None:
         request = getattr(current_thread(), "request", None)
@@ -473,6 +523,11 @@ def _content(project: Project) -> str:
     for name in ("name", "id", "fabric_color"):
         del data[name]
     return json.dumps(data, sort_keys=True)
+
+
+def _for_styles(project: Project) -> str:
+    """The name of the request for the small pictures of the styles"""
+    return f"{project.id} styles"
 
 
 def _without_angles(settings: PictureSettings) -> PictureSettings:

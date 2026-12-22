@@ -11,7 +11,7 @@ import {afterEach, beforeEach, test} from 'node:test';
 
 const {PAGE} = process.env;
 const nothing = () => {};
-const element = () => ({focus: nothing, classList: {contains: () => false}});
+const element = () => ({focus: nothing, setAttribute: nothing, classList: {contains: () => false}});
 // The page paints the fabrics itself
 const pen = {createImageData: (width, height) => ({data: new Uint8ClampedArray(4 * width * height)}), putImageData: nothing};
 const canvas = () => ({getContext: () => pen, toDataURL: () => ''});
@@ -33,7 +33,9 @@ const {Editor, Session, newItem, newProject} = await load('session');
 const {Panel} = await load('panel');
 const {openSend} = await load('send');
 const {openLettering} = await load('lettering');
-const {duplicateProject, goHome, openFiles} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, duplicateProject, finishSetup, goHome, openFiles} = await load('flow');
+const {motifOf, placeOf, rememberFiles} = await load('pictures');
+const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
 const {Player} = await load('player');
 const {api} = await load('api');
@@ -41,6 +43,7 @@ const {StartScreen} = await load('start');
 const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
 const {closeDialog, openDialog} = await load('ui');
+const {inUnits} = await load('util');
 
 // ------------------------------------------------------------------------------------------------------------ helpers
 
@@ -59,7 +62,7 @@ globalThis.fetch = async (path, {method, body} = {}) => {
   const name = Object.keys(answers).filter((start) => `${method} ${path}`.startsWith(start)).sort((a, b) => b.length - a.length)[0];
   const answer = name ? await answers[name](request.body) : {};
   if (answer instanceof Error) return {ok: false, status: 500, json: async () => ({error: answer.message})};
-  return {ok: true, status: 200, json: async () => structuredClone(answer)};
+  return {ok: true, status: 200, json: async () => structuredClone(answer), blob: async () => new Blob(['picture'])};
 };
 const sent = (start) => requests.filter(({method, path}) => `${method} ${path}`.startsWith(start));
 
@@ -74,6 +77,9 @@ const button = (tree, label) => {
 const click = (tree, label) => button(tree, label).props.onClick({currentTarget: element(), target: element()});
 const dialog = () => app.dialog.content();
 const wait = (milliseconds = 20) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
+
+// Everything which can be read, also by a screen reader
+const words = (tree) => [tree].flat(9).filter(Boolean).flatMap((node) => [node.text, node.props?.['aria-label'], node.props?.title, node.props?.placeholder, ...words(node.children || [])]).filter(Boolean);
 
 async function until(condition) {
   for (let tries = 0; tries < 200; tries++) {
@@ -135,6 +141,8 @@ beforeEach(() => {
 
 afterEach(() => {
   if (app.dialog) closeDialog();
+  app.setup?.styles.stop();
+  app.setup?.session.close();
   app.editor?.close({giveUp: true});
   for (const {timer} of app.toasts) clearTimeout(timer);
 });
@@ -492,4 +500,235 @@ test('stitches which are only shown in other colors are stitched once', async ()
   await session.stitch();
   assert.equal(sent('POST /api/stitch').length, 1);
   assert.ok(session.current);
+});
+
+// ------------------------------------------------------------------------------------------------------------ pictures
+
+const picture = (values = {}) => ({id: 'dog.jpg', name: 'dog', type: 'picture', width: 1000, height: 1000, kind: 'photo', content: [0, 0, 1, 1], note: '', ...values});
+const inSetup = () => app.setup?.session.project.items[0];
+
+async function add(...files) {
+  answers['POST /api/files'] = () => ({files, errors: []});
+  await openFiles(files.map(({name}) => ({name})));
+  await until(() => app.setup);
+}
+
+function openEmpty() {
+  const project = newProject();
+  app.editor = new Editor(project, nothing);
+  return app.editor;
+}
+
+test('photos start as a sketch, everything else is filled', async () => {
+  for (const [kind, style] of [['photo', 'sketch'], ['flat', 'filled'], ['drawing', 'filled']]) {
+    openEmpty();
+    await add(picture({kind}));
+    assert.equal(inSetup().settings.style, style, kind);
+    await cancelSetup();
+  }
+});
+
+test('pictures in old projects keep their style', () => {
+  open({items: [newItem('picture', {file: 'dog.jpg', width: 80, settings: {color_count: 4}})]});
+  rememberFiles([picture()]);
+  adjustPicture(app.editor.project.items[0]);
+  assert.equal(button(SetupScreen(), 'Filled').props['aria-checked'], 'true');
+});
+
+test('a new picture is saved before anything is chosen', async () => {
+  await add(picture(), picture({id: 'cat.jpg', name: 'cat'}));
+  await until(() => sent('PUT /api/projects').some(({body}) => body.items.length === 2));
+  changePicture((item, settings) => { item.settings = {...settings, style: 'outline'}; });
+  await until(() => sent('PUT /api/projects').at(-1).body.items[0].settings.style === 'outline');
+  assert.equal(app.screen, 'setup');
+  finishSetup();
+  assert.equal(inSetup().file, 'cat.jpg');
+  finishSetup();
+  assert.equal(app.screen, 'hoop');
+  assert.deepEqual(app.editor.project.items.map(({file, settings}) => [file, settings.style]), [['dog.jpg', 'outline'], ['cat.jpg', 'sketch']]);
+  assert.equal(app.editor.past.length, 1, 'one step takes both pictures away');
+});
+
+test('cancel takes only the new picture away', async () => {
+  const editor = open();
+  await add(picture());
+  assert.equal(editor.project.items.length, 2);
+  await cancelSetup();
+  assert.deepEqual([app.screen, editor.project.items.map(({type}) => type), editor.past.length], ['hoop', ['text'], 0]);
+});
+
+test('cancel leaves no empty project behind', async () => {
+  await add(picture());
+  const {id} = app.editor.project;
+  await until(() => sent(`PUT /api/projects/${id}`).length);
+  await cancelSetup();
+  assert.equal(app.screen, 'start');
+  assert.equal(sent(`DELETE /api/projects/${id}`).length, 1);
+});
+
+test('the first size fits in the hoop, also if only a narrow part of a picture is left', async () => {
+  openEmpty();
+  answers['POST /api/stitch'] = ({items: [{width, x, y, id}], ...project}) => stitchesFor({...project, items: [{id, x, y}]}, {bounds: [-width / 2, -width, width / 2, width]});
+  await add(picture({width: 2000, height: 1000}));
+  assert.equal(inSetup().width, 100);
+  await until(() => app.setup.session.current && inSetup().width < 100);
+  assert.equal(inSetup().width, 72);
+  assert.equal(app.editor.project.items[0].width, 72);
+  changePicture((item) => { item.width = 90; });
+  await until(() => app.setup.session.current);
+  assert.equal(inSetup().width, 90, 'only the first time');
+});
+
+test('a picture which is dropped near the edge stays in the hoop', async () => {
+  open();
+  const {hoop} = app.editor.project;
+  answers['POST /api/files'] = () => ({files: [picture()], errors: []});
+  await openFiles([{name: 'dog'}], [60, -80]);
+  const [, item] = app.editor.project.items;
+  const isInside = () => Math.abs(item.x) + item.width / 2 < hoop.width / 2 && Math.abs(item.y) + item.width / 2 < hoop.height / 2;
+  assert.ok(isInside() && item.x > 0 && item.y < 0, `${item.x} ${item.y}`);
+  changePicture((next) => { next.width = 126; });
+  finishSetup();
+  const [, bigger] = app.editor.project.items;
+  assert.deepEqual([bigger.x, Math.abs(bigger.y) + 63 < 90], [1, true]);
+});
+
+test('the original lies where the stitches are', () => {
+  const file = picture({kind: 'flat', width: 1000, height: 500, content: [0.4, 0.2, 0.6, 0.8]});
+  const item = {x: 10, y: 0, width: 100, settings: {}};
+  const box = {known: true, center: [12, 0], width: 100, height: 150};
+  const part = {part: [0.4, 0.2, 0.6, 0.8], center: [12, 0], width: 100};
+  assert.deepEqual(motifOf(file), {part: part.part, width: 199.99999999999994, height: 300.00000000000006});
+  assert.deepEqual(placeOf(item, file, box), part, 'the design is what is inside the margin');
+  assert.deepEqual(placeOf(item, file, {...box, width: 20, height: 30}), {part: [0, 0, 1, 1], center: [10, 0], width: 100}, 'the design has the size of the whole picture');
+  assert.equal(placeOf(item, file, {...box, height: 80}).width, 160, 'only a part of a photo is left');
+  assert.deepEqual(motifOf(file, {background: 'keep'}).part, [0, 0, 1, 1]);
+  assert.deepEqual(motifOf(file, {crop: [0.5, 0, 1, 1]}).part, [0.5, 0.2, 0.6, 0.8]);
+});
+
+test('the styles show the picture itself, after the stitches', async () => {
+  openEmpty();
+  let ready = null;
+  answers['POST /api/stitch'] = (project) => new Promise((resolve) => { ready = () => resolve(stitchesFor(project)); });
+  await add(picture({id: 'styles.jpg'}));
+  await until(() => ready);
+  assert.equal(sent('POST /api/style-picture').length, 0);
+  assert.equal(all(SetupScreen(), ({type}) => type === 'img').length, 0);
+  ready();
+  await until(() => all(SetupScreen(), ({type}) => type === 'img').length === 3);
+  assert.deepEqual(sent('POST /api/style-picture').map(({body}) => body.items[0].settings.style), ['filled', 'outline', 'sketch']);
+  // another size needs no new pictures, other colors do
+  for (const [change, count] of [[(item) => { item.width = 60; }, 3], [(item, settings) => { item.settings = {...settings, color_count: 3}; }, 6]]) {
+    ready = null;
+    changePicture(change);
+    await until(() => ready);
+    assert.equal(byClass(SetupScreen(), 'old').length, count - 3);
+    ready();
+    await until(() => app.setup.session.current && !app.setup.styles.request);
+    assert.equal(sent('POST /api/style-picture').length, count);
+  }
+  assert.equal(byClass(SetupScreen(), 'old').length, 0);
+});
+
+test('a style without a picture has its symbol', async () => {
+  openEmpty();
+  answers['POST /api/style-picture'] = () => new Error('No');
+  await add(picture({id: 'broken.jpg'}));
+  await until(() => sent('POST /api/style-picture').length === 3 && !app.setup.styles.request);
+  await wait(50);
+  assert.equal(sent('POST /api/style-picture').length, 3);
+  assert.equal(byClass(SetupScreen(), 'bird').length, 3);
+});
+
+test('a slow picture is compared with a quicker style', async () => {
+  openEmpty();
+  const verdict = {grade: 'fair', advice: 'About 1 hour 45 minutes at the machine.', slow: true};
+  let grade = 'poor';
+  answers['POST /api/stitch'] = (project) => (project.items[0].settings.style === 'sketch' ? {...stitchesFor(project, {minutes: 21}), verdict: {grade, advice: '', slow: false}} : {...stitchesFor(project, {minutes: 104}), verdict});
+  await add(picture({id: 'slow.jpg'}));
+  changePicture((item, settings) => { item.settings = {...settings, style: 'filled'}; });
+  const compared = () => sent('POST /api/stitch').filter(({body}) => body.id.endsWith('-quicker')).length;
+  await until(() => compared() === 1 && !app.setup.styles.request);
+  assert.match(textOf(byClass(SetupScreen(), 'grade')), /at the machine\.$/, 'the other style would look bad');
+  grade = 'good';
+  changePicture((item) => { item.width = 90; });
+  await until(() => app.setup.styles.quicker);
+  assert.match(textOf(byClass(SetupScreen(), 'grade')), /This will sew all right About 1 hour 45 minutes at the machine\. The style “Sketch” takes about 21 minutes\.$/);
+});
+
+// --------------------------------------------------------------------------------------------------------------- units
+
+test('lengths in sentences', () => {
+  // the same as in test_units.py
+  for (const [before, after] of [['It is 130.4 × 170 mm, the hoop has 130 × 180 mm.', 'It is 5.13 × 6.69 in, the hoop has 5.12 × 7.09 in.'],
+    ['Make it 25.4 mm', 'Make it 1.0 in'], ['Only 13 mm high', 'Only 0.51 in high'], ['5 mmm, 5 hoops', '5 mmm, 5 hoops']]) {
+    assert.equal(inUnits(before, 'in'), after);
+    assert.equal(inUnits(before, 'mm'), before);
+  }
+});
+
+test('every length is in the unit which is chosen', async () => {
+  const tip = 'Keep the design below 45 mm high.';
+  app.info.fabrics = FABRICS.map((fabric) => ({...fabric, tip}));
+  app.fonts = [{...FONT, note: 'Below 7 mm a thinner thread is better.'}];
+  const checks = ['error', 'warning', 'hint'].map((level) => ({id: level, level, title: `It is 140 × 190 mm (${level})`, detail: 'Letters are 3.5 mm high.', items: [], fix: {id: 'fit', label: 'Make it 120 mm wide'}}));
+  const texts = {};
+  for (const unit of ['in', 'mm']) {
+    app.settings = {...app.settings, unit};
+    const editor = open({}, {checks, bounds: [-20, -10, 20, 30], offset: [0, 10]});
+    // the size in the other unit is there on purpose
+    const [otherUnit] = words(byClass(Panel(), 'size-line'));
+    const seen = words(Panel()).filter((text) => text !== otherUnit);
+    byClass(Panel(), 'fabric-now')[0].props.onClick({currentTarget: element()});
+    seen.push(...words(app.popover.content()));
+    app.popover = null;
+    openSend();
+    seen.push(...words(dialog()));
+    closeDialog();
+    openLettering({item: editor.project.items[0]});
+    seen.push(...words(dialog()));
+    closeDialog();
+    editor.close({giveUp: true});
+
+    openEmpty();
+    answers['POST /api/stitch'] = (project) => {
+      const preview = stitchesFor(project, {checks});
+      Object.assign(Object.values(preview.items)[0], {notes: ['The words are 4 mm high.']});
+      return {...preview, verdict: {grade: 'fair', advice: 'Make it 90 mm wide.', slow: false}};
+    };
+    await add(picture({note: 'Made for a 100 × 130 mm hoop'}));
+    await until(() => app.setup.session.current);
+    seen.push(...words(SetupScreen()), ...app.toasts.map(({text}) => text));
+    await cancelSetup();
+    texts[unit] = seen.filter((text) => !['in', 'mm'].includes(text));
+  }
+  const wrong = {in: /\d ?(mm|cm)\b|millimeter/i, mm: /\d ?in\b(?! hoop)|inches/i};
+  for (const [unit, pattern] of Object.entries(wrong)) assert.deepEqual(texts[unit].filter((text) => pattern.test(text)), [], unit);
+  for (const expected of ['It is 5.51 × 7.48 in (error)', 'Letters are 0.14 in high.', 'Make it 4.72 in wide', 'Keep the design below 1.77 in high.', 'Below 0.28 in a thinner thread is better.', 'The words are 0.16 in high.',
+    'Make it 3.54 in wide.', 'Made for a 3.94 × 5.12 in hoop']) {
+    assert.ok(texts.in.some((text) => text.includes(expected)), `${expected} is missing in: ${texts.in.join(' | ')}`);
+  }
+});
+
+test('the sheet has the unit which is chosen', async () => {
+  globalThis.DOMParser = class {};
+  open();
+  openSend();
+  answers['POST /api/sheet'] = () => new Error('No printer');
+  await click(dialog(), 'Print');
+  assert.equal(sent('POST /api/sheet')[0].path, '/api/sheet?unit=in');
+});
+
+test('a size stays as it was typed, although the stitches differ a little', async () => {
+  const item = newItem('picture', {file: 'dog.jpg', width: 40});
+  const stitches = (right) => ({color: '#000000', machine_name: 'Black', stitches: 900, minutes: 2, hint: '', runs: [{item: item.id, points: [-20, -10, right, 10]}]});
+  const editor = open({items: [item]}, {blocks: [stitches(20)]});
+  typeInto(widthField(), '2');
+  assert.equal(widthField().props.value, '2.0');
+  for (const [right, value] of [[25.7, '2.0'], [28, '2.1']]) {
+    // the stitches for the new size
+    const preview = stitchesFor(editor.project, {bounds: [-25.4, -12.7, 25.4, 12.7], blocks: [{...stitches(right), runs: [{item: item.id, points: [-25.4, -12.7, right, 12.7]}]}]});
+    editor.scene.load(preview, editor.project);
+    assert.equal(widthField().props.value, value);
+  }
 });

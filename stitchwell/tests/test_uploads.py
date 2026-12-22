@@ -50,6 +50,8 @@ class PictureTest(UploadsTest):
                 self.assertEqual((file.name, file.type, file.width, file.height, file.note), ("a", "picture", 300, 200, ""))
                 with Image.open(self.uploads.picture(file.id)) as image:
                     self.assertEqual((image.size, image.mode), ((300, 200), "RGB"))
+                    if image_format not in ("JPEG", "HEIF", "WEBP"):
+                        self.assertEqual(image.format, "PNG")
                     if mode in ("RGB", "RGBA", "P"):
                         red = np.array(image.convert("RGB"))[100, 80].astype(int)
                         self.assertLess(np.abs(red - (217, 43, 58)).max(), 30 if mode == "P" else 12, name)
@@ -79,6 +81,65 @@ class PictureTest(UploadsTest):
         self.assertEqual((file.width, file.height), (4032, 3024))
         with Image.open(self.uploads.picture(file.id)) as image:
             self.assertEqual(image.size, (2400, 1800))
+
+    def test_pixels_stay_as_they_are(self) -> None:
+        noise = Image.fromarray(np.random.default_rng(1).integers(0, 255, (200, 300, 3), dtype=np.uint8))
+        for image_format, options in (("JPEG", {"quality": 60}), ("PNG", {}), ("BMP", {}), ("WEBP", {"quality": 60}), ("TIFF", {})):
+            with self.subTest(image_format):
+                content = BytesIO()
+                noise.save(content, image_format, **options)
+                file = self.add("noise", content.getvalue()).files[0]
+                with Image.open(content) as before, Image.open(self.uploads.picture(file.id)) as after:
+                    np.testing.assert_array_equal(np.array(before.convert("RGB")), np.array(after))
+                if image_format in ("JPEG", "PNG"):
+                    self.assertEqual(self.uploads.picture(file.id), self.folder / file.id, "it doesn't need a copy")
+
+    def test_turned_photo_loses_nothing(self) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        content = picture_bytes((300, 200), "JPEG", exif=exif)
+        with Image.open(BytesIO(content)) as before, Image.open(self.uploads.picture(self.add("phone.jpg", content).files[0].id)) as after:
+            np.testing.assert_array_equal(np.array(before.transpose(Image.Transpose.ROTATE_270)), np.array(after))
+
+    def test_colors_of_a_smaller_photo_are_not_mixed(self) -> None:
+        # red and blue lines, which usual JPEG files would turn into violet
+        lines = np.zeros((40, 3000, 3), dtype=np.uint8)
+        lines[:, :, 0], lines[:, 1500:, 2], lines[:, 1500:, 0] = 255, 255, 0
+        content = BytesIO()
+        Image.fromarray(lines).save(content, "JPEG", quality=100, subsampling=0)
+        with Image.open(self.uploads.picture(self.add("lines.jpg", content.getvalue()).files[0].id)) as image:
+            self.assertEqual((image.size, image.format), ((2400, 32), "JPEG"))
+            self.assertEqual([part[1:3] for part in image.layer], [(1, 1)] * 3)  # type: ignore[attr-defined]
+            for x, color in ((1150, (255, 0, 0)), (1250, (0, 0, 255))):
+                np.testing.assert_allclose(np.array(image)[16, x], color, atol=6)
+
+    def test_kind(self) -> None:
+        rows, columns = np.mgrid[0:300, 0:400].astype(float)
+        random = np.random.default_rng(2)
+        photo = sum(np.sin(rows / 300 * a + columns / 400 * b)[..., None] * random.uniform(10, 40, 3) for a, b in random.uniform(2, 30, (12, 2)))
+        content = BytesIO()
+        Image.fromarray((np.asarray(photo) + 128 + random.normal(0, 8, (300, 400, 3))).clip(0, 255).astype(np.uint8)).save(content, "JPEG")
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="20" y="40" width="50" height="30" fill="red"/></svg>'
+        for name, data, kind in (("beach.jpg", content.getvalue(), "photo"), ("logo.png", picture_bytes(), "flat"), ("logo.svg", svg, "flat")):
+            with self.subTest(name):
+                self.assertEqual(self.add(name, data).files[0].kind, kind)
+        self.assertEqual(self.add("rose.pes", design_bytes(30, 20)).files[0].kind, "")
+
+    def test_empty_margin(self) -> None:
+        # the helper leaves 10 % free on all sides
+        np.testing.assert_allclose(self.add("logo.png", picture_bytes()).files[0].content, (0.1, 0.1, 0.9, 0.9), atol=0.03)
+        image = Image.new("RGBA", (200, 100))
+        image.paste((255, 0, 0, 255), (20, 50, 100, 100))
+        content = BytesIO()
+        image.save(content, "PNG")
+        np.testing.assert_allclose(self.add("sticker.png", content.getvalue()).files[0].content, (0.1, 0.5, 0.5, 1), atol=0.03)
+
+    def test_pictures_of_the_first_version(self) -> None:
+        file = self.add("logo.png", picture_bytes()).files[0]
+        info = self.folder / "info" / f"{file.id}.json"
+        old = {key: value for key, value in json.loads(info.read_text()).items() if key not in ("kind", "content")}
+        info.write_text(json.dumps(old))
+        self.assertEqual(Uploads(self.folder).info(file.id), file)
 
     def test_transparency_stays(self) -> None:
         image = Image.new("RGBA", (100, 100), (0, 0, 0, 0))

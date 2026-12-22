@@ -22,6 +22,7 @@ from .fabrics import Fabric, get_fabric
 from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, Project, text_settings
+from .units import duration
 
 
 @dataclass
@@ -43,6 +44,16 @@ class Check:
     detail: str = ""
     item: Optional[str] = None
     fix: Optional[Fix] = None
+
+
+@dataclass
+class Verdict:
+    """What somebody reads while she chooses the settings of a picture: how well it will sew, and only what matters most."""
+    # "good", "fair" or "poor"
+    grade: str
+    advice: str
+    # it is only about the time, so another style may be quicker
+    slow: bool = False
 
 
 @dataclass
@@ -100,6 +111,12 @@ TWO_LAYERS = ", 2 layers"
 LAYERS = {2: "two layers", 3: "three layers"}
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
+# A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
+LONG_MINUTES, VERY_LONG_MINUTES = 60, 90
+# Clip art has about 10 trims, and a filled photo can have more than 100
+MANY_TRIMS = 60
+# the checks which are about the settings of a picture and not about its place in the hoop, the most important one first
+ABOUT_THE_PICTURE = ("too-many-stitches", "too-many-colors", "density", "long-stitches")
 
 NO_COLORS = "This file has no colors, only the places where the thread changes. The colors you see are made up: choose your own."
 
@@ -118,12 +135,32 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
     if blocks:
         checks += _hoop_checks(stitched, stats)
         checks += _limit_checks(stats)
-        checks += _density_checks([run.points / UNITS_PER_MM for block in blocks for run in block.runs])
+        checks += _density_checks(stitched, [run.points / UNITS_PER_MM for block in blocks for run in block.runs])
         checks += _stitch_checks(blocks)
         checks += _stabilizer_checks(stats, fabric)
         checks += _color_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
     return sorted(checks, key=lambda check: order[check.level])
+
+
+def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Optional[Verdict]:
+    """For a project with only one picture.  The converter knows how much the thread looks like the picture, the stitches tell the rest."""
+    items = [item for item in stitched.project.items if not item.hidden]
+    result = stitched.items.get(items[0].id) if len(items) == 1 and items[0].type == "picture" else None
+    if result is None or not result.grade or not stats.stitches:
+        return None
+    if result.grade == "poor":
+        return Verdict("poor", result.advice)
+    found = {check.id: check for check in checks}
+    for name in ABOUT_THE_PICTURE:
+        if name in found:
+            return Verdict("poor", f"{found[name].title}. {found[name].detail}")
+    if stats.minutes > (LONG_MINUTES if result.grade == "good" else VERY_LONG_MINUTES):
+        return Verdict("fair", f"About {duration(stats.minutes)} at the machine.", slow=True)
+    if result.grade == "good" and stats.trims > MANY_TRIMS:
+        return Verdict("fair", f"The machine has to cut the thread {stats.trims} times, and every cut can leave a small knot. "
+                       "Less detail or fewer colors make it cleaner.")
+    return Verdict(result.grade, result.advice)
 
 
 # ------------------------------------------------------------------------------------------------------------ items
@@ -392,14 +429,15 @@ def stiffness(blocks: Sequence[MachineBlock], fabric: Fabric) -> str:
     return "soft" if value < 4 else "medium" if value < 8 else "stiff"
 
 
-def _density_checks(runs: Sequence[np.ndarray]) -> List[Check]:
+def _density_checks(stitched: Stitched, runs: Sequence[np.ndarray]) -> List[Check]:
     density = thread_density(runs)
     # a few dense spots are normal, for example where lines meet
     very_dense, dense = (density > TOO_DENSE_THREAD).sum(), (density > DENSE_THREAD).sum()
     if very_dense >= max(5, 0.02 * len(density)) or dense >= max(8, 0.1 * len(density)) or density.max() > NEST_THREAD:
+        only_pictures = all(item.type == "picture" for item in stitched.project.items if not item.hidden)
         return [Check("density", "warning", "Very dense in places",
                       "Many stitches lie on top of each other there. The fabric turns stiff and needles can break. "
-                      "Make the design bigger or use fewer layers.")]
+                      + ("Less detail, fewer colors or a bigger size help." if only_pictures else "Make the design bigger or use fewer layers."))]
     return []
 
 

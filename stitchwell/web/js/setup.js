@@ -8,10 +8,11 @@ import {BusyNote, StageBox, ZoomControls} from './canvas.js';
 import {classes, h} from './dom.js';
 import {cancelSetup, changePicture, finishSetup} from './flow.js';
 import {icon} from './icons.js';
+import {fileOf, motifOf, WHOLE} from './pictures.js';
 import {pictureSettings} from './session.js';
-import {app} from './state.js';
+import {app, said} from './state.js';
 import {Button, Segmented, Slider, Swatch, Switch} from './ui.js';
-import {clamp, copy, duration, plural, round} from './util.js';
+import {clamp, copy, duration, longDuration, plural, round} from './util.js';
 
 const STYLES = [
   ['filled', 'Filled', 'Areas of thread, best for clip art'],
@@ -26,12 +27,19 @@ const GRADES = {
 // while a slider moves
 const pending = {};
 
-// The same little bird in three styles
+// Her own picture in this style, and until that is ready a little bird
 function StylePicture(style) {
+  const {styles, session} = app.setup;
+  const url = styles.shown[style];
+  if (!url) return h('span', {class: 'style-picture'}, Bird(style));
+  return h('span', {class: classes('style-picture', styles.isOld(style) && 'old'), style: {background: session.project.fabric_color}}, h('img', {src: url, alt: '', draggable: 'false'}));
+}
+
+function Bird(style) {
   const body = 'M10 33c3-11 13-17 24-15 3-6 11-8 15-3l7 2.5-6 3c0 13-9 21-21 21-8 0-13-2-19-8.5z';
   const wing = 'M20 31c4-7 11-9 18-7-1 8-9 12-18 7z';
   if (style === 'filled') {
-    return h('svg', {viewBox: '0 0 64 52', class: 'style-picture filled', 'aria-hidden': 'true'},
+    return h('svg', {viewBox: '0 0 64 52', class: 'bird filled', 'aria-hidden': 'true'},
       h('defs', null, h('clipPath', {id: 'bird-body'}, h('path', {d: body})), h('clipPath', {id: 'bird-wing'}, h('path', {d: wing}))),
       h('path', {d: body, class: 'a'}),
       h('g', {'clip-path': 'url(#bird-body)', class: 'rows-a'}, Array.from({length: 26}, (_, index) => h('path', {d: `M${index * 3 - 12} 50 ${index * 3 + 14} 6`}))),
@@ -40,13 +48,22 @@ function StylePicture(style) {
       h('path', {d: 'M27 42v5M33 42v5', class: 'line'}));
   }
   if (style === 'outline') {
-    return h('svg', {viewBox: '0 0 64 52', class: 'style-picture outline', 'aria-hidden': 'true'},
+    return h('svg', {viewBox: '0 0 64 52', class: 'bird outline', 'aria-hidden': 'true'},
       h('path', {d: body, class: 'line'}), h('path', {d: wing, class: 'line'}), h('path', {d: 'M27 42v5M33 42v5M45 17.5v.1', class: 'line'}));
   }
-  return h('svg', {viewBox: '0 0 64 52', class: 'style-picture sketch', 'aria-hidden': 'true'},
+  return h('svg', {viewBox: '0 0 64 52', class: 'bird sketch', 'aria-hidden': 'true'},
     h('path', {d: 'M10 33c3-11 13-17 24-15 3-6 11-8 15-3l7 2.5-6 3M9.5 32.3c4-11 13-16 25-13.6M50 20c0 13-9 21-21 21-8 0-13-2-19-8.5M50.8 22c-1 12-9 20-21 19.8', class: 'line'}),
     h('path', {d: 'M20 31c4-7 11-9 18-7-1 8-9 12-18 7zM22 30l8-6M25 32l10-8M29 33l8-7M15 32l6-7M14 34l3-4M38 34l9-9M35 37l12-11M31 39l12-10M42 18l5-3M40 21l7-5', class: 'line thin'}),
     h('path', {d: 'M27 42v5M33 42v5', class: 'line'}));
+}
+
+// What somebody has to know about the picture in this style: how well it will sew and the one thing which matters most
+function Grade({preview, info}) {
+  const {grade, advice} = preview.verdict || info;
+  if (!grade) return null;
+  const {quicker} = app.setup.styles;
+  const text = [said(advice), quicker && `The style “${STYLES.find(([id]) => id === quicker.style)[1]}” takes about ${longDuration(quicker.minutes)}.`].filter(Boolean).join(' ');
+  return h('div', {class: classes('grade', grade)}, icon(GRADES[grade][0], 20), h('div', null, h('b', null, GRADES[grade][1]), text && h('p', null, text)));
 }
 
 export function SetupScreen() {
@@ -104,19 +121,17 @@ export function SetupScreen() {
             h('div', {class: 'row'}, h('span', null, 'Use only a part of the picture'), Button({
               label: settings.crop ? 'Change' : 'Crop', icon: 'crop', small: true, onClick: () => { setup.cropping = true; app.update(); },
             }))),
-          (info?.notes || []).length > 0 && h('ul', {class: 'notes'}, info.notes.map((note) => h('li', null, note)))),
+          (info?.notes || []).length > 0 && h('ul', {class: 'notes'}, info.notes.map((note) => h('li', null, said(note))))),
         h('div', {class: 'panel-foot'},
           errors.length || nothing ? h('div', {class: 'grade poor'}, icon('warning', 20), h('div', null, h('b', null, errors[0] || 'There is nothing to stitch'),
             h('p', null, 'Try to keep the background, more colors or another style.'))) :
-            info?.grade && h('div', {class: classes('grade', info.grade)}, icon(GRADES[info.grade][0], 20), h('div', null, h('b', null, GRADES[info.grade][1]),
-              info.advice && h('p', null, info.advice))),
+            info && Grade({preview: session.preview, info}),
           early && h('p', {class: 'hint'}, 'You can go on already. The stitches appear in the hoop when they are ready.'),
           Button({label: early ? 'Go on' : 'Looks good', kind: 'primary large wide', disabled: !session.preview && !early || setup.cropping || errors.length > 0 || nothing, onClick: finishSetup})))));
 }
 
 // ------------------------------------------------------------------------------------------------------------ crop
 
-const WHOLE = [0, 0, 1, 1];
 let draft = null;
 
 function Cropper({item, crop}) {
@@ -130,12 +145,13 @@ function Cropper({item, crop}) {
   };
   const use = () => {
     const next = draft.box.map((value) => round(value, 4));
-    const before = crop || WHOLE;
-    changePicture((target) => {
-      target.settings = {...pictureSettings(target), crop: next.join() === WHOLE.join() ? null : next};
+    const file = fileOf(item.file) || {width: 1, height: 1};
+    changePicture((target, settings) => {
+      const [before, after] = [settings.crop, next].map((part) => motifOf(file, {...settings, crop: part}));
+      target.settings = {...settings, crop: next.join() === WHOLE.join() ? null : next};
       // things in the picture keep their size, as long as it doesn't get tiny
       const {hoop} = setup.session.project;
-      target.width = round(clamp(target.width * (next[2] - next[0]) / (before[2] - before[0]), 50, hoop.width), 1);
+      target.width = round(Math.min(clamp(target.width * after.width / before.width, 50, hoop.width), 0.95 * hoop.height * after.width / after.height), 1);
     });
     close();
   };

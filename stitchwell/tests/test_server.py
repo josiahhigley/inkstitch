@@ -231,7 +231,7 @@ class ContractTest(ServerTest):
 
     def test_stitch(self) -> None:
         preview = self.ok("POST", "/api/stitch", self.design())
-        self.assertEqual(set(preview), {"blocks", "stats", "checks", "items"})
+        self.assertEqual(set(preview), {"blocks", "stats", "checks", "verdict", "items"})
         self.assertEqual(set(preview["blocks"][0]), {
             "color", "machine_name", "machine_color", "stop", "trims", "stitches", "minutes", "thread_length", "hint", "runs"})
         self.assertEqual(set(preview["blocks"][0]["runs"][0]), {"item", "points"})
@@ -308,6 +308,8 @@ class ContractTest(ServerTest):
         answer = self.call("POST", "/api/sheet", self.design())
         self.assertEqual((answer.status, answer.headers["Content-Type"].split(";")[0]), (200, "text/html"))
         self.assertIn("Emma&#x27;s bib", answer.content.decode())
+        self.assertIn("2.36 × 3.15 in", answer.content.decode())
+        self.assertIn("60 × 80 mm", self.call("POST", "/api/sheet?unit=mm", self.design()).content.decode())
         project = self.design()
         self.ok("POST", "/api/stitch", project)
         self.assertIn("<h1>Another name</h1>", self.call("POST", "/api/sheet", {**project, "name": "Another name"}).content.decode())
@@ -361,6 +363,11 @@ class BusyTest(ServerTest):
         self.assert_error(older.result(SLOW), 409)
         self.assertEqual(newer.result(SLOW).status, 200)
         self.assertEqual(self.digitizer.finished, 1)
+
+    def test_picture_of_a_style(self) -> None:
+        answer = self.call("POST", "/api/style-picture", self.picture("a"))
+        self.assertEqual((answer.status, answer.headers["Content-Type"], answer.content[:4]), (200, "image/png", b"\x89PNG"))
+        self.assert_error(self.call("POST", "/api/style-picture", self.design()), 400)
 
     def test_everything_else_is_fast(self) -> None:
         self.ok("PUT", "/api/projects/saved", self.design(project_id="saved"))

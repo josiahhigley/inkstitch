@@ -109,7 +109,7 @@ export async function printSheet() {
   }
   app.update();
   try {
-    const page = new DOMParser().parseFromString(await api.sheet(editor.project), 'text/html');
+    const page = new DOMParser().parseFromString(await api.sheet(editor.project, unit()), 'text/html');
     showSheet(page);
     // pictures have to be there before the printer dialog opens
     await Promise.all([...document.getElementById('sheet').shadowRoot.querySelectorAll('img')].map((image) => image.decode().catch(() => {})));

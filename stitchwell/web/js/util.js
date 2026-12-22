@@ -56,6 +56,18 @@ export function parseLength(text, unit) {
   return amount > 0 && Number.isFinite(amount) ? amount * factor : null;
 }
 
+// All sentences of the server have their lengths in mm: "13 mm" or "60 × 80 mm".  units.py does the same for the printed sheet.
+export function inUnits(text, unit) {
+  if (unit === 'mm' || !text) return text;
+  return text.replace(/(?:(\d+(?:\.\d+)?) × )?(\d+(?:\.\d+)?) mm\b/g, (_, width, length) => `${width ? `${inches(Number(width))} × ` : ''}${inches(Number(length))} in`);
+}
+
+export function longDuration(minutes) {
+  if (minutes < 60) return plural(Math.max(1, Math.round(minutes)), 'minute');
+  const rounded = Math.round(minutes / 5) * 5;
+  return plural(Math.floor(rounded / 60), 'hour') + (rounded % 60 ? ` ${rounded % 60} minutes` : '');
+}
+
 export function duration(minutes) {
   if (minutes < 60) return `${Math.max(1, Math.round(minutes))} min`;
   const hours = Math.floor(minutes / 60);

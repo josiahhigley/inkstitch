@@ -12,7 +12,7 @@ import {startProject} from './flow.js';
 import {icon} from './icons.js';
 import {newItem, newProject, Session, textSettings} from './session.js';
 import {sessionCanvas} from './snapshot.js';
-import {app, setSetting, threadOf, unit} from './state.js';
+import {app, said, setSetting, threadOf, unit} from './state.js';
 import {ThreadPicker, resetPicker} from './threadpicker.js';
 import {Button, closeDialog, openDialog, openPopover, Segmented, SewingLine, Slider, toast} from './ui.js';
 import {clamp, copy, debounce, inches, inUnit, newId, round, shorten, sizeText} from './util.js';
@@ -240,7 +240,7 @@ function Lettering() {
           label: 'Lines', value: settings.align, compact: true, options: [['left', 'Left', 'alignLeft'], ['center', 'Center', 'alignCenter'], ['right', 'Right', 'alignRight']], onChange: (align) => set({align}, 'now'),
         })),
         mode === 'name' && Slider({
-          label: 'Space between letters', value: settings.letter_spacing, min: -2, max: 6, step: 0.5, text: settings.letter_spacing ? `${settings.letter_spacing > 0 ? '+' : '−'}${inUnit(Math.abs(settings.letter_spacing), 'mm')} mm` : 'Normal',
+          label: 'Space between letters', value: settings.letter_spacing, min: -2, max: 6, step: 0.5, text: settings.letter_spacing ? `${settings.letter_spacing > 0 ? '+' : '−'}${inUnit(Math.abs(settings.letter_spacing), unit())} ${unit()}` : 'Normal',
           onInput: (value) => set({letter_spacing: value}, 'later'),
         }),
         ThreadButtons(info)),
@@ -252,7 +252,7 @@ function Lettering() {
           size && h('span', {class: classes('preview-size', tooLarge && 'warn')}, tooLarge ? `${sizeText(size.width, size.height, unit())}: too big for the hoop` : sizeText(size.width, size.height, unit()))),
         own ? h('p', {class: 'own-letters'}, 'This monogram has its own letters, so there is no font to choose.') : FontList(fonts, settings))),
     h('footer', {class: 'dialog-buttons'},
-      (info?.notes?.[0] || font?.note) && h('p', {class: 'foot-note'}, info?.notes?.[0] || font.note), h('span', {class: 'spacer'}),
+      (info?.notes?.[0] || font?.note) && h('p', {class: 'foot-note'}, said(info?.notes?.[0] || font.note)), h('span', {class: 'spacer'}),
       Button({label: 'Cancel', onClick: closeDialog}),
       Button({label: draft.waiting ? 'One moment…' : isNew ? 'Add to the hoop' : 'Done', kind: 'primary', disabled: !settings.text.trim() || draft.waiting, onClick: finish})),
   ];

@@ -14,17 +14,18 @@ from PIL import Image
 from stitchwell.applique import CUT_OUT, PLACE
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
-from stitchwell.sheet import _duration, color_sheet
+from stitchwell.sheet import color_sheet
+from stitchwell.units import duration, in_unit
 
 from .appliques import circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 
 class SheetTest(FolderTest):
-    def sheet(self, width: float, height: float, colors: List[str] = ["#ed171f", "#0a55a3"], **project: Any) -> str:
+    def sheet(self, width: float, height: float, colors: List[str] = ["#ed171f", "#0a55a3"], unit: str = "in", **project: Any) -> str:
         (self.folder / "rose.pes").write_bytes(design_bytes(width, height, colors, spacing=4))
         service = Service(str(self.folder))
-        return color_sheet(service.result(Project(items=[Item(type="design", file="rose.pes")], **project)))
+        return color_sheet(service.result(Project(items=[Item(type="design", file="rose.pes")], **project)), unit)
 
     def picture_size(self, sheet: str) -> Tuple[float, float]:
         found = re.search(r'class="picture" style="width:([\d.]+)mm;height:([\d.]+)mm"', sheet)
@@ -33,7 +34,7 @@ class SheetTest(FolderTest):
 
     def test_what_is_needed_at_the_machine(self) -> None:
         sheet = self.sheet(60, 80, name="Emma's bib", fabric="towel")
-        for words in ("Emma&#x27;s bib", "Emmas-bib", "60 × 80 mm (2.4 × 3.1 in)", "1 thread change<", "5 × 7 in hoop", "Red", "Blue", "two layers",
+        for words in ("Emma&#x27;s bib", "Emmas-bib", "2.36 × 3.15 in", "1 thread change<", "5 × 7 in hoop", "Red", "Blue", "two layers",
                       "Water-soluble film", "75/11", "background:#ed171f", "minutes"):
             self.assertIn(words, sheet)
         self.assertLess(sheet.index("background:#ed171f"), sheet.index("background:#0a55a3"))
@@ -67,17 +68,39 @@ class SheetTest(FolderTest):
         (self.folder / "rose.pes").write_bytes(design_bytes(90, 90, spacing=0.2))
         rose = Item(type="design", file="rose.pes", x=-10, y=-30.4)
         result = Service(str(self.folder)).result(Project(items=[rose], fabric="baby"))
-        sheet = color_sheet(result)
+        sheet = color_sheet(result, "mm")
         self.assertIn(f"<dd>{result.stats.stabilizer}</dd>", sheet)
         self.assertIn("two layers", result.stats.stabilizer)
-        self.assertIn("Move it 30 mm (1.2 in) up and 10 mm (0.4 in) left with the arrows", sheet)
+        self.assertIn("Move it 30 mm up and 10 mm left with the arrows", sheet)
+        self.assertIn("Move it 1.2 in up and 0.4 in left with the arrows", color_sheet(result, "in"))
         rose.x = -12.5
-        self.assertIn("and 13 mm (0.5 in) left", color_sheet(Service(str(self.folder)).result(Project(items=[rose]))))
+        self.assertIn("and 13 mm left", color_sheet(Service(str(self.folder)).result(Project(items=[rose])), "mm"))
         self.assertNotIn("Position", self.sheet(60, 80))
         # turned for the machine it is as long as the hoop
         (self.folder / "long.pes").write_bytes(design_bytes(170, 60))
         long = Item(type="design", file="long.pes", x=20)
         self.assertIn("there is no room to move it", color_sheet(Service(str(self.folder)).result(Project(items=[long]))))
+
+    def test_only_the_unit_which_is_chosen(self) -> None:
+        def text(sheet: str) -> str:
+            return re.sub(r"<style>.*?</style>|<[^>]*>", " ", sheet, flags=re.DOTALL)
+
+        # a design which is off center, on a cap, which has a length in its recipe
+        (self.folder / "rose.pes").write_bytes(design_bytes(60, 40))
+        project = Project(items=[Item(type="design", file="rose.pes", x=20, y=-30)], fabric="cap")
+        result = Service(str(self.folder)).result(project)
+        for unit, other, words in (("in", r"\d (mm|cm|m)\b", ("2.36 × 1.57 in", "below 1.77 in high", "1.2 in up and 0.8 in right", "is 2 in long")),
+                                   ("mm", r"\d (in|yd)\b(?! hoop)", ("60 × 40 mm", "below 45 mm high", "30 mm up and 20 mm right", "is 5 cm long"))):
+            page = text(color_sheet(result, unit))
+            self.assertNotRegex(page, other)
+            for expected in words:
+                self.assertIn(expected, page)
+
+    def test_lengths_in_sentences(self) -> None:
+        for before, after in (("It is 130.4 × 170 mm, the hoop has 130 × 180 mm.", "It is 5.13 × 6.69 in, the hoop has 5.12 × 7.09 in."),
+                              ("Make it 25.4 mm", "Make it 1.0 in"), ("Only 13 mm high", "Only 0.51 in high"), ("5 mmm, 5 hoops", "5 mmm, 5 hoops")):
+            self.assertEqual(in_unit(before, "in"), after)
+            self.assertEqual(in_unit(before, "mm"), before)
 
     def test_steps_of_an_applique(self) -> None:
         steps = [("#ff9900", [circle(35)]), ("#fff08d", [circle(35)]), ("#ffc8c8", [satin_circle(35)]), ("#000000", [satin_circle(3)])]
@@ -92,7 +115,7 @@ class SheetTest(FolderTest):
     def test_time_is_rounded_as_in_the_app(self) -> None:
         for minutes, text in ((1, "1 minute"), (45, "45 minutes"), (60, "1 hour"), (83, "1 hour 25 minutes"), (118, "2 hours"),
                               (152, "2 hours 30 minutes")):
-            self.assertEqual(_duration(minutes), text)
+            self.assertEqual(duration(minutes), text)
 
     def test_many_threads(self) -> None:
         colors = [f"#{red:02x}{green:02x}80" for red in (0, 80, 160, 240) for green in (0, 40, 80, 120, 160, 200, 240)]
