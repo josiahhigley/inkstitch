@@ -88,6 +88,7 @@ def _app_delegate(app: "App") -> None:
             def save() -> None:
                 app.save()
                 AppHelper.callAfter(application.replyToApplicationShouldTerminate_, True)
+                app.end()
 
             Thread(target=save).start()
             return TERMINATE_LATER

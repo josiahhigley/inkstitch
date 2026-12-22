@@ -5,15 +5,23 @@
 
 """The app without its window.  mac/check_on_mac.sh tries the window on a real Mac."""
 
+import logging
+import os
 import re
+import signal
+import subprocess
+import sys
+import time
 from http.client import HTTPConnection
 from pathlib import Path
-from typing import Iterator, List, Tuple
+from threading import Thread
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 
 from stitchwell import app
-from stitchwell.app import OnlyOne, Server
+from stitchwell.app import App, OnlyOne, Server
 
 
 @pytest.fixture
@@ -25,9 +33,9 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Server]:
     server.stop()
 
 
-def ask(server: Server, path: str, method: str = "GET") -> Tuple[int, bytes]:
+def ask(server: Server, path: str, method: str = "GET", body: Optional[bytes] = None) -> Tuple[int, bytes]:
     connection = HTTPConnection("127.0.0.1", server.port, timeout=10)
-    connection.request(method, path)
+    connection.request(method, path, body)
     answer = connection.getresponse()
     return answer.status, answer.read()
 
@@ -35,6 +43,15 @@ def ask(server: Server, path: str, method: str = "GET") -> Tuple[int, bytes]:
 def test_page(server: Server) -> None:
     status, page = ask(server, "/")
     assert status == 200 and b"<html" in page
+
+
+def test_errors_of_the_page_are_in_the_log(server: Server, caplog: pytest.LogCaptureFixture) -> None:
+    page = ask(server, "/")[1].decode()
+    # before all other scripts
+    assert page.index("/app/error") < page.index("js/app.js")
+    assert ask(server, "/app/error", "POST", "SyntaxError: Rosé http://127.0.0.1/js/stage.js:13:0".encode())[0] == 200
+    assert server.page_errors == ["SyntaxError: Rosé http://127.0.0.1/js/stage.js:13:0"]
+    assert "stage.js:13:0" in caplog.text
 
 
 def test_only_the_page_gets_opened_files(server: Server, tmp_path: Path) -> None:
@@ -92,3 +109,117 @@ def test_logs_have_their_own_folder(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("STITCHWELL_HOME", raising=False)
     assert app.log_folder() != app.data_folder()
     assert not str(app.log_folder()).startswith(str(app.data_folder()))
+
+
+# ---- the window ----
+
+class FakeWindow:
+    """A window with a page which is always on the same screen."""
+
+    def __init__(self, app_: App, screen: Optional[str]):
+        self.app = app_
+        self.screen = screen
+        self.html = ""
+        self.left = 0
+        self.closed = 0
+        self.leave: Callable[[], None] = lambda: None
+        self.events = SimpleNamespace(loaded=self)
+
+    def __iadd__(self, handler: Callable[[], None]) -> "FakeWindow":
+        self.loaded = handler
+        return self
+
+    def load_url(self, _url: str) -> None:
+        Thread(target=self.loaded, daemon=True).start()
+
+    def load_html(self, html: str) -> None:
+        self.html = html
+
+    def evaluate_js(self, script: str) -> Any:
+        if script.endswith("app.screen"):
+            return self.screen
+        if "leave()" in script and script != app.PAGE_SCRIPT:
+            self.left += 1
+            self.leave()
+        return None
+
+    def destroy(self) -> None:
+        self.closed += 1
+
+
+@pytest.fixture
+def make_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Callable[[Optional[str]], App]]:
+    monkeypatch.setenv("STITCHWELL_HOME", str(tmp_path))
+    monkeypatch.setattr(app, "PAGE_TIMEOUT", 1)
+    # It would end the tests
+    monkeypatch.setattr(App, "end", lambda self: None)
+    apps: List[App] = []
+
+    def make(screen: Optional[str]) -> App:
+        apps.append(App([]))
+        apps[-1].window = FakeWindow(apps[-1], screen)
+        return apps[-1]
+
+    yield make
+    for made in apps:
+        if made.server:
+            made.server.stop()
+
+
+def test_start(make_app: Callable[[Optional[str]], App], caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    started = make_app("start")
+    started._begin()
+    assert started._ready.is_set() and not started.window.html
+    assert "Ready after" in caplog.text
+
+
+@pytest.mark.parametrize("screen", [None, "loading", "broken"])
+def test_a_page_which_does_not_start(make_app: Callable[[Optional[str]], App], caplog: pytest.LogCaptureFixture, screen: Optional[str]) -> None:
+    caplog.set_level(logging.INFO)
+    broken = make_app(screen)
+    broken._begin()
+    assert not broken._ready.is_set()
+    assert "can’t start" in broken.window.html
+    assert "The app can't start" in caplog.text and "Ready after" not in caplog.text
+
+
+def test_a_second_click_on_the_red_button_waits_for_the_last_change(make_app: Callable[[Optional[str]], App]) -> None:
+    closed = make_app("hoop")
+    closed._begin()
+    saved: List[float] = []
+
+    def save() -> None:
+        time.sleep(0.5)
+        saved.append(time.monotonic())
+
+    closed.window.leave = save
+    assert not closed._closing()
+    time.sleep(0.1)
+    assert not closed._closing()
+    # Cmd+Q
+    closed.save()
+    assert len(saved) == 1
+    deadline = time.monotonic() + 5
+    while not closed.window.closed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    assert closed.window.left == 1 and closed.window.closed == 1
+    assert closed._closing()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="needs signals")
+def test_an_app_which_hangs_can_say_where(tmp_path: Path) -> None:
+    """The scripts for the Mac send this signal."""
+    process = subprocess.Popen([sys.executable, "-m", "stitchwell", "--serve", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               env={**os.environ, "STITCHWELL_HOME": str(tmp_path), "PYTHONUNBUFFERED": "1"})
+    try:
+        assert process.stdout and process.stderr
+        assert process.stdout.readline().startswith("Open http://127.0.0.1:")
+        process.send_signal(signal.SIGUSR2)
+        time.sleep(0.5)
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        output = process.communicate(timeout=10)[1]
+    assert "most recent call first" in output and "in serve" in output

@@ -26,6 +26,9 @@ FONTS_COMMIT="084eac038bf1af5a3a8b881a6cf0cc3340cf6e9b"
 FONTS_URL="https://codeload.github.com/inkstitch/embroidery-fonts/tar.gz/$FONTS_COMMIT"
 BUNDLE_ID="io.github.josiahhigley.stitchwell"
 MINIMUM_MACOS=14
+# The first time macOS checks every library
+SELF_TEST_SECONDS=900
+START_SECONDS=90
 # Needed while installing: downloads, the unpacked parts, the new and the old version
 SPACE_MB=1500
 
@@ -33,6 +36,10 @@ WORK="$HOME/Library/Caches/Stitchwell-install"
 LOG_FOLDER="$HOME/Library/Logs/Stitchwell"
 LOG="$LOG_FOLDER/install.log"
 PROJECTS="$HOME/Library/Application Support/Stitchwell"
+# A new version which could not be installed, for check_on_mac.sh
+FAILED="$WORK/failed.app"
+# How macOS has to start the app from here, see check_mac
+native=
 
 usage() {
     cat <<'TEXT'
@@ -81,10 +88,18 @@ finish() {
         pkill -P "$download_pid" 2>/dev/null || true
         kill "$download_pid" 2>/dev/null || true
     fi
-    [ "${locked:-}" != yes ] || rm -rf "$WORK/new" "$WORK/lock"
+    if [ "${locked:-}" = yes ]; then
+        if [ "$status" -ne 0 ] && [ -f "$WORK/new/Stitchwell.app/Contents/Resources/check/check_on_mac.sh" ]; then
+            mv "$WORK/new/Stitchwell.app" "$FAILED" || true
+        fi
+        rm -rf "$WORK/new" "$WORK/lock"
+    fi
     if [ "$status" -ne 0 ] && [ -f "$LOG" ]; then
-        printf '\nNothing on this Mac was changed. You can run the same line again, it continues where it stopped.\n' >&2
+        printf '\n' >&2
+        [ -n "${changed:-}" ] || printf 'Nothing on this Mac was changed. ' >&2
+        printf 'You can run the same line again, it continues where it stopped.\n' >&2
         printf 'If it keeps failing, send this file to the person who helps you:\n   %s\n' "$LOG" >&2
+        [ ! -d "$FAILED" ] || printf 'This line finds out more:\n   bash "%s"\n' "$FAILED/Contents/Resources/check/check_on_mac.sh" >&2
         printf '\nIts last lines are:\n' >&2
         tail -n 12 "$LOG" | LC_ALL=C cut -b 1-300 | sed 's/^/   /' >&2
         printf '\n' >&2
@@ -237,6 +252,8 @@ check_mac() {
     else
         architecture=x86_64
     fi
+    # Such a Terminal would also start the half of our launcher which is for Intel processors
+    [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" != 1 ] || native="arch -arm64"
     [ "$(id -u)" -ne 0 ] || die "Please run this without sudo, as the person who will use the app."
 
     local free
@@ -280,24 +297,30 @@ quit_app() {
 }
 
 sign() {
+    # Some programs which run a terminal put the mark on every file that is written in it
     quietly xattr -cr "$1" || true
     # No certificate, only the seal which macOS wants to see.  The requirement lets macOS recognize the next version as the
     # same app, so it doesn't ask again for the folders and USB sticks.
     quietly codesign --force --sign - --identifier "$BUNDLE_ID" --requirements "=designated => identifier \"$BUNDLE_ID\"" "$1" ||
         quietly codesign --force --sign - "$1" || die "macOS could not sign the app."
+    # The files which codesign has written
+    quietly xattr -cr "$1" || true
     quietly codesign --verify --deep --strict --verbose=2 "$1" || die "The signature of the app is not valid."
 }
 
 self_test() {
     local pid seconds=0 status=0
     log "Self-test"
-    STITCHWELL_QUIET=1 "$1/Contents/MacOS/Stitchwell" --self-test >>"$LOG" 2>&1 </dev/null &
+    # shellcheck disable=SC2086
+    STITCHWELL_QUIET=1 $native "$1/Contents/MacOS/Stitchwell" --self-test >>"$LOG" 2>&1 </dev/null &
     pid=$!
-    # macOS checks every library when it sees it for the first time
     while kill -0 "$pid" 2>/dev/null; do
         seconds=$((seconds + 1))
-        if [ "$seconds" -gt 900 ]; then
+        if [ "$seconds" -gt "$SELF_TEST_SECONDS" ]; then
+            describe_hang "$pid"
             kill -KILL "$pid" 2>/dev/null || true
+            # Without this bash tells her about it in its own words
+            wait "$pid" 2>/dev/null || true
             die "The new version does not react."
         fi
         [ ! -t 1 ] || printf '\r   %s seconds ' "$seconds"
@@ -325,21 +348,44 @@ log_crash() {
     grep -E '"(exception|termination|asi|osVersion|symbol)"' "$report" | head -n 40 | cut -c 1-400 >>"$LOG" || true
 }
 
-times_ready() {
-    { grep 'Ready after' "$LOG_FOLDER/stitchwell.log" 2>/dev/null || true; } | wc -l
+# What a Stitchwell does which doesn't go on.  First macOS looks at it from the outside, then every thread of Python tells where it is.
+describe_hang() {
+    local sampler tries=0
+    log "Process $1 hangs"
+    sample "$1" 2 -file "$WORK/new/sample.txt" >/dev/null 2>&1 </dev/null &
+    sampler=$!
+    while [ "$tries" -lt 20 ] && kill -0 "$sampler" 2>/dev/null; do
+        tries=$((tries + 1))
+        sleep 1
+    done
+    kill -KILL "$sampler" 2>/dev/null || true
+    wait "$sampler" 2>/dev/null || true
+    head -n 120 "$WORK/new/sample.txt" 2>/dev/null | LC_ALL=C cut -b 1-200 >>"$LOG" || true
+    kill -USR2 "$1" 2>/dev/null || true
+    sleep 1
 }
 
-# Starts the app and waits for its window
+times_logged() {
+    { grep "$1" "$LOG_FOLDER/stitchwell.log" 2>/dev/null || true; } | wc -l
+}
+
+# Starts the app and waits until its page is there
 start_app() {
-    local app="$1" before seconds=0
-    before="$(times_ready)"
+    local app="$1" ready failed pid seconds=0
+    ready="$(times_logged "Ready after")"
+    failed="$(times_logged "The app can't start")"
     quietly open "$app" || { note "Please open it from there."; return; }
-    while [ "$(times_ready)" = "$before" ]; do
+    while [ "$(times_logged "Ready after")" = "$ready" ]; do
         seconds=$((seconds + 1))
-        if [ "$seconds" -gt 60 ]; then
-            note "But its window did not open. This line finds out more:"
+        # The app itself gives up after 45 seconds
+        if [ "$seconds" -gt "$START_SECONDS" ] || [ "$(times_logged "The app can't start")" != "$failed" ]; then
+            note "But it does not start properly. This line finds out more:"
             note "bash \"$app/Contents/Resources/check/check_on_mac.sh\""
+            if [ "$seconds" -gt "$START_SECONDS" ]; then
+                for pid in $(pgrep -U "$(id -u)" -x Stitchwell || true); do describe_hang "$pid"; done
+            fi
             tail -n 40 "$LOG_FOLDER/stitchwell.log" >>"$LOG" 2>/dev/null || true
+            tail -n 80 "$LOG_FOLDER/output.log" >>"$LOG" 2>/dev/null || true
             return
         fi
         sleep 1
@@ -347,17 +393,32 @@ start_app() {
     log "The window was ready after about $seconds seconds"
 }
 
+stop_on_signals() {
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+}
+
 put_in_place() {
-    local new="$1" target="$2" old="$WORK/new/old.app"
+    # Not in $WORK/new, so that finish() never deletes the only app which works
+    local new="$1" target="$2" old="$WORK/old.app"
+    # Ctrl+C or closing the window must not stop it when there is no app or only a half one
+    trap '' INT TERM HUP
     if [ -e "$target" ]; then
         is_stitchwell "$target" || die "There is another program with the name $target."
+        rm -rf "$old"
         mv "$target" "$old" 2>>"$LOG" || die "macOS did not allow Terminal to replace the old version. Please drag Stitchwell from the Applications folder to the Trash (your projects are kept), then run this again."
     fi
     if ! mv "$new" "$target" 2>>"$LOG"; then
-        [ ! -e "$old" ] || mv "$old" "$target"
+        rm -rf "$target" 2>>"$LOG" || true
+        if [ -e "$old" ] && { [ -e "$target" ] || ! mv "$old" "$target" 2>>"$LOG"; }; then
+            changed=yes
+            die "The app could not be copied to $(dirname "$target"). The old version is here now: $old"
+        fi
         die "The app could not be copied to $(dirname "$target")."
     fi
+    changed=yes
     rm -rf "$old"
+    stop_on_signals
     local register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
     [ ! -x "$register" ] || quietly "$register" -f "$target" || true
 }
@@ -374,6 +435,15 @@ uninstall() {
     rm -rf "$WORK"
     if [ -n "$found" ]; then say "Stitchwell has been removed."; else say "Stitchwell is not installed."; fi
     [ ! -d "$PROJECTS" ] || note "The projects are still here: $PROJECTS"
+}
+
+start_time() {
+    LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null || true
+}
+
+# When a Mac was switched off during an installation, the number in the lock can belong to any other program
+is_installing() {
+    [ -s "$WORK/lock/started" ] && [ "$(start_time "$(cat "$WORK/lock/pid")")" = "$(cat "$WORK/lock/started")" ]
 }
 
 main() {
@@ -397,14 +467,14 @@ main() {
     done
 
     mkdir -p "$WORK" "$LOG_FOLDER"
-    if ! mkdir "$WORK/lock" 2>/dev/null && kill -0 "$(cat "$WORK/lock/pid" 2>/dev/null)" 2>/dev/null; then
+    if ! mkdir "$WORK/lock" 2>/dev/null && is_installing; then
         die "Stitchwell is already being installed in another window."
     fi
     locked=yes
     echo $$ >"$WORK/lock/pid"
+    start_time $$ >"$WORK/lock/started"
     trap finish EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
+    stop_on_signals
     [ ! -f "$LOG" ] || mv "$LOG" "$LOG_FOLDER/install.previous.log"
     printf 'Stitchwell, %s\n' "$(date)" >"$LOG"
 
@@ -414,10 +484,10 @@ main() {
     fi
 
     printf '\nStitchwell for the Mac\n'
+    rm -rf "$WORK/new" "$FAILED"
     check_mac
 
     local archive=""
-    rm -rf "$WORK/new"
     mkdir -p "$WORK/new"
     if [ -z "$source" ]; then
         say "1 of 5  Looking for the newest version"
@@ -442,6 +512,7 @@ main() {
     say "3 of 5  Putting the app together"
     local python="$WORK/new/python/bin/python3.12" app="$WORK/new/Stitchwell.app"
     tar -xzf "$WORK/downloads/$(awk '!/^#/ {print $3; exit}' "$list" | sed 's,.*/,,')" -C "$WORK/new" 2>>"$LOG" || die "Python could not be unpacked."
+    quietly xattr -cr "$WORK/new/python" || true
     # STITCHWELL_TEST_PYTHON: for tests on other systems, where the Python for the Mac can't run
     quietly "${STITCHWELL_TEST_PYTHON:-$python}" -I "$mac/assemble.py" --app "$app" --source "$source" ${archive:+--source-archive "$archive"} \
         --python "$WORK/new/python" --list "$list" --downloads "$WORK/downloads" --fonts "$fonts" || die "The app could not be put together."

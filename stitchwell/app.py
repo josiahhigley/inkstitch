@@ -34,8 +34,12 @@ import platformdirs
 NAME = "Stitchwell"
 MAC = sys.platform == "darwin"
 START_TIMEOUT = 60
+# How long the page may take until it shows something, on an old Mac which has just been started
+PAGE_TIMEOUT = 45
 # How long the last change may take to be saved when the app is closed
 SAVE_TIMEOUT = 3
+# How long macOS gets to end the app when everything is saved
+END_TIMEOUT = 2
 
 logger = logging.getLogger("stitchwell")
 
@@ -60,6 +64,9 @@ def main(arguments: Optional[List[str]] = None) -> int:
     # Old versions of macOS add "-psn_0_12345"
     options = parser.parse_args([argument for argument in arguments or sys.argv[1:] if not argument.startswith("-psn")])
 
+    if hasattr(signal, "SIGUSR2"):
+        # Shows what every thread does.  install.sh and check_on_mac.sh ask for it when the app hangs.
+        faulthandler.register(signal.SIGUSR2)
     if options.self_test:
         from .self_test import self_test
         return self_test()
@@ -125,6 +132,8 @@ class Server:
         self.saving = 0
         self._saving_lock = Lock()
         self._opened: List[str] = []
+        # What went wrong in the page, the first thing first
+        self.page_errors: List[str] = []
         self.on_open: Callable[[List[str]], None] = lambda paths: None
         self._add_routes()
         self._server = make_server("127.0.0.1", port, self._count_changes, threaded=True)
@@ -177,6 +186,19 @@ class Server:
             self.on_open([str(path) for path in request.get_json()])
             return {"ok": True}
 
+        def page_error() -> Dict[str, bool]:
+            error = request.get_data(as_text=True)[:2000]
+            self.page_errors.append(error)
+            logger.error("In the page: %s", error)
+            return {"ok": True}
+
+        def watch_page(response: Response) -> Response:
+            if request.path == "/":
+                response.set_data(response.get_data().replace(b"<head>", b"<head>" + ERROR_SCRIPT.encode(), 1))
+            return response
+
+        self.app.after_request(watch_page)
+        self.app.add_url_rule("/app/error", "app_error", page_error, methods=["POST"])
         self.app.add_url_rule("/app/opened/<int:number>", "app_opened", opened)
         self.app.add_url_rule("/app/open", "app_open", open_files, methods=["POST"])
 
@@ -294,6 +316,25 @@ MENUS: List[Tuple[str, List[Command]]] = [
 # The keys which do the same in the page.  The keys of the menu are used if there is none.
 PAGE_KEYS = {"delete": "Backspace", "zoom-in": "=", "shortcuts": "?"}
 
+# The first script of the page: what fails in the others comes into the log, because the window has no console.  It only uses what
+# every browser knows, so that it works when they don't.
+ERROR_SCRIPT = """<script>
+(function () {
+  var left = 20;
+  function report(event) {
+    var error = event.error || event.reason, target = event.target || {}, text = event.message || String(error);
+    if (event.filename) text += ' ' + event.filename + ':' + event.lineno + ':' + event.colno;
+    if (target.tagName === 'SCRIPT' || target.tagName === 'LINK') text = 'Not loaded: ' + (target.src || target.href);
+    // The second one is only a remark about sizes which change while the window is painted
+    else if (target.tagName || /^ResizeObserver loop/.test(text)) return;
+    if (error && error.stack) text += '\\n' + error.stack;
+    if (left-- > 0) fetch('/app/error', {method: 'POST', body: text}).catch(function () {});
+  }
+  addEventListener('error', report, true);
+  addEventListener('unhandledrejection', report);
+})();
+</script>"""
+
 # Commands and files come to the page as events of the window: "stitchwell-command" with the name as detail and
 # "stitchwell-files" with a list of files.  If nobody calls preventDefault(), the page gets the key or a drop instead.
 PAGE_SCRIPT = """
@@ -371,6 +412,7 @@ class App:
         self._waiting_lock = Lock()
         self._ready = Event()
         self._leaving = Lock()
+        self._saved = False
         self._can_close = False
 
     def run(self) -> int:
@@ -406,8 +448,9 @@ class App:
             self.only_one.announce(self.server)
             self.window.events.loaded += self._page_is_loaded
             self.window.load_url(self.server.url)
-            if not self._ready.wait(START_TIMEOUT):
-                raise TimeoutError("The page was not loaded")
+            if not self._ready.wait(PAGE_TIMEOUT):
+                raise TimeoutError("The page shows nothing")
+            # install.sh waits for these words, or for those below
             logger.info("Ready after %.1f seconds", time.monotonic() - started)
         except Exception:
             logger.exception("The app can't start")
@@ -421,8 +464,11 @@ class App:
     def _page_is_loaded(self) -> None:
         """Also after the page was loaded again"""
         self._run_script(PAGE_SCRIPT)
-        deadline = time.monotonic() + START_TIMEOUT / 2
-        while self._run_script("window.stitchwell?.app.screen") in (None, "loading") and time.monotonic() < deadline:
+        deadline = time.monotonic() + PAGE_TIMEOUT
+        # "broken": the page itself says that it can't start.  None: its scripts did not run.
+        while self._run_script("window.stitchwell?.app.screen") in (None, "loading", "broken"):
+            if time.monotonic() > deadline:
+                return
             time.sleep(0.1)
         self._ready.set()
 
@@ -508,13 +554,30 @@ class App:
 
     def close(self) -> None:
         self.save()
-        self._can_close = True
+        with self._leaving:
+            if self._can_close:
+                return
+            self._can_close = True
         self.window.destroy()
+        self.end()
+
+    def end(self) -> None:
+        """Everything is saved.  macOS may only notice that the app has ended when the next thing happens, for example a click."""
+        time.sleep(END_TIMEOUT)
+        logger.warning("macOS did not end the app")
+        self.finish()
+        os._exit(0)
 
     def save(self) -> None:
-        """Let the page save the last change.  Not for the main thread."""
-        if not self._leaving.acquire(blocking=False) or not self._ready.is_set() or not self.server:
+        """Let the page save the last change.  Not for the main thread.  Whoever comes second waits for the first one."""
+        if not self._ready.is_set() or not self.server:
             return
+        with self._leaving:
+            if not self._saved:
+                self._save_last_change(self.server)
+                self._saved = True
+
+    def _save_last_change(self, server: Server) -> None:
         done = Event()
 
         def leave() -> None:
@@ -525,7 +588,7 @@ class App:
         done.wait(SAVE_TIMEOUT)
         deadline = time.monotonic() + SAVE_TIMEOUT
         time.sleep(0.15)
-        while self.server.saving and time.monotonic() < deadline:
+        while server.saving and time.monotonic() < deadline:
             time.sleep(0.05)
 
     def finish(self) -> None:
@@ -550,6 +613,8 @@ class App:
             logger.info("Somebody asks the app to quit")
             Thread(target=self.close, daemon=True).start()
             time.sleep(3 * SAVE_TIMEOUT)
+            logger.error("The app hangs, see output.log")
+            faulthandler.dump_traceback()
             os._exit(1)
 
         Thread(target=wait, daemon=True).start()

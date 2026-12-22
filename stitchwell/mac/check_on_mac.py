@@ -10,14 +10,17 @@ check_on_mac.py photo <photo> <folder>  the subject of a photo
 check_on_mac.py window <folder>         start the app, describe its window and take pictures of it
 check_on_mac.py design <file>           write a design
 check_on_mac.py opened <folder>         ask the app which works in this folder what it has opened
+check_on_mac.py quit <process>          let macOS ask this app to quit, like Cmd+Q
 
 Lines which start with RESULT are for the summary.  Whatever fails is printed, and the rest goes on.
 """
 
+import faulthandler
 import json
 import logging
 import os
 import re
+import signal
 import sys
 import time
 import traceback
@@ -39,9 +42,6 @@ FACTS = """(() => {
   const canvas = document.createElement('canvas');
   const gl = canvas.getContext('webgl2');
   const info = gl && gl.getExtension('WEBGL_debug_renderer_info');
-  const check = window.stitchwellCheck = {frames: 0, errors: []};
-  addEventListener('error', (event) => check.errors.push(`${event.message} ${event.filename}:${event.lineno}`));
-  addEventListener('unhandledrejection', (event) => check.errors.push(String(event.reason)));
   return JSON.stringify({
     webgl2: !!gl, renderer: gl ? gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) : '', agent: navigator.userAgent,
     size: `${innerWidth} x ${innerHeight}`, pixels: devicePixelRatio, dark: matchMedia('(prefers-color-scheme: dark)').matches,
@@ -51,6 +51,7 @@ FACTS = """(() => {
 STILL_BUSY = "!!window.stitchwell?.app.session?.busy"
 COUNT_FRAMES = """(() => {
   const started = performance.now();
+  window.stitchwellCheck = {frames: 0};
   const count = () => { window.stitchwellCheck.frames += 1; if (performance.now() - started < 1000) requestAnimationFrame(count); };
   requestAnimationFrame(count);
   return true;
@@ -143,13 +144,20 @@ class CheckedApp(app.App):
         super()._begin()
         if self._ready.is_set():
             result("ok", f"The page was ready {time.monotonic() - started:.1f} s after the window")
-            for what, look in (("The page", self._page), ("The menus", self._menu_bar), ("The frame of the window", self._frame),
-                               ("The picture of the page", self._picture_of_page), ("The picture of the window", self._picture_of_window)):
-                tried(what, look)
         else:
-            result("PROBLEM", "The page was not ready")
-        # On a Mac nothing after this is certain to run
-        self.close()
+            result("PROBLEM", f"The page was not ready after {time.monotonic() - started:.1f} s")
+        # The rest also tells why it was not ready
+        for what, look in (("The page", self._page), ("Errors in the page", self._errors), ("The menus", self._menu_bar),
+                           ("The frame of the window", self._frame), ("The picture of the page", self._picture_of_page),
+                           ("The picture of the window", self._picture_of_window)):
+            tried(what, look)
+        # Like the installer.  On a Mac nothing after this is certain to run.
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _errors(self) -> None:
+        """Also those from before it was ready.  They were printed when they came."""
+        errors = self.server.page_errors if self.server else []
+        result("PROBLEM" if errors else "ok", f"{len(errors)} errors in the page" + (f", first: {errors[0].splitlines()[0][:300]}" if errors else ""))
 
     def _page(self) -> None:
         facts: Dict[str, Any] = json.loads(self.window.evaluate_js(FACTS))
@@ -159,13 +167,15 @@ class CheckedApp(app.App):
         time.sleep(1.5)
         while self.window.evaluate_js(STILL_BUSY) and time.monotonic() < deadline:
             time.sleep(0.2)
-        self.window.evaluate_js(COUNT_FRAMES)
-        time.sleep(1.5)
-        after: Dict[str, Any] = json.loads(self.window.evaluate_js(AFTER_WORK))
-        print(after)
-        slow = after["frames"] < 25
-        result("PROBLEM" if after["errors"] or slow else "ok", f"{after['frames']} frames per second, page \"{after['screen']}\", "
-               f"{len(after['errors'])} errors in the page")
+        after: Dict[str, Any] = {"frames": 0}
+        for _ in range(3):
+            # The first pictures of the hoop take longer
+            if after["frames"] < 25:
+                self.window.evaluate_js(COUNT_FRAMES)
+                time.sleep(1.5)
+                after = json.loads(self.window.evaluate_js(AFTER_WORK))
+                print(after)
+        result("PROBLEM" if after["frames"] < 25 else "ok", f"{after['frames']} frames per second, page \"{after.get('screen')}\"")
 
     def _menu_bar(self) -> None:
         if not app.MAC:
@@ -214,7 +224,7 @@ class CheckedApp(app.App):
             raise TimeoutError("WebKit did not answer")
         if answers[0] is None:
             raise ValueError(answers[1])
-        self._save(AppKit.NSBitmapImageRep.imageRepWithData_(answers[0]), "stitchwell-page.jpg")
+        self._save_picture(AppKit.NSBitmapImageRep.imageRepWithData_(answers[0]), "stitchwell-page.jpg")
 
     def _picture_of_window(self) -> None:
         """An app may take pictures of its own windows, at least until Apple removes this function."""
@@ -233,9 +243,9 @@ class CheckedApp(app.App):
         if picture is None:
             result("note", "macOS did not give a picture of the whole window, see stitchwell-page.jpg")
         else:
-            self._save(picture, "stitchwell-window.jpg")
+            self._save_picture(picture, "stitchwell-window.jpg")
 
-    def _save(self, picture: Any, name: str) -> None:
+    def _save_picture(self, picture: Any, name: str) -> None:
         import AppKit
         from PIL import Image, ImageStat
         path = self.pictures / "picture.png"
@@ -286,10 +296,20 @@ def opened(folder: str) -> None:
         result("PROBLEM", "The app has no project with the design from the Finder")
 
 
+def quit_app(process: str) -> None:
+    """The only way to press Cmd+Q in another app for which nobody has to give a permission."""
+    import AppKit
+    other = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(process))
+    print("macOS has asked it to quit:", bool(other and other.terminate()))
+
+
 def main() -> None:
+    # For a part which hangs: "kill -USR2" shows what every thread does
+    faulthandler.register(signal.SIGUSR2)
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    parts: Dict[str, Callable[..., None]] = {"stick": stick, "photo": photo, "window": window, "design": design, "opened": opened}
+    parts: Dict[str, Callable[..., None]] = {"stick": stick, "photo": photo, "window": window, "design": design, "opened": opened,
+                                             "quit": quit_app}
     app.data_folder().mkdir(parents=True, exist_ok=True)
     tried(f"The check \"{sys.argv[1]}\"", lambda: parts[sys.argv[1]](*sys.argv[2:]))
     sys.stdout.flush()

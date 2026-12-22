@@ -21,7 +21,9 @@ jobs:
       - name: Install
         run: curl -fsSL "$SOURCE/install.sh" | bash -s -- --branch "$BRANCH" --no-open
 
+      # Also after an installation which has failed, then it says why
       - name: Check
+        if: ${{ !cancelled() }}
         run: curl -fsSL "$SOURCE/check_on_mac.sh" | bash -s -- --to "$RUNNER_TEMP/results"
 
       - name: Show the results
