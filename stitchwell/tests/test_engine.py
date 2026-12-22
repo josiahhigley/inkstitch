@@ -208,6 +208,21 @@ class EngineTest(TestCase):
         self.assertAlmostEqual(second.plan.bounding_box[0] - first.plan.bounding_box[0], 25 * 96 / 25.4, places=3)
         self.assertEqual(second.plan.color_blocks[0].color.to_hex_str().lower(), "#0000ff")
 
+    def test_a_shape_can_have_looser_rows(self) -> None:
+        """Photos ask for them, so the fabric stays soft."""
+        def stitches(params: Dict[str, str], angles: Dict[str, float]) -> List[Tuple[float, float]]:
+            shape = ArtShape("#ff0000", "M -10,-10 H 10 V 10 H -10 Z", "fill", box(-10, -10, 10, 10), params=params)
+            item = Item(type="picture", file="a.png", width=20, settings={"angles": angles})
+            plan = Engine(lambda file: file, lambda item, fabric: Artwork(20, 20, [shape])).stitch(Project(items=[item])).plan
+            assert plan
+            return [(stitch.x, stitch.y) for block in plan.color_blocks for stitch in block]
+
+        usual = stitches({"angle": "0"}, {})
+        loose = stitches({"angle": "0", "row_spacing_mm": "0.4", "fill_underlay_row_spacing_mm": "4"}, {})
+        self.assertLess(len(loose), 0.7 * len(usual))
+        # the angle she has chosen still counts
+        self.assertEqual(stitches({"angle": "0"}, {"#ff0000": 90}), stitches({"angle": "90"}, {}))
+
     def test_colors_which_are_switched_off_are_not_stitched(self) -> None:
         item = self.design("a.pes", [("#ff0000", 0), ("#00ff00", 200)])
         item.colors = {"#ff0000": None}

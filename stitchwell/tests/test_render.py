@@ -20,18 +20,21 @@ def rows(order: np.ndarray, color: str = "#e27022") -> Dict[str, Any]:
     return {"color": color, "runs": [{"points": np.array(points).ravel()}]}
 
 
-def picture(blocks: List[Dict[str, Any]], last_stitch: Optional[int] = None) -> np.ndarray:
-    return render_stitches(blocks, (0, 0, 20, 20), 8, margin_mm=1, last_stitch=last_stitch).astype(float)
+def picture(blocks: List[Dict[str, Any]], last_stitch: Optional[int] = None, size: float = 8) -> np.ndarray:
+    return render_stitches(blocks, (0, 0, 20, 20), size, margin_mm=1, last_stitch=last_stitch).astype(float)
 
 
 class RenderTest(TestCase):
-    def test_parts_of_an_area_meet_without_a_scratch(self) -> None:
+    def test_parts_of_an_area_meet_without_a_line(self) -> None:
         # The first part grows to the right, the second one to the left.  Nothing covers the last row.
-        whole = picture([rows(ROWS)])[80, 16:160, 2]
-        parts = picture([rows(np.concatenate([ROWS[:50], ROWS[:49:-1]]))])[80, 16:160, 2]
-        brightness = [np.convolve(line, np.ones(8) / 8, "valid") for line in (whole, parts)]
-        self.assertGreater(brightness[1].min(), brightness[0].min() - 5)
-        self.assertLess(brightness[1].max(), brightness[0].max() + 5)
+        parts = rows(np.concatenate([ROWS[:50], ROWS[:49:-1]]))
+        # thumbnails of large and small designs, and larger pictures
+        for size in (3, 4, 5, 6, 8, 10, 20):
+            with self.subTest(size=size):
+                lines = [picture([block], size=size)[11 * size, 2 * size:20 * size, 2] for block in (rows(ROWS), parts)]
+                whole, seam = (np.convolve(line, np.ones(size) / size, "valid") for line in lines)
+                self.assertGreater(seam.min(), whole.min() - 5)
+                self.assertLess(seam.max(), whole.max() + 5)
 
     def test_single_threads_keep_their_light(self) -> None:
         line = [{"color": "#e27022", "runs": [{"points": [10, 0, 10, 20]}]}]

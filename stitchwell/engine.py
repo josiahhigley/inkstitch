@@ -188,7 +188,8 @@ class Engine:
         result.grade, result.advice = artwork.grade, artwork.advice
         result.background_removed = artwork.background_removed
         angles = picture_settings(item).angles
-        result.units = [_shape_unit(item, shape, group, fabric, angles) for shape in with_fewer_thread_changes(artwork.shapes)]
+        shapes = with_fewer_thread_changes(artwork.shapes, fabric.pull_compensation)
+        result.units = [_shape_unit(item, shape, group, fabric, angles) for shape in shapes]
 
 
 def _placement(item: Item) -> inkex.Transform:
@@ -281,7 +282,8 @@ def _shape_unit(item: Item, shape: ArtShape, group: inkex.Group, fabric: Fabric,
     if shape.role == "fill":
         node.style = inkex.Style({'fill': shape.color, 'fill-rule': 'evenodd', 'stroke': 'none'})
         angle = angles.get(shape.color, float(shape.params.get('angle', 0)))
-        params = {**params, **_fill_params(fabric, angle)}
+        # photos ask for looser rows, the angle can be chosen for each color
+        params = {**_fill_params(fabric, angle), **params, 'angle': angle}
     else:
         width = shape.stroke_width or 0.3
         node.style = inkex.Style({'fill': 'none', 'stroke': shape.color, 'stroke-width': str(width)})

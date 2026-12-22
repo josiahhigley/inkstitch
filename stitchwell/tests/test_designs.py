@@ -9,6 +9,7 @@ from unittest import mock
 
 import numpy as np
 import pystitch
+import shapely
 
 from stitchwell.designs import Design, DesignError, StitchMap, load_design, readable_extensions
 
@@ -107,8 +108,8 @@ class DesignsTest(FolderTest):
         spiral = np.stack([turn * np.cos(turn), turn * np.sin(turn)], axis=1)
         nest = np.concatenate([np.stack([np.arange(count) % 2, np.zeros(count)], axis=1), [(20, 0)]])
         spot = np.concatenate([np.random.default_rng(1).normal(0, 0.1, (count, 2)), [(20, 0)]])
-        for name, applique, *steps in (("nest", False, nest[-400:], nest[-400:] + (0, 5)), ("two nests", False, nest, nest), ("spot", False, spot, spot),
-                                       ("spiral", True, spiral, spiral)):
+        for name, applique, *steps in (("nest", False, nest[-400:], nest[-400:] + (0, 5)), ("two nests", False, nest, nest),
+                                       ("spot", False, spot, spot), ("spiral", True, spiral, spiral)):
             with self.subTest(name=name):
                 content = steps_bytes([("#000000", [steps[0]]), ("#0a55a3", [steps[1]])])
                 start = time.monotonic()
@@ -124,7 +125,7 @@ class DesignsTest(FolderTest):
         area = stitches.area(0.4)
         self.assertAlmostEqual(area.area, 60 * 0.8 + 20 * 0.8, delta=2)
         # the square has a hole
-        self.assertEqual(sorted(len(polygon.interiors) for polygon in area.geoms), [0, 1])
+        self.assertEqual(sorted(shapely.get_num_interior_rings(shapely.get_parts(area)).tolist()), [0, 1])
 
     def test_no_colors(self) -> None:
         colors = [f"#{value:02x}0000" for value in range(10, 90)]

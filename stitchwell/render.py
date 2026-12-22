@@ -5,7 +5,7 @@
 
 """Draw stitches as they look on the fabric: for thumbnails, the printed color sheet and for checking results."""
 
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -16,6 +16,8 @@ SUPERSAMPLING = 3
 LIGHT = np.array([-0.6, -0.8])
 # the cosine of the angle between two threads which lie beside each other
 PARALLEL = 0.95
+# With this much light a row which nothing hides is hardly lighter or darker than the area, in small and in large pictures
+LIGHT_OF_LAST_ROW = 0.55
 # how exact threads are compared with their neighbors: pixels for the width of a thread, and for a very large design
 NEIGHBOR_PIXELS, MAX_NEIGHBOR_PIXELS = 8, 4000
 
@@ -49,16 +51,17 @@ def _draw_threads(image: np.ndarray, starts: np.ndarray, ends: np.ndarray, color
     across = np.stack([-steps[:, 1], steps[:, 0]], axis=1) / np.maximum(np.hypot(*steps.T), 1e-6)[:, None]
     # threads shine if they are across the light
     shine = np.abs(across @ LIGHT)
-    shadows, lights = _shades(color, 0.62 + 0.13 * shine).tolist(), _shades(color, 0.86 + 0.22 * shine).tolist()
+    shadows, lights = _shades(color, 0.62 + 0.13 * shine), _shades(color, 0.86 + 0.22 * shine)
     # Each row of an area hides half of the one before.  Where two parts of an area meet nothing hides the last one: with all of its
     # light it would look like a scratch, although the rows are as close together as everywhere.
     last = _lies_on_both_neighbors(starts / width, ends / width, across)
+    lights[last] = shadows[last] + LIGHT_OF_LAST_ROW * (lights[last] - shadows[last])
     shadow_width = max(1, round(width))
-    highlights = np.maximum(1, np.round(np.where(last, 0.2, 0.4) * shadow_width)).astype(int).tolist()
+    light_width = max(1, round(0.4 * shadow_width))
     starts, ends = np.round(starts * 16).astype(int), np.round(ends * 16).astype(int)
-    for start, end, shadow, light, highlight in zip(starts.tolist(), ends.tolist(), shadows, lights, highlights):
+    for start, end, shadow, light in zip(starts.tolist(), ends.tolist(), shadows.tolist(), lights.tolist()):
         cv2.line(image, start, end, shadow, shadow_width, cv2.LINE_AA, 4)
-        cv2.line(image, start, end, light, highlight, cv2.LINE_AA, 4)
+        cv2.line(image, start, end, light, light_width, cv2.LINE_AA, 4)
 
 
 def _lies_on_both_neighbors(starts: np.ndarray, ends: np.ndarray, across: np.ndarray) -> np.ndarray:
