@@ -1,0 +1,13 @@
+name: Mac probe
+on:
+  push:
+    branches: [claude/mac-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash probe/probe.sh
