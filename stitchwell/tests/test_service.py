@@ -1,0 +1,160 @@
+# Authors: see git history
+#
+# Copyright (c) 2026 Authors
+# Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
+
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Dict, List
+from unittest.mock import patch
+
+from lib.utils.threading import ExitThread
+from stitchwell import service as service_module
+from stitchwell.model import Item, Project
+from stitchwell.service import Service, StillWorking
+
+from .helpers import FolderTest, SlowDigitizer, design_bytes, picture_bytes
+
+# Only a problem takes so long, even on a busy computer
+SLOW = 30
+
+
+class ServiceTest(FolderTest):
+    """The service with a converter which only needs time."""
+    seconds = 0.0
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.service = Service(str(self.folder))
+        self.digitizer = SlowDigitizer(self.seconds)
+        self.use(patch.object(service_module, "digitize", self.digitizer))
+        for name in ("rex", "tom"):
+            (self.folder / f"{name}.png").write_bytes(picture_bytes((300 + len(name), 200 if name == "rex" else 210)))
+        (self.folder / "rose.pes").write_bytes(design_bytes(30, 30))
+        self.threads = ThreadPoolExecutor(8)
+        self.addCleanup(self.threads.shutdown)
+
+    def use(self, patcher: Any) -> None:
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def project(self, name: str = "rex", width: float = 40, project_id: str = "a", **changes: Any) -> Project:
+        return Project(id=project_id, items=[Item(id=f"{name}-item", type="picture", name=name.title(), file=f"{name}.png", width=width, **changes)])
+
+    def ask(self, project: Project, **options: Any) -> "Future[Dict[str, Any]]":
+        return self.threads.submit(self.service.preview_newest, project, **options)
+
+    def wait_for(self, condition: Callable[[], Any], seconds: float = SLOW) -> None:
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "nothing happened")
+            time.sleep(0.005)
+
+
+class ResultTest(ServiceTest):
+    def test_picture(self) -> None:
+        preview = self.service.preview(self.project())
+        self.assertEqual([block["color"] for block in preview["blocks"]], ["#ed171f", "#0a55a3"])
+        item = preview["items"]["rex-item"]
+        self.assertEqual((item["width"], item["height"], item["colors"], item["errors"]), (40, 20, ["#ed171f", "#0a55a3"], []))
+        self.assertEqual({run["item"] for block in preview["blocks"] for run in block["runs"]}, {"rex-item"})
+        self.assertAlmostEqual(preview["stats"]["width"], 40, delta=1)
+
+    def test_only_what_changes_the_shapes_needs_a_conversion(self) -> None:
+        self.service.preview(self.project())
+        for changes in ({"x": 5.0}, {"rotation": 90.0}, {"colors": {"#ed171f": None}}, {"settings": {"angles": {"#ed171f": 20}}}):
+            self.service.preview(self.project(**changes))
+        self.assertEqual(len(self.digitizer.calls), 1)
+        self.service.preview(self.project(settings={"color_count": 3}))
+        self.assertEqual(len(self.digitizer.calls), 2)
+
+    def test_problem_of_one_item_does_not_hide_the_others(self) -> None:
+        project = Project(items=[Item(id="lost", type="design", file="lost.pes"), Item(id="rose", type="design", file="rose.pes")])
+        with self.assertLogs("stitchwell"):
+            items = self.service.preview(project)["items"]
+        self.assertEqual(items["lost"]["errors"], ["The original file is missing."])
+        self.assertEqual(items["rose"]["errors"], [])
+
+
+class NewestRequestTest(ServiceTest):
+    seconds = 0.4
+
+    def test_newer_request_stops_the_older_one(self) -> None:
+        older = self.ask(self.project(width=40))
+        self.wait_for(lambda: self.digitizer.calls)
+        newer = self.ask(self.project(width=50))
+        self.assertIsInstance(older.exception(SLOW), ExitThread)
+        self.assertAlmostEqual(newer.result(SLOW)["stats"]["width"], 50, delta=1)
+        # nobody needs the first conversion, so it doesn't keep the computer busy
+        self.assertEqual((len(self.digitizer.calls), self.digitizer.finished), (2, 1))
+
+    def test_shared_work_goes_on(self) -> None:
+        older = self.ask(self.project())
+        self.wait_for(lambda: self.digitizer.calls)
+        newer = self.ask(self.project(x=7.0))
+        self.assertIsInstance(older.exception(SLOW), ExitThread)
+        self.assertAlmostEqual(newer.result(SLOW)["stats"]["bounds"][0], -13, delta=0.6)
+        self.assertEqual((len(self.digitizer.calls), self.digitizer.finished), (1, 1))
+
+    def test_many_changes_one_after_another(self) -> None:
+        requests: List["Future[Dict[str, Any]]"] = []
+        for width in range(40, 56, 2):
+            requests.append(self.ask(self.project(width=width)))
+            self.wait_for(lambda: len(self.digitizer.calls) == len(requests))
+        self.assertAlmostEqual(requests[-1].result(SLOW)["stats"]["width"], 54, delta=1)
+        self.assertTrue(all(isinstance(request.exception(SLOW), ExitThread) for request in requests[:-1]))
+        self.assertEqual(self.digitizer.finished, 1)
+        self.assertEqual(self.service.engine._jobs, {})
+
+    def test_other_projects_go_on(self) -> None:
+        requests = [self.ask(self.project(project_id=project_id)) for project_id in ("a", "b", "c")]
+        self.assertEqual(len({str(request.result(SLOW)["blocks"]) for request in requests}), 1)
+        # and the same picture is converted only once
+        self.assertEqual(len(self.digitizer.calls), 1)
+
+    def test_progress(self) -> None:
+        project = self.project()
+        project.items += self.project("tom").items
+        self.assertFalse(self.service.progress("a")["running"])
+        request = self.ask(project)
+        seen: List[Dict[str, Any]] = []
+        while not request.done():
+            seen.append(self.service.progress("a"))
+            time.sleep(0.01)
+        request.result()
+        running = [progress for progress in seen if progress["running"]]
+        texts = list(dict.fromkeys(progress["text"] for progress in running))
+        self.assertIn("Finding the colors of “Rex”", texts)
+        self.assertLess(texts.index("Finding the colors of “Rex”"), texts.index("Finding the colors of “Tom”"))
+        fractions = [progress["fraction"] for progress in running]
+        self.assertEqual(fractions, sorted(fractions))
+        first_picture = [progress["fraction"] for progress in running if "Rex" in progress["text"]]
+        self.assertLessEqual(max(first_picture), 0.5)
+        self.assertGreater(max(fractions), 0.5)
+        self.assertEqual(self.service.progress("a")["fraction"], 1)
+
+    def test_page_is_gone(self) -> None:
+        with patch.object(service_module, "SECONDS_AFTER_PAGE_LEFT", 0.05):
+            request = self.ask(self.project(), is_gone=lambda: True)
+            self.assertIsInstance(request.exception(SLOW), ExitThread)
+        time.sleep(self.seconds)
+        self.assertEqual(self.digitizer.finished, 0)
+        self.assertEqual(self.service.engine._jobs, {})
+
+    def test_page_which_only_seems_to_be_gone(self) -> None:
+        answers = iter([True, True, False])
+        self.assertTrue(self.ask(self.project(), is_gone=lambda: next(answers, False)).result(SLOW)["blocks"])
+
+    def test_page_asks_again_if_it_takes_too_long(self) -> None:
+        with patch.object(service_module, "MAX_SECONDS_FOR_ANSWER", 0.1):
+            self.assertIsInstance(self.ask(self.project()).exception(SLOW), StillWorking)
+        again = self.ask(self.project())
+        self.wait_for(lambda: self.service.progress("a")["seconds"] >= 0.1)
+        self.assertTrue(again.result(SLOW)["blocks"])
+        self.assertEqual((len(self.digitizer.calls), self.digitizer.finished), (1, 1))
+
+    def test_nobody_asks_again(self) -> None:
+        with patch.object(service_module, "MAX_SECONDS_FOR_ANSWER", 0.05), patch.object(service_module, "SECONDS_TO_ASK_AGAIN", 0.05):
+            self.assertIsInstance(self.ask(self.project()).exception(SLOW), StillWorking)
+            self.wait_for(lambda: not self.service.engine._jobs)
+        self.assertEqual(self.digitizer.finished, 0)

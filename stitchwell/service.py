@@ -5,16 +5,17 @@
 
 """Everything the web page asks for, independent of HTTP."""
 
+import ctypes
 import json
 import logging
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from math import exp
 from pathlib import Path
-from threading import Event, Lock, Thread, current_thread
+from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
-from typing import Any, Dict, Generic, Iterator, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, TypeVar
 
 from lib.utils.threading import ExitThread, check_stop_flag
 
@@ -37,6 +38,12 @@ SECONDS_PER_TRIM = 8
 # share of the time for a picture which is needed to find its shapes
 CONVERSION_SHARE = 0.6
 
+# The page gives up a request when it sends a newer one, which arrives a moment later and may need the same work
+SECONDS_AFTER_PAGE_LEFT = 2.0
+# WebKit gives up after 60 seconds without an answer.  Before that the page has to ask again, and the work goes on.
+MAX_SECONDS_FOR_ANSWER = 40.0
+SECONDS_TO_ASK_AGAIN = 10.0
+
 
 @dataclass
 class Result:
@@ -47,13 +54,40 @@ class Result:
     checks: List[checks.Check]
 
 
-@dataclass
+class StillWorking(ExitThread):
+    """It takes too long for one request.  Whoever asks again gets the result."""
+
+
 class Request:
     """Somebody waits for the stitches of a project."""
-    stop: Event = field(default_factory=Event)
-    started: float = field(default_factory=monotonic)
-    text: str = "Getting ready"
-    fraction: float = 0.0
+
+    def __init__(self, is_gone: Callable[[], bool] = lambda: False):
+        self.is_gone = is_gone
+        self._gone_since: Optional[float] = None
+        self.stop = Event()
+        self.started = monotonic()
+        # when the work began, maybe for a request before this one
+        self.working_since = self.started
+        self.text = "Getting ready"
+        self.fraction = 0.0
+        # how many items need new stitches, and how many of them are finished
+        self.jobs = 1
+        self.finished = 0
+
+    def follow(self, job: 'ItemJob') -> None:
+        """Has to be called again and again while it waits for the job.  Ends with ExitThread if there is no reason to wait."""
+        now = monotonic()
+        self.text, self.working_since = job.text, min(self.working_since, job.started)
+        # a little is left for putting everything together
+        self.fraction = max(self.fraction, 0.95 * min((self.finished + job.fraction) / max(self.jobs, 1), 1))
+        if not self.is_gone():
+            self._gone_since = None
+        elif self._gone_since is None:
+            self._gone_since = now
+        elif now - self._gone_since > SECONDS_AFTER_PAGE_LEFT:
+            raise ExitThread()
+        if now - self.started > MAX_SECONDS_FOR_ANSWER:
+            raise StillWorking("It takes a bit longer. Please wait.")
 
 
 class Service:
@@ -78,7 +112,9 @@ class Service:
         key = json.dumps([item.file, item.width, asdict(settings), fabric.id], sort_keys=True)
         artwork = self._artworks.get(key)
         if artwork is None:
-            artwork = digitize.digitize(prepared_picture(self.find_file(item.file)), item.width, settings, fabric)
+            path = prepared_picture(self.find_file(item.file))
+            with _stopped_anywhere():
+                artwork = digitize.digitize(path, item.width, settings, fabric)
             self._artworks.put(key, artwork)
         return artwork
 
@@ -110,9 +146,12 @@ class Service:
             } for item_id, item in result.stitched.items.items()},
         }
 
-    def preview_newest(self, project: Project) -> Dict[str, Any]:
-        """Like preview, but only for the newest request for this project: the older ones end with ExitThread."""
-        request = Request()
+    def preview_newest(self, project: Project, is_gone: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
+        """Like preview, but only for the newest request for this project: the older ones end with ExitThread.
+
+        is_gone tells whether nobody waits for the answer any more."""
+        request = Request(is_gone)
+        request.jobs = self.engine.count_new_items(project)
         with _stoppable(request), self.engine.interest(project):
             # The older request is stopped after this one has told what it needs, so work which is needed by both goes on.
             with self._lock:
@@ -132,7 +171,8 @@ class Service:
             request = self._requests.get(project_id)
         if request is None:
             return {"running": False, "text": "", "fraction": 1.0, "seconds": 0.0}
-        return {"running": True, "text": request.text, "fraction": round(request.fraction, 3), "seconds": round(monotonic() - request.started, 1)}
+        return {"running": True, "text": request.text, "fraction": round(request.fraction, 3),
+                "seconds": round(monotonic() - request.working_since, 1)}
 
     def blocks_for_machine(self, project: Project) -> List[MachineBlock]:
         """The stitches as they are written: what only fits into the hoop sideways is turned."""
@@ -173,8 +213,12 @@ class ItemJob(Thread):
         self.text = {"text": f"Writing “{self.name_for_user}” in stitches", "design": f"Reading “{self.name_for_user}”"}.get(
             item.type, f"Finding the colors and shapes of “{self.name_for_user}”")
         self.started = monotonic()
-        # None while nobody knows how long it takes
+        # None while the shapes of a picture are searched, nobody knows how long that takes
         self.done: Optional[float] = None
+        self.stage_done = 0.0
+        self.stage_started = self.started
+        # the stop event isn't enough to end what it does now
+        self.can_be_interrupted = False
 
     def run(self) -> None:
         try:
@@ -187,9 +231,43 @@ class ItemJob(Thread):
 
     @property
     def fraction(self) -> float:
-        if self.done is None:
-            return CONVERSION_SHARE * (1 - exp(-(monotonic() - self.started) / self.engine.conversion_seconds))
-        return self.done
+        if self.done is not None:
+            return self.done
+        expected = 1 - exp(-(monotonic() - self.stage_started) / self.engine.conversion_seconds)
+        if self.stage_done:
+            # the next stage tells more
+            expected *= 0.3
+        return CONVERSION_SHARE * (self.stage_done + (1 - self.stage_done) * expected)
+
+    def on_stage(self, text: str, fraction: float) -> None:
+        """See progress.py."""
+        self.text = text.replace("{name}", f"“{self.name_for_user}”")
+        self.stage_done, self.stage_started = min(max(fraction, 0.0), 1.0), monotonic()
+
+    def end(self) -> None:
+        self.stop.set()
+        if self.can_be_interrupted and self.ident is not None:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.ident), ctypes.py_object(ExitThread))
+
+
+@contextmanager
+def _stopped_anywhere() -> Iterator[None]:
+    """Code which doesn't look at the stop event ends, too, as soon as it is between two lines of Python.
+
+    Only for code which computes something and doesn't share anything with other threads."""
+    job = current_thread()
+    if not isinstance(job, ItemJob):
+        yield
+        return
+    job.can_be_interrupted = True
+    try:
+        # it may have been stopped just before
+        check_stop_flag()
+        yield
+    finally:
+        job.can_be_interrupted = False
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(job.ident or 0), None)
+    check_stop_flag()
 
 
 class _Counted(List[Unit]):
@@ -213,6 +291,10 @@ class SharedEngine(Engine):
         self._stitched: Cache[StitchedItem] = Cache(self.CACHE_SIZE)
         # how long it took to find the shapes in the last pictures
         self.conversion_seconds = 4.0
+
+    def count_new_items(self, project: Project) -> int:
+        fabric = get_fabric(project.fabric)
+        return len({key for key in (_item_key(item, fabric) for item in project.items if not item.hidden) if self._stitched.get(key) is None})
 
     @contextmanager
     def interest(self, project: Project) -> Iterator[None]:
@@ -239,6 +321,9 @@ class SharedEngine(Engine):
                 job.waiting += 1
             try:
                 self._wait(job)
+            except StillWorking:
+                self._keep_working(job)
+                raise
             finally:
                 self._leave(job)
             if job.result is not None:
@@ -250,18 +335,29 @@ class SharedEngine(Engine):
 
     def _wait(self, job: ItemJob) -> None:
         request = getattr(current_thread(), "request", None)
-        while not job.finished.wait(0.05):
+        while True:
             check_stop_flag()
             if request is not None:
-                request.text, request.fraction = job.text, max(request.fraction, 0.95 * job.fraction)
+                request.follow(job)
+            if job.finished.wait(0.05):
+                break
         if request is not None:
+            request.finished += 1
             request.text = "Putting the threads in order"
+
+    def _keep_working(self, job: ItemJob) -> None:
+        """Somebody will ask for this again in a moment."""
+        with self._job_lock:
+            job.waiting += 1
+        timer = Timer(SECONDS_TO_ASK_AGAIN, self._leave, (job,))
+        timer.daemon = True
+        timer.start()
 
     def _leave(self, job: ItemJob) -> None:
         with self._job_lock:
             job.waiting -= 1
             if not job.waiting and not job.finished.is_set():
-                job.stop.set()
+                job.end()
                 if self._jobs.get(job.key) is job:
                     del self._jobs[job.key]
 

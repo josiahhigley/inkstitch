@@ -13,11 +13,12 @@ import hmac
 import logging
 import re
 import secrets
+import socket
 import sys
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import sleep
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 from lib.utils.threading import ExitThread
@@ -60,6 +61,7 @@ class Backend:
         self.service = Service(str(self.library.uploads.directory))
         self.token = secrets.token_urlsafe(32)
         self.last_export: Optional[Export] = None
+        self.exporting = Lock()
         self._new_picture = Event()
         Thread(target=self._work_in_background, daemon=True, name="background").start()
 
@@ -143,8 +145,8 @@ def _add_error_handlers(app: Flask) -> None:
         return _error(str(error), 400)
 
     @app.errorhandler(ExitThread)
-    def outdated(_error_: ExitThread) -> Tuple[Response, int]:
-        return _error("There is a newer version of this design.", 409)
+    def outdated(error: ExitThread) -> Tuple[Response, int]:
+        return _error(str(error) or "There is a newer version of this design.", 409)
 
     @app.errorhandler(RequestEntityTooLarge)
     def too_large(_error_: RequestEntityTooLarge) -> Tuple[Response, int]:
@@ -183,7 +185,7 @@ def _json() -> Any:
         return request.get_json(force=True)
     except RequestEntityTooLarge:
         raise
-    except HTTPException as error:
+    except (HTTPException, RecursionError) as error:
         raise LibraryError("This is not possible.") from error
 
 
@@ -275,11 +277,28 @@ def _picture_response(path: Path) -> Response:
 
 # ----------------------------------------------------------------------------------------------------------- stitches
 
+def _page_is_gone() -> Callable[[], bool]:
+    """A function which tells whether the page has given up this request, for example because the project was closed."""
+    connection: Optional[socket.socket] = request.environ.get("werkzeug.socket")
+
+    def is_gone() -> bool:
+        if connection is None:
+            return False
+        try:
+            return not connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    return is_gone
+
+
 def _add_stitches(app: Flask, server: Backend) -> None:
     @app.post("/api/stitch")
     def stitch() -> Response:
         project = read_project(_json())
-        preview = server.service.preview_newest(project)
+        preview = server.service.preview_newest(project, _page_is_gone())
         server.library.stitched(project.id, server.service.result(project))
         server.picture_has_changed()
         return jsonify(preview)
@@ -340,8 +359,11 @@ def _add_machine(app: Flask, server: Backend) -> None:
         target, drive = data.get("to"), data.get("drive") or ""
         if target not in ("drive", "mac") or not isinstance(drive, str):
             raise LibraryError("Choose a USB stick or your computer first.")
-        server.last_export = export(server.library, server.service, project, str(data.get("name") or ""), drive if target == "drive" else None)
-        return jsonify(server.last_export.to_dict())
+        name = str(data.get("name") or "")
+        # one after another, so that two clicks can't choose the same name for their files
+        with server.exporting:
+            made = server.last_export = export(server.library, server.service, project, name, drive if target == "drive" else None)
+        return jsonify(made.to_dict())
 
     @app.post("/api/reveal")
     def reveal() -> Response:

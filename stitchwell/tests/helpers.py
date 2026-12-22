@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 from shapely.geometry import box
 
 from stitchwell.artwork import Artwork, ArtShape
+from stitchwell.progress import stage
 
 
 class FolderTest(TestCase):
@@ -72,10 +73,16 @@ class SlowDigitizer:
     def __init__(self, seconds: float = 0.0):
         self.seconds = seconds
         self.calls: List[Tuple[str, float]] = []
+        self.finished = 0
 
     def digitize(self, path, width, settings, fabric) -> Artwork:
         self.calls.append((path, width))
-        time.sleep(self.seconds)
+        stage("Finding the colors of {name}", 0.25)
+        # like real converters it doesn't look whether it has to stop
+        end = time.monotonic() + self.seconds
+        while time.monotonic() < end:
+            time.sleep(0.005)
+        self.finished += 1
         width = width or 60.0
         shapes = [ArtShape(color, f"M {x},{-width / 4} h {width / 2} v {width / 2} h {-width / 2} Z", "fill",
                            box(x, -width / 4, x + width / 2, width / 4)) for color, x in (("#ed171f", -width / 2), ("#0a55a3", 0.0))]

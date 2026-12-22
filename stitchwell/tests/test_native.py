@@ -101,8 +101,9 @@ class FakeMac:
     def run(self, command: List[str], **_options: Any) -> "subprocess.CompletedProcess[bytes]":
         self.commands.append(command)
         if command[1:3] == ["list", "-plist"]:
-            assert command[3:] == ["external", "physical"]
-            return subprocess.CompletedProcess(command, 0, plistlib.dumps({"AllDisksAndPartitions": self.disks}), b"")
+            images = [disk for disk in self.disks if disk.get("DiskImage")]
+            disks = [disk for disk in self.disks if disk not in images] if command[3:] == ["external", "physical"] else self.disks
+            return subprocess.CompletedProcess(command, 0, plistlib.dumps({"AllDisksAndPartitions": disks}), b"")
         if command[1:3] == ["info", "-plist"]:
             info = self.infos.get(command[3], {"Error": True, "ErrorMessage": "Could not find disk"})
             return subprocess.CompletedProcess(command, 1 if "Error" in info else 0, plistlib.dumps(info), b"")
@@ -161,6 +162,17 @@ def test_several_sticks(mac: FakeMac) -> None:
 def test_stick_without_a_name(mac: FakeMac) -> None:
     mac.plug_in("NO NAME", VolumeName="")
     assert only_drive().name == "USB stick"
+
+
+def test_disk_image_instead_of_a_stick(mac: FakeMac, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check on a Mac without a stick.  Its own disk image must never be mixed up with something else."""
+    mac.plug_in("BROTHER")
+    image = mac.plug_in("STITCHTEST", "disk5s1", BusProtocol="Disk Image")
+    mac.plug_in("OTHER IMAGE", "disk6s1", BusProtocol="Disk Image")
+    mac.disks[1]["DiskImage"] = mac.disks[2]["DiskImage"] = True
+    assert only_drive().name == "BROTHER"
+    monkeypatch.setenv("STITCHWELL_TEST_STICK", image)
+    assert only_drive().id == image
 
 
 def test_unplugged_while_looking(mac: FakeMac) -> None:

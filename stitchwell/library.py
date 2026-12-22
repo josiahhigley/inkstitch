@@ -51,6 +51,7 @@ UNUSED_DAYS = 60
 PROJECT_PICTURE_SIZE = 480
 MAX_WAITING_PICTURES = 8
 MAX_NAME_LENGTH = 24
+DOWNLOADS = "Downloads"
 
 
 class LibraryError(Exception):
@@ -350,7 +351,8 @@ class Export:
         return {"file": self.file, "place": self.place, "safe_to_unplug": self.safe_to_unplug, "note": self.note}
 
 
-FULL = "{} is full. Delete something there and try again."
+FULL = "{} is full. Move something from it to your computer, then try again."
+DISK_FULL = "Your disk is full. Make some room and try again."
 REMOVED = "The stick was removed too early, so the design isn't on it. Plug it in and try again."
 READ_ONLY = "{} is locked, so nothing can be saved there. Look for a small switch on the stick, or use another one."
 FORBIDDEN = "Stitchwell is not allowed to save in {}. You can change that in System Settings, Privacy & Security, Files & Folders."
@@ -365,7 +367,7 @@ def export(library: Library, service: Service, project: Project, name: str, driv
     if not result.blocks:
         raise LibraryError("There is nothing to stitch yet.")
     drive = _find_drive(drive_id) if drive_id is not None else None
-    folder, place = (Path(drive.id), drive.name) if drive else (downloads_folder(), "Downloads")
+    folder, place = (Path(drive.id), drive.name) if drive else (downloads_folder(), DOWNLOADS)
 
     blocks = service.blocks_for_machine(project)
     title = name.strip() or project.name
@@ -469,7 +471,7 @@ def _remove(path: Path) -> None:
 
 def _explained(error: OSError, place: str) -> LibraryError:
     if error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG):
-        return LibraryError(FULL.format(place))
+        return LibraryError(DISK_FULL if place == DOWNLOADS else FULL.format(place))
     if error.errno == errno.EROFS:
         return LibraryError(READ_ONLY.format(place))
     if error.errno in (errno.EACCES, errno.EPERM):

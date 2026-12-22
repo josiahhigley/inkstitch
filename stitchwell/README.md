@@ -10,15 +10,18 @@ The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES 
 | --- | --- |
 | `model.py` | the project: plain JSON, used by the page, the engine and saved files |
 | `digitize/` | picture → `Artwork` (shapes which can be stitched, see `artwork.py`) |
-| `designs.py`, `lettering.py` | embroidery files, names and monograms |
+| `designs.py` | embroidery files |
+| `lettering.py`, `fonts.py`, `glyphs.py` | names and monograms, the fonts which are offered, reading the font files |
 | `fabrics.py` | settings for each fabric |
 | `engine.py` | project → stitches in the order with the fewest thread changes |
 | `machine.py` | thread colors, limits and files of the machine |
 | `checks.py` | the quick review: problems in plain words, with fixes |
 | `render.py` | realistic pictures of stitches |
+| `progress.py` | what slow code tells the user meanwhile |
 | `service.py` | everything above as functions which return JSON |
 | `server.py` | HTTP on 127.0.0.1 |
 | `library.py` | saved projects, uploaded files, USB sticks, export |
+| `uploads.py`, `sheet.py` | checking uploaded pictures, designs and zip files; the page to print |
 | `app.py` | the Mac window |
 | `web/` | the page: plain HTML, CSS and JavaScript modules, no build step, nothing is loaded from the internet |
 
@@ -38,7 +41,7 @@ All requests are for `http://127.0.0.1:<port>/`. The page is served from `/`. Ev
 ```
 {"name": "Stitchwell", "version": "0.1.0", "platform": "darwin",
  "hoops": [{"id", "name", "width", "height"}],
- "fabrics": [{"id", "name", "stabilizer", "topping", "needle", "tip", "min_letter_height", "color", ...}],
+ "fabrics": [{"id", "name", "stabilizer", "topping", "needle", "hooping", "min_letter_height", "color", ...}],
  "threads": [{"name", "number", "color"}],            the 61 Brother colors
  "picture_extensions": ["jpg", ...], "design_extensions": ["pes", ...],
  "settings": {...}}                                   free-form JSON the page keeps, PUT /api/settings to save
@@ -73,12 +76,15 @@ SVG files stay SVG for both, without scripts.
 
 A newer request for the same project cancels the older one, which gets status 409.  What both need, for example the conversion of
 a picture, goes on.  While an item is dragged the page moves its runs itself and asks for new stitches when it is dropped.
+When the page gives up a request (`AbortController`) and no other one needs the same work within two seconds, the work ends.
+After 40 seconds without a result the answer is 409, too, because WebKit gives up after 60: ask again, the work goes on meanwhile.
 
 `GET /api/progress/<project id>` → `{"running": bool, "text": "Finding the colors and shapes of “Rex”", "fraction": 0...1, "seconds"}` while
-`/api/stitch` is busy.  Converting a picture takes 2 to 20 seconds: ask every half second and show the text.
+`/api/stitch` is busy.  Converting a picture takes 2 to 20 seconds, on an old Mac up to 40: ask every half second and show the text.
+The converter tells its stage with `progress.stage("Finding the colors of {name}", 0.3)`.
 
 `GET /api/fonts` → `{"fonts": [{"id", "name", "size", "min", "max" (capital letter height in mm), "styles": ["script", "bold", ...],
-"monogram": bool}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
+"monogram": bool, "script": bool, "capitals_only": bool, "colors": number of threads, "note": ""}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
 
 `GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}]}`, `GET|PUT|DELETE /api/projects/<id>`,
 `GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
@@ -99,4 +105,7 @@ which can't be stitched are refused.  What only fits into the hoop sideways is t
 python -m stitchwell --serve 8765        # only the server, open http://127.0.0.1:8765
 python -m stitchwell.tools.contact_sheet out.png pictures/*.png     # look at what the converter does
 python -m pytest stitchwell
+python -m stitchwell --self-test         # what the installer runs before it replaces the old version
+bash stitchwell/mac/try_without_mac.sh /tmp/apps    # build and check both Mac apps on Linux
+bash stitchwell/mac/check_on_mac.sh      # on a real Mac: writes a report about everything which can't be tested elsewhere
 ```
