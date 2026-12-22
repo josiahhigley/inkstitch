@@ -72,6 +72,7 @@ export function openLettering({item = null, at = null} = {}) {
   openDialog({label: isNew ? 'Add a name or monogram' : 'Edit the text', class: 'lettering', stays: true, content: Lettering, onClose: () => {
     draft?.session.close();
     draft = null;
+    waitingImages.clear();
   }});
 }
 
@@ -150,13 +151,14 @@ async function finish() {
   draft.waiting = true;
   app.update();
   session.later.now();
-  for (let count = 0; count < 200 && (session.busy || !session.preview) && !session.problem; count++) await new Promise((resolve) => { setTimeout(resolve, 50); });
+  waitingImages.clear();
+  while (draft?.session === session && (session.busy || !session.preview) && !session.problem) await new Promise((resolve) => { setTimeout(resolve, 50); });
   if (!draft || draft.session !== session) return;
   paintThreads();
   const {settings, colors, id} = letter();
   setSetting('font', settings.font);
   setSetting('text_thread', draft.threads[0] || null);
-  const known = session.scene.known.get(id);
+  const known = session.problem ? null : session.scene.known.get(id);
   closeDialog();
   if (isNew && !app.editor) startProject();
   if (known) app.editor.scene.known.set(id, known);

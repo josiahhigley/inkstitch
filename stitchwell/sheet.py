@@ -12,6 +12,7 @@ from base64 import b64encode
 from html import escape
 from typing import Any, Dict, List
 
+from .checks import must_be_turned
 from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name, machine_threads
@@ -23,7 +24,10 @@ NARROW_MM = 134
 # what fits between the margins of A4 and US Letter
 PAGE_WIDTH_MM = 188
 PICTURE_MARGIN_MM = 3.0
-MAX_ROWS = 24
+# How many threads fit on one page: next to the picture with the recipe below them, only the threads, and with one line for each
+MAX_ROWS_AND_RECIPE = 15
+MAX_ROWS = 21
+MAX_ROWS_WIDE = 12
 
 STYLE = """
 @page { size: portrait; margin: 9mm 12mm; }
@@ -44,19 +48,26 @@ STYLE = """
 .cross.x { height: 0.2mm; width: 6mm; top: calc(50% - 0.1mm); }
 .cross.y { width: 0.2mm; height: 6mm; left: calc(50% - 0.1mm); }
 .cross.left { left: -3mm; } .cross.right { right: -3mm; } .cross.top { top: -3mm; } .cross.bottom { bottom: -3mm; }
+.left { flex: none; }
+.left .fabric { margin-top: 0; }
+.left h2 { margin-top: 5mm; }
 .side { flex: 1; min-width: 0; }
 h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads { list-style: none; margin: 0 0 4mm; padding: 0; }
-.wide .threads, .many .threads { columns: 3; column-gap: 7mm; }
+.wide .threads { columns: 3; column-gap: 7mm; }
 .threads li { display: flex; gap: 2mm; align-items: center; padding: 1mm 0; border-bottom: 0.15mm solid #d9d4ca; break-inside: avoid; }
 .threads .number { width: 5mm; text-align: right; font-variant-numeric: tabular-nums; color: #57534c; }
 .threads .swatch { width: 7mm; height: 7mm; border-radius: 1mm; border: 0.2mm solid #0005; flex: none; }
 .threads b { display: block; font-weight: 600; line-height: 1.2; }
 .threads small { color: #57534c; font-size: 8pt; line-height: 1.25; display: block; }
+.compact .threads li { padding: 0.5mm 0; }
+.compact .threads .swatch { height: 4.5mm; }
+.compact .threads li div { display: flex; flex: 1; justify-content: space-between; align-items: baseline; gap: 2mm; }
+.compact .threads small span { display: none; }
 .fabric { display: grid; grid-template-columns: auto 1fr; gap: 0.8mm 3mm; margin: 0; }
-.wide .fabric, .many .fabric { grid-template-columns: auto 1fr auto 1fr; }
+.wide .fabric { grid-template-columns: auto 1fr auto 1fr; }
 .fabric dt { color: #57534c; } .fabric dd { margin: 0; }
-.foot { display: flex; align-items: center; gap: 4mm; margin-top: 4mm; color: #57534c; font-size: 8pt; }
+.foot { display: flex; align-items: center; gap: 4mm; margin-top: 3mm; color: #57534c; font-size: 8pt; }
 .ruler { width: 50mm; height: 2.2mm; border: 0.2mm solid #1f1d1a; border-top: 0; flex: none; }
 """
 
@@ -66,21 +77,21 @@ def color_sheet(result: Result) -> str:
     fabric = get_fabric(project.fabric)
     blocks = blocks_to_json(result.blocks)
     wide = stats.width + 2 * PICTURE_MARGIN_MM > NARROW_MM
-    layout = "wide" if wide else "many" if len(blocks) > MAX_ROWS else ""
+    layout = ("wide" if wide else "") + (" compact" if len(blocks) > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
     threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks))}</ol>"
     recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric)}</dl>"
-    side, below = (recipe, threads) if layout == "many" else (threads + recipe, "")
+    left, side = ("", threads + recipe) if wide or len(blocks) <= MAX_ROWS_AND_RECIPE else (recipe, threads)
+    turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
     changes = f"{stats.thread_changes} thread change{'' if stats.thread_changes == 1 else 's'}"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title><style>{STYLE}</style></head>
 <body><div class="sheet {layout}">
 <header class="head"><div><h1>{title}</h1><p>On the machine: {escape(file_name(project.name))}</p></div>
 <p class="facts">{_size(stats.width, stats.height)}<br>{stats.stitches:,} stitches, {changes}<br>
-about {_duration(stats.minutes)}, {escape(project.hoop.name)} hoop</p>
+about {_duration(stats.minutes)}, {escape(project.hoop.name)} hoop{turned}</p>
 </header>
-<div class="main">{_picture(result)}<div class="side">{side}</div></div>
-{below}
+<div class="main"><div class="left">{_picture(result)}{left}</div><div class="side">{side}</div></div>
 <footer class="foot"><span class="ruler"></span><span>This line is 5 cm (2 in) long if the page is printed in real size (100%).
 Then you can cut out the picture and use it to find the right place: the marks show the middle.</span></footer>
 </div></body></html>"""
@@ -102,11 +113,11 @@ def _threads(blocks: List[Dict[str, Any]]) -> List[str]:
     previous: Dict[str, Any] = {}
     for index, block in enumerate(blocks):
         name = block["machine_name"]
-        detail = f"{block['stitches']:,} stitches"
+        detail = f"{block['stitches']:,}<span> stitches</span>"
         if previous.get("stop"):
             detail = "The machine stops before, the thread stays. " + detail
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
-                    f"<div><b>{escape(name)} {numbers.get(name, "")}</b><small>{detail}</small></div></li>")
+                    f'<div><b>{escape(name)} {numbers.get(name, "")}</b><small>{detail}</small></div></li>')
         previous = block
     return rows
 

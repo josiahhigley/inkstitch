@@ -101,7 +101,7 @@ def _thin_parts(part: np.ndarray, limits: Limits, ppm: float) -> List[np.ndarray
     widest = 2 * float(distance.max())
     limit = limits.line_max * ppm
     if widest <= limit:
-        return [part] if part.sum() > 2.0 * widest ** 2 else []
+        return [part] if part.sum() > 3.0 * widest ** 2 else []
     core = grow(distance > limit / 2, limit / 2 + 1) & part
     result = []
     for box, piece, area in parts_of(part & ~core, margin=3):

@@ -55,7 +55,8 @@ class LineArt:
     free: Dict[int, bool] = field(default_factory=dict)
 
 
-def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5) -> List[LineArt]:
+def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5, satin_from: float = 0.55) -> List[LineArt]:
+    """satin_from: lines are made of satin if they are at least this wide, compared with the narrowest satin the fabric allows."""
     ppm = maker.picture.pixels_per_mm
     graph, distance = center_lines(mask, 0.4 * ppm)
     strands = _strands(graph, distance, ppm)
@@ -71,7 +72,7 @@ def find_line_art(mask: np.ndarray, maker: Maker, min_length_mm: float = 1.5) ->
         art = LineArt(group, {node: count == 1 for node, count in ends.items()})
         for strand in group:
             _extend_to_tips(strand, art, mask, ppm)
-            strand.satin = float(np.median(strand.widths)) / ppm >= 0.55 * maker.fabric.min_satin_width
+            strand.satin = float(np.median(strand.widths)) / ppm >= satin_from * maker.fabric.min_satin_width
         result.append(art)
     return result
 

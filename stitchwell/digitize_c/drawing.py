@@ -28,9 +28,13 @@ def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
         return np.zeros((0, 3)), labels
     lab = to_lab(clear)
     colors, areas = groups(lab[ink], ppm ** 2)
-    colors = merge_colors(colors, areas, count, same=16, lightness=0.6)
+    colors = merge_colors(colors, areas, count, same=12)
+    # Where two pens cross there is a color which belongs to none of them
+    nearest = np.argmin(np.linalg.norm(lab[ink][:, None] - colors[None], axis=2), axis=1)
+    shares = np.bincount(nearest, minlength=len(colors)) / len(nearest)
+    colors = colors[shares > min(0.03, shares.max())] if len(colors) > 1 else colors
     # What is next to each other was drawn with the same pen
-    votes = np.stack([cv2.GaussianBlur(((np.linalg.norm(lab - color, axis=2) * ink).astype(np.float32)), (0, 0), 0.5 * ppm) for color in colors])
+    votes = np.stack([cv2.GaussianBlur(((np.linalg.norm(lab - color, axis=2) * ink).astype(np.float32)), (0, 0), 0.6 * ppm) for color in colors])
     labels[ink] = votes.argmin(axis=0)[ink]
     # Lines which were drawn several times become one
     joined = closed(ink, 0.25 * ppm)
@@ -58,9 +62,10 @@ def clean(picture: Picture) -> Tuple[np.ndarray, np.ndarray]:
     weight = np.where(ink, np.maximum(strength / np.maximum(strongest, 1e-3) - 0.4, 0) ** 2, 0).astype(np.float32)
     total = cv2.GaussianBlur(weight, (0, 0), 0.6 * ppm)[..., None]
     color = cv2.GaussianBlur(ratio * weight[..., None], (0, 0), 0.6 * ppm) / np.maximum(total, 1e-6)
-    # ink on paper looks paler than it is
-    color = np.clip(1 - (1 - color) * min(1.35, 0.95 / max(typical, 0.3)), 0, 1)
-    return (np.where(ink[..., None], color, 1.0) * 255).astype(np.uint8), ink
+    # Pressing harder makes a line darker, but it is still the same pen: only the kind of color counts
+    density = -np.log(np.clip(color, 0.02, 1))
+    density *= float(np.clip(-2.0 * np.log(max(1 - typical, 0.05)), 1.6, 3.0)) / np.maximum(density.max(axis=2), 0.05)[..., None]
+    return (np.where(ink[..., None], np.exp(-density), 1.0) * 255).astype(np.uint8), ink
 
 
 def _paper(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:

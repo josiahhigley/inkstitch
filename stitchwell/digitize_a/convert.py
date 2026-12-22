@@ -22,7 +22,7 @@ from .colors import SAME_COLOR, find_palette, names_of, to_lab
 from .fills import UNDERLAP, area_shapes, choose_angles, layered
 from .loading import Picture, load_picture
 from .paper import even_paper, ink_labels
-from .photo import find_subject, flattened, poster, without_narrow_parts
+from .photo import add_details, dark_details, find_subject, flattened, poster, without_narrow_parts
 from .planar import areas as planar_areas
 from .regions import Limits, LineWork, fill_holes, remove_edge_stripes, remove_specks, separate_lines
 from .segment import color_range, segment_flat
@@ -79,7 +79,7 @@ def analyze(picture: Picture, settings: PictureSettings, limits: Limits, path: s
     if settings.background != "keep" and not picture.transparent:
         drawing = even_paper(picture.rgb)
         if drawing is not None:
-            return analyze_drawing(picture, drawing[0], settings, limits)
+            return analyze_drawing(picture, *drawing, settings, limits)
     # is there anything flat apart from the background?
     found = plain_background(lab, True)
     subject = picture.alpha > 0.5
@@ -92,9 +92,9 @@ def analyze(picture: Picture, settings: PictureSettings, limits: Limits, path: s
     return analyze_photo(picture, settings, limits, path)
 
 
-def analyze_drawing(picture: Picture, even: np.ndarray, settings: PictureSettings, limits: Limits) -> Plan:
+def analyze_drawing(picture: Picture, even: np.ndarray, inside: np.ndarray, settings: PictureSettings, limits: Limits) -> Plan:
     """Pen lines on paper."""
-    labels, palette = ink_labels(even, picture.scale, settings.color_count)
+    labels, palette = ink_labels(even, inside, picture.scale, settings.color_count)
     labels, lost = remove_specks(labels, palette, picture.scale, limits)
     return Plan(picture, labels, palette, True, "drawing", background_removed=True, lost_details=lost)
 
@@ -118,6 +118,9 @@ def analyze_photo(picture: Picture, settings: PictureSettings, limits: Limits, p
     labels = without_narrow_parts(labels, len(palette), 1.3 * picture.scale)
     larger = Limits(limits.area * 2.4, limits.detail_area * 2, 9.0, limits.smoothing * 1.8)
     labels, lost = remove_specks(labels, palette, picture.scale, larger)
+    details = dark_details(picture.rgb, labels > 0, picture.scale)
+    if details.any():
+        labels, palette = add_details(labels, palette, lab, details, settings.color_count)
     return Plan(picture, labels, palette, True, "photo", background_removed=removed, lost_details=lost)
 
 

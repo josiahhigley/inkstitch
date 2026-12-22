@@ -22,6 +22,8 @@ RUNG_DISTANCE = 2.5
 # Lines which are closer together than this are stitched without cutting the thread (mm)
 CONNECTED = 0.6
 RUN_THREAD = 0.4
+# points of a ring which are stitched twice
+RING_LAP = 4
 
 
 @dataclass
@@ -35,8 +37,8 @@ class Line:
 def area_shape(color: str, geometry: BaseGeometry, angle: float) -> ArtShape:
     return ArtShape(color, polygon_path(geometry), "fill", geometry, params={
         "angle": f"{angle % 180:g}",
-        # no tiny stitches at the ends of the rows, and longer ones where nobody sees them
-        "skip_last": "true", "fill_underlay_max_stitch_length_mm": "5"})
+        # longer stitches where nobody sees them
+        "fill_underlay_max_stitch_length_mm": "5"})
 
 
 def _satin_params(fabric: Fabric, column: Column, one_way: bool) -> Dict[str, str]:
@@ -55,7 +57,9 @@ def _satin_params(fabric: Fabric, column: Column, one_way: bool) -> Dict[str, st
 def satin_shape(color: str, column: Column, fabric: Fabric, one_way: bool = False) -> Optional[ArtShape]:
     left, right = column.left, column.right
     if column.closed:
-        left, right = np.concatenate([left, left[:1]]), np.concatenate([right, right[:1]])
+        # a bit more than once around, so no gap opens where the ring closes
+        count = 1 + min(len(left) // 8, RING_LAP)
+        left, right = np.concatenate([left, left[:count]]), np.concatenate([right, right[:count]])
     if len(left) < 2:
         return None
     rails = [simplify(left, False, 0.03), simplify(right, False, 0.03)]

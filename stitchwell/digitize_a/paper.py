@@ -52,7 +52,7 @@ def even_paper(rgb: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
 
 def pens(lab: np.ndarray, count: int) -> Tuple[np.ndarray, np.ndarray]:
     """The colors of the pens.  How hard somebody has pressed doesn't matter, only the hue and very different lightness."""
-    flat = lab * np.array([0.35, 1.0, 1.0])
+    flat = lab * np.array([0.15, 1.0, 1.0])
     palette, share = find_palette(flat, np.ones(len(flat)), count, same_color=9.0)
     nearest = np.linalg.norm(flat[:, None] - palette[None], axis=-1).argmin(axis=1)
     result = []
@@ -64,7 +64,7 @@ def pens(lab: np.ndarray, count: int) -> Tuple[np.ndarray, np.ndarray]:
     return np.array(result), share
 
 
-def ink_labels(even: np.ndarray, scale: float, count: int) -> Tuple[np.ndarray, np.ndarray]:
+def ink_labels(even: np.ndarray, inside: np.ndarray, scale: float, count: int) -> Tuple[np.ndarray, np.ndarray]:
     """Labels and palette for the lines of a drawing."""
     smooth = cv2.GaussianBlur(even, (0, 0), max(0.6, 0.09 * scale))
     dark = smooth.min(axis=-1).astype(np.float32) / 246
@@ -72,6 +72,8 @@ def ink_labels(even: np.ndarray, scale: float, count: int) -> Tuple[np.ndarray, 
     parts_count, parts, stats = components(pale)
     clear = np.bincount(parts[dark < CLEAR], minlength=parts_count)
     keep = (clear > 0.15 * stats[:, cv2.CC_STAT_AREA]) & (stats[:, cv2.CC_STAT_AREA] > 0.8 * scale ** 2)
+    # shadows and stains at the edge of the paper
+    keep[np.unique(parts[cv2.dilate((~inside).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0])] = False
     keep[0] = False
     ink = keep[parts]
     # lines which were drawn twice become one
@@ -90,10 +92,11 @@ def ink_labels(even: np.ndarray, scale: float, count: int) -> Tuple[np.ndarray, 
         middle = ink
     palette, _share = pens(lab[middle], max(1, min(count, 4)))
     # a pen is darker than its lines look from far away
-    weights = np.array([0.35, 1.0, 1.0])
+    weights = np.array([0.15, 1.0, 1.0])
     nearest = np.linalg.norm((lab[:, :, None] - palette[None, None]) * weights, axis=-1).argmin(axis=-1).astype(np.uint8) + 1
     labels = np.where(middle, nearest, HOLE).astype(np.uint8)
     labels = fill_holes(labels)
+    around = int(4 * scale) | 1
     # the most common color around each place, so that lines don't change their color all the time
-    votes = np.stack([cv2.blur((labels == label).astype(np.float32) * middle, (size * 3, size * 3)) for label in range(1, len(palette) + 1)])
+    votes = np.stack([cv2.blur((labels == label).astype(np.float32) * middle, (around, around)) for label in range(1, len(palette) + 1)])
     return np.where(ink, votes.argmax(axis=0) + 1, 0).astype(np.uint8), palette

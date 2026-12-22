@@ -178,15 +178,15 @@ def _flare(points: np.ndarray, normals: np.ndarray, left: np.ndarray, right: np.
     for sides, sign in ((left, 1.0), (right, -1.0)):
         width = half
         for index, inside in zip(order, hidden):
-            if inside:
-                # below or on top of the other line it only has to hold
-                sides[index] = max(sides[index], width - 0.3)
-                continue
             center = Point(points[index])
             ray = LineString([points[index], points[index] + sign * normals[index] * 1.9 * half]).intersection(region)
             free = next((part.length for part in getattr(ray, "geoms", [ray]) if part.distance(center) < 1e-3), half)
-            width = min(max(free, sides[index]), width + 0.7 * STEP, 1.9 * half)
-            sides[index] = max(width, sides[index])
+            if inside:
+                # below or on top of the other line it only has to hold
+                sides[index] = min(max(sides[index], width - 0.3), free)
+                continue
+            width = min(free, width + 0.7 * STEP, 1.9 * half)
+            sides[index] = width
 
 
 def _way_into(ray: LineString, shapes: Sequence[BaseGeometry]) -> Optional[float]:
