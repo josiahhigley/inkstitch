@@ -221,12 +221,11 @@ export function closeDialog() {
   const {onClose} = app.dialog;
   app.dialog = null;
   onClose?.();
-  if (dialogOpener?.isConnected) {
-    const target = dialogOpener;
-    requestAnimationFrame(() => target.focus({preventScroll: true}));
-  }
-  dialogOpener = null;
   app.update();
+  // after the page was drawn: until then nothing below the dialog can have the focus
+  const target = dialogOpener;
+  dialogOpener = null;
+  requestAnimationFrame(() => target?.focus({preventScroll: true}));
 }
 
 export function DialogHost() {
@@ -243,12 +242,17 @@ export function DialogHost() {
   }, dialog.content()));
 }
 
-export function ask({title, text, confirm, danger = false, action}) {
+// other: a third way out, {label, action}
+export function ask({title, text, confirm, cancel = 'Cancel', other = null, danger = false, action}) {
+  const close = (then) => () => {
+    closeDialog();
+    then();
+  };
   openDialog({
     label: title, class: 'question', content: () => [
       h('h2', null, title), text && h('p', null, text),
-      h('div', {class: 'dialog-buttons'}, Button({label: 'Cancel', onClick: closeDialog}),
-        Button({label: confirm, kind: danger ? 'danger' : 'primary', 'data-first': true, onClick: () => { closeDialog(); action(); }})),
+      h('div', {class: 'dialog-buttons'}, other && [Button({label: other.label, onClick: close(other.action)}), h('span', {class: 'spacer'})],
+        Button({label: cancel, onClick: closeDialog}), Button({label: confirm, kind: danger ? 'danger' : 'primary', 'data-first': true, onClick: close(action)})),
     ],
   });
 }
@@ -258,15 +262,16 @@ export function ask({title, text, confirm, danger = false, action}) {
 let toastId = 0;
 
 export function toast(text, {action = null, kind = '', seconds = 6, id = ++toastId} = {}) {
-  const old = app.toasts.find((entry) => entry.id === id);
-  if (old) clearTimeout(old.timer);
+  dismiss(id);
   const entry = {id, text, action, kind};
   entry.timer = setTimeout(() => dismiss(id), seconds * 1000);
-  app.toasts = [...app.toasts.filter((other) => other.id !== id), entry].slice(-3);
+  app.toasts = [...app.toasts, entry].slice(-3);
   app.update();
 }
 
 export function dismiss(id) {
+  // a new message with the same id has its own time
+  clearTimeout(app.toasts.find((entry) => entry.id === id)?.timer);
   app.toasts = app.toasts.filter((entry) => entry.id !== id);
   app.update();
 }

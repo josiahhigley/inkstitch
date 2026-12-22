@@ -29,12 +29,19 @@ export function HoopScreen() {
       h('section', {class: classes('canvas', player.active && 'watching'), 'aria-label': 'Hoop'}, StageBox(),
         player.active ? h('div', {class: 'canvas-bottom', key: 'player'}, PlayerBar()) : [
           h('div', {class: 'canvas-side', key: 'tools'}, Tools()),
-          h('div', {class: 'canvas-bottom', key: 'zoom'}, ZoomControls()),
+          h('div', {class: 'canvas-bottom', key: 'zoom'}, ZoomControls(), SidewaysNote()),
           !editor.project.items.length && EmptyHoop(),
           editor.project.items.length > 0 && app.stage.tool === 'text' && h('div', {class: 'canvas-tip', key: 'tip'}, 'Click where the name should be'),
         ],
         BusyNote(editor)),
       Panel()));
+}
+
+// It fits, but not the way it lies there
+function SidewaysNote() {
+  const {editor} = app;
+  const check = editor.preview?.checks.find(({id, fix}) => id === 'turned' && fix);
+  return check && h('div', {class: 'float sideways', key: 'sideways'}, h('span', null, 'Fits sideways'), Button({label: check.fix.label, small: true, onClick: () => editor.fix(check)}));
 }
 
 function EmptyHoop() {

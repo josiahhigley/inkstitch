@@ -71,7 +71,9 @@
 
 /* ---- thread chart ---- */
 
-.thread-picker { display: grid; gap: 11px; }
+.thread-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; }
+/* the names of the items can be long */
+.thread-picker .segmented button { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .thread-used { display: grid; gap: 6px; }
 .thread-used > span { color: var(--text-2); font-size: 12px; }
 .thread-chart { display: grid; grid-template-columns: repeat(9, 1fr); gap: 5px; align-content: start; min-height: 204px; }
@@ -116,8 +118,17 @@
 
 .question { width: 340px; padding: 22px; gap: 8px; }
 .question h2 { overflow-wrap: anywhere; }
+.question:has(.spacer) { width: 430px; }
 .question p { color: var(--text-2); }
 .question .dialog-buttons { justify-content: flex-end; margin-top: 12px; }
+
+.trash { width: 460px; padding: 22px; gap: 14px; }
+.trash ul { display: grid; gap: 10px; overflow-y: auto; }
+.trash li { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; align-items: center; gap: 13px; }
+.trash li > div { display: grid; }
+.trash li b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trash li div span { color: var(--text-2); font-size: 12px; }
+.trash .project-picture { border-radius: 9px; }
 
 .shortcuts { width: 760px; padding: 24px; gap: 18px; }
 .shortcut-groups { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
@@ -197,7 +208,9 @@
 .send-facts span { color: var(--text-2); }
 .send-main { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 20px 24px 18px; overflow-y: auto; }
 .send-main .dialog-buttons { margin-top: auto; padding-top: 6px; }
-.send-errors { display: grid; gap: 10px; padding: 12px 14px; border-radius: 13px; background: var(--danger-soft); }
+.send-checks { display: grid; justify-items: start; gap: 10px; padding: 12px 14px; border-radius: 13px; background: var(--danger-soft); }
+.send-checks.warning { background: var(--warning-soft); }
+.send-checks .check p { color: var(--text); }
 .way { display: flex; align-items: center; gap: 14px; }
 .way > div { flex: 1; display: grid; min-width: 0; }
 .way b { font-size: 14px; }
@@ -230,6 +243,7 @@
 .toasts { position: fixed; left: 50%; bottom: 76px; z-index: 30; transform: translateX(-50%); display: grid; justify-items: center; gap: 8px; width: max-content; max-width: min(600px, calc(100vw - 40px)); pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 16px; border-radius: 15px; background: #2c2723; color: #f7f2ec; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32); pointer-events: auto; animation: rise 0.2s; }
 @media (prefers-color-scheme: dark) { .toast { background: #efe8e0; color: #2a2521; } }
+.toast span { overflow-wrap: anywhere; }
 .toast.problem > .icon { color: #ff9a8c; }
 @media (prefers-color-scheme: dark) { .toast.problem > .icon { color: #c0392b; } }
 .toast-action { flex: none; padding: 5px 11px; border-radius: 9px; background: rgba(255, 255, 255, 0.16); font-weight: 600; white-space: nowrap; }

@@ -6,14 +6,14 @@
 import {api} from './api.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
-import {confirmDelete, duplicateProject, openFiles, openProject, renameProject} from './flow.js';
+import {confirmDelete, duplicateProject, openFiles, openProject, renameProject, restoreProject} from './flow.js';
 import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {branch} from './motif.js';
 import {paintBlocks} from './snapshot.js';
 import {app} from './state.js';
-import {Button, IconButton, openMenu, SewingLine} from './ui.js';
-import {ago} from './util.js';
+import {Button, closeDialog, IconButton, openDialog, openMenu, SewingLine} from './ui.js';
+import {ago, plural} from './util.js';
 
 const LINEN = '#eee6d8';
 let renaming = null;
@@ -73,17 +73,39 @@ export function StartScreen() {
 }
 
 function Recents() {
-  const {projects} = app;
+  const {projects, deleted} = app;
   if (projects === null) return null;
+  const trash = deleted.length > 0 && h('button', {type: 'button', class: 'link deleted-projects', key: 'deleted', onClick: openTrash}, plural(deleted.length, 'deleted project'));
   if (!projects.length) {
-    return h('section', {class: 'how', 'aria-label': 'How it works'}, [
+    return [h('section', {class: 'how', 'aria-label': 'How it works'}, [
       ['photo', 'Drop a picture', 'It turns into stitches by itself.'],
       ['check', 'Have a quick look', 'Pick the fabric, size and threads.'],
       ['usb', 'Send it to your machine', 'On a USB stick or with your phone.'],
-    ].map(([name, title, text]) => h('div', null, icon(name, 22), h('b', null, title), h('span', null, text))));
+    ].map(([name, title, text]) => h('div', null, icon(name, 22), h('b', null, title), h('span', null, text)))), trash];
   }
-  return h('section', {class: 'recents'}, h('h2', null, 'Your projects'),
-    h('ul', null, projects.map((project) => ProjectCard(project))));
+  return [h('section', {class: 'recents'}, h('h2', null, 'Your projects'),
+    h('ul', null, projects.map((project) => ProjectCard(project)))), trash];
+}
+
+function openTrash() {
+  const putBack = async (project) => {
+    await restoreProject(project);
+    if (!app.deleted.length) closeDialog();
+  };
+  openDialog({label: 'Deleted projects', class: 'trash', content: () => [
+    h('h2', null, 'Deleted projects'),
+    h('ul', null, app.deleted.map((project) => h('li', {key: project.id}, ProjectPicture(project),
+      h('div', null, h('b', null, project.name), h('span', null, ago(project.changed))), Button({label: 'Put back', onClick: () => putBack(project)})))),
+    h('div', {class: 'dialog-buttons'}, h('span', {class: 'spacer'}), Button({label: 'Close', 'data-first': true, onClick: closeDialog})),
+  ]});
+}
+
+// Its size is known as soon as it has stitches, and then it has a picture, too
+function ProjectPicture(project) {
+  return h('span', {class: 'project-picture'}, project.width > 0 && h('img', {
+    src: api.projectThumbnailUrl(project), alt: '', loading: 'lazy', draggable: 'false', onLoad: (event) => showPicture(event.target),
+    onError: (event) => { event.target.hidden = true; },
+  }), icon('hoop', 34));
 }
 
 // The picture ends where the design ends, the fabric goes on
@@ -109,11 +131,7 @@ function ProjectCard(project) {
     event.preventDefault();
     menu({x: event.clientX, y: event.clientY});
   }},
-  h('button', {type: 'button', class: 'project-open', 'aria-label': `Open ${project.name}`, onClick: () => openProject(project.id)},
-    h('span', {class: 'project-picture'}, h('img', {
-      src: api.projectThumbnailUrl(project), alt: '', loading: 'lazy', draggable: 'false', onLoad: (event) => showPicture(event.target),
-      onError: (event) => { event.target.hidden = true; },
-    }), icon('hoop', 34))),
+  h('button', {type: 'button', class: 'project-open', 'aria-label': `Open ${project.name}`, onClick: () => openProject(project.id)}, ProjectPicture(project)),
   h('div', {class: 'project-text'},
     renaming === project.id ? h('input', {
       type: 'text', class: 'project-name', value: project.name, 'aria-label': 'Name of the project', ref: (input) => input?.select(),

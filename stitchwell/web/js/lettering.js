@@ -30,6 +30,8 @@ const MONOGRAMS = {
   circle: {name: 'Three letters in a circle', roles: ['first', 'last', 'middle'], labels: ['First name', 'Last name', 'Middle name'], middle: true, own: true},
 };
 const FRAMES = {none: 'No frame', circle: 'Circle', double: 'Double circle', diamond: 'Diamond', laurel: 'Laurel wreath', scallop: 'Scalloped circle'};
+// The color of every frame, see FRAME_COLOR in lettering.py
+const FRAME_COLOR = '#000001';
 // The letters of the circle are not in the list of fonts
 const CIRCLE_SIZE = {min: 25, max: 120, size: 50};
 let draft = null;
@@ -51,21 +53,25 @@ export function openLettering({item = null, at = null} = {}) {
   const base = app.editor?.project || newProject(app.settings.defaults);
   const settings = textSettings(start);
   start.settings = settings;
-  const project = {...copy(base), id: `text-${newId()}`, items: [{...start, x: 0, y: 0, rotation: 0, mirrored: false, hidden: false}]};
+  const project = {...copy(base), id: `text-${newId()}`, share_threads: 'exact', items: [{...start, x: 0, y: 0, rotation: 0, mirrored: false, hidden: false}]};
   const monogram = settings.monogram !== 'none';
   const letters = {first: '', middle: '', last: ''};
   if (monogram) MONOGRAMS[settings.monogram]?.roles.forEach((role, index) => { letters[role] = [...settings.text][index]?.trim() || ''; });
+  const {[FRAME_COLOR]: frameThread = null, ...letterThreads} = start.colors || {};
   draft = {
     // what was chosen on purpose
     height: item ? settings.height : 0, fonts: {},
     isNew, at, original: item, filter: 'all', search: '', sample: settings.text, waiting: false,
     // threads in the order of the colors of the font, so they stay when another font is chosen
-    threads: Object.values(start.colors || {}).filter(Boolean),
+    threads: Object.values(letterThreads).filter(Boolean),
+    // null: the same as the letters
+    frameThread: frameThread === Object.values(letterThreads)[0] ? null : frameThread,
     mode: monogram ? 'monogram' : 'name', letters,
     session: new Session(project, (kind) => {
       if (kind === 'preview') paintThreads();
       app.update();
-    }),
+      // letters and frame are kept apart, so that each of them can get another thread at once
+    }, {colors: {[FRAME_COLOR]: FRAME_COLOR}}),
   };
   if (isNew && app.settings.text_thread) draft.threads = [app.settings.text_thread];
   if (settings.text) draft.session.stitch();
@@ -125,12 +131,22 @@ function set(values, when = 'later') {
   if ('text' in values) showSamples();
 }
 
+// The original colors, the one of the frame comes last
+function sourcesOf(info) {
+  const colors = info?.colors || [];
+  return [...colors.filter((source) => source !== FRAME_COLOR), ...colors.filter((source) => source === FRAME_COLOR)];
+}
+
+const chosenThread = (source, index) => (source === FRAME_COLOR ? draft.frameThread || draft.threads[0] : draft.threads[index]);
+
 // Give the colors of the font the threads which have been chosen
 function paintThreads() {
-  const {session, threads} = draft;
-  const sources = session.preview?.items[letter().id]?.colors || [];
+  const {session} = draft;
   const colors = {};
-  sources.forEach((source, index) => { if (threads[index]) colors[source] = threads[index]; });
+  sourcesOf(session.preview?.items[letter().id]).forEach((source, index) => {
+    const thread = chosenThread(source, index);
+    if (thread) colors[source] = thread;
+  });
   const project = copy(session.project);
   project.items[0].colors = colors;
   session.project = project;
@@ -169,10 +185,7 @@ async function finish() {
     app.stage.setTool('select');
     openHoop();
   } else {
-    app.editor.edit('Edit text', [original], (item) => {
-      item.settings = settings;
-      item.colors = colors;
-    });
+    app.editor.editText(original.id, {settings, colors});
   }
 }
 
@@ -265,6 +278,16 @@ function changeMode(mode) {
     changeMonogram('classic');
   } else set({text: draft.name ?? textSettings(letter()).text, monogram: 'none', frame: 'none'}, 'now');
   app.update();
+  focusText();
+}
+
+// Whoever has just clicked wants to type now.  People who move around with the keyboard stay where they are.
+function focusText() {
+  if (document.documentElement.classList.contains('by-keys')) return;
+  requestAnimationFrame(() => {
+    const inputs = [...document.querySelectorAll('.lettering textarea, .monogram input')];
+    (inputs.find((input) => !input.value) || inputs[0])?.focus();
+  });
 }
 
 function changeMonogram(kind) {
@@ -307,7 +330,7 @@ function MonogramInput(settings) {
     }), h('span', null, kind.labels[index])));
   return h('div', {class: 'monogram-form', key: 'monogram'},
     h('div', {class: 'monograms', role: 'radiogroup', 'aria-label': 'Monogram', onKeydown: arrowKeys}, Object.entries(MONOGRAMS).map(([id, {name}]) => h('button', {
-      type: 'button', key: id, role: 'radio', title: name, 'aria-label': name, 'aria-checked': String(id === settings.monogram), tabindex: id === settings.monogram ? 0 : -1, onClick: () => changeMonogram(id),
+      type: 'button', key: id, role: 'radio', title: name, 'aria-label': name, 'aria-checked': String(id === settings.monogram), tabindex: id === settings.monogram ? 0 : -1, onClick: () => { changeMonogram(id); focusText(); },
     }, MonogramPicture(id)))),
     h('div', {class: classes('monogram', `letters-${kind.roles.length}`)}, settings.monogram === 'pair' ? [inputs[0], h('b', {key: 'and'}, '&'), inputs[1]] : inputs),
     h('div', {class: 'row stacked'}, h('span', null, 'Frame'), h('div', {class: 'frames', role: 'radiogroup', 'aria-label': 'Frame', onKeydown: arrowKeys}, Object.entries(FRAMES).map(([id, name]) => h('button', {
@@ -358,25 +381,30 @@ function arrowKeys(event) {
 }
 
 function ThreadButtons(info) {
-  const sources = info?.colors?.length ? info.colors : [null];
+  const sources = info?.colors?.length ? sourcesOf(info) : [null];
   const count = Math.min(sources.length, 8);
+  const framed = sources.includes(FRAME_COLOR);
   return h('div', {class: 'row'}, h('span', null, count > 1 ? 'Threads' : 'Thread'), h('div', {class: 'thread-row'}, sources.slice(0, count).map((source, index) => {
-    const color = draft.threads[index] || source || '#000000';
+    const isFrame = source === FRAME_COLOR;
+    const color = chosenThread(source, index) || (!isFrame && source) || '#000000';
     const name = threadOf(color)?.name;
+    const part = isFrame ? 'Frame' : framed ? 'Letters' : 'Thread';
+    const text = count === 1 ? name || 'As in the font' : framed && count === 2 && part;
     return h('button', {
-      type: 'button', key: index, class: classes('thread-button', count === 1 && 'named'), 'aria-label': `Thread ${name || color}`,
+      type: 'button', key: isFrame ? 'frame' : index, class: classes('thread-button', text && 'named'), title: name, 'aria-label': `${part}: ${name || color}`,
       onClick: (event) => {
         resetPicker();
         openPopover({anchor: event.currentTarget, side: 'right', label: 'Thread', width: 292, content: () => ThreadPicker({
           title: 'Thread', current: color, inUse: usedThreads(), onPick: (picked) => {
-            sources.forEach((other, position) => { draft.threads[position] ??= other || undefined; });
-            draft.threads[index] = picked;
+            sources.forEach((other, position) => { if (other !== FRAME_COLOR) draft.threads[position] ??= other || undefined; });
+            if (isFrame) draft.frameThread = picked;
+            else draft.threads[index] = picked;
             paintThreads();
             app.update();
           },
         })});
       },
-    }, h('span', {class: 'thread-dot', style: {'--thread': color}}), count === 1 && h('span', null, name || 'As in the font'), count === 1 && icon('chevronDown', 14));
+    }, h('span', {class: 'thread-dot', style: {'--thread': color}}), text && h('span', null, text), count === 1 && icon('chevronDown', 14));
   })));
 }
 

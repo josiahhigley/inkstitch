@@ -18,12 +18,15 @@ export function resetPicker() {
   pointed = null;
 }
 
+const wordsOf = (text) => text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+const search = (text) => sorted.filter((thread) => wordsOf(text).every((word) => `${thread.name} ${thread.number}`.toLowerCase().includes(word)));
+
 // The colors of the machine as a thread chart.  inUse: threads of this design, which cost no additional thread change.
 export function ThreadPicker({title, current, inUse = [], onPick, before = null, after = null}) {
   const {threads} = app.info;
   sorted ??= byHue(threads);
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const found = sorted.filter((thread) => words.every((word) => `${thread.name} ${thread.number}`.toLowerCase().includes(word)));
+  const words = wordsOf(query);
+  const found = search(query);
   const now = threads.find((thread) => thread.color.toLowerCase() === current?.toLowerCase());
   const shown = pointed || now;
   const option = (thread) => h('button', {
@@ -43,10 +46,14 @@ export function ThreadPicker({title, current, inUse = [], onPick, before = null,
       type: 'search', placeholder: 'Name or number', 'aria-label': 'Search threads', value: query, 'data-first': true, autocomplete: 'off', spellcheck: 'false',
       onInput: (event) => { query = event.target.value; pointed = null; app.update(); },
       onKeydown: (event) => {
-        if (event.key === 'Enter' && found.length) {
-          closePopover();
-          onPick(found[0].color.toLowerCase(), found[0]);
-        }
+        if (event.key !== 'Enter') return;
+        // the button which gets the focus back would take the key as a click
+        event.preventDefault();
+        // whoever types fast is ahead of the list
+        const [thread] = search(event.target.value);
+        if (!thread) return;
+        closePopover();
+        onPick(thread.color.toLowerCase(), thread);
       },
     })),
     h('div', {class: classes('thread-chart', words.length && 'named'), key: words.length ? 'named' : 'chart', role: 'group', 'aria-label': 'Brother threads', onPointerleave: () => { pointed = null; app.update(); }, onKeydown: chartKeys},

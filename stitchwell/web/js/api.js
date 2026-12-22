@@ -56,6 +56,7 @@ export const api = {
   stitch: (project, signal) => call('POST', '/api/stitch', {body: project, signal}),
   fonts: () => call('GET', '/api/fonts'),
   projects: () => call('GET', '/api/projects'),
+  deletedProjects: () => call('GET', '/api/projects?trash=1'),
   project: (id) => call('GET', `/api/projects/${part(id)}`),
   saveProject(project, leaving = false) {
     // browsers refuse big bodies for requests which survive the page

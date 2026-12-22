@@ -6,7 +6,7 @@
 // The way through the app: opening files, projects, setting up a picture, going back
 
 import {api} from './api.js';
-import {Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
+import {copyName, Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
 import {app, say, setSetting} from './state.js';
 import {ask, closeDialog, closePopover, dismissProblems, toast} from './ui.js';
 import {copy, newId, plural, round} from './util.js';
@@ -64,7 +64,8 @@ export function startProject(name = 'Untitled') {
 
 export async function loadProjects() {
   try {
-    app.projects = (await api.projects()).projects;
+    const [{projects}, {projects: deleted}] = await Promise.all([api.projects(), api.deletedProjects()]);
+    Object.assign(app, {projects, deleted});
   } catch (error) {
     app.projects = app.projects || [];
     toast(error.message, {kind: 'problem'});
@@ -75,37 +76,61 @@ export async function loadProjects() {
 export async function goHome() {
   closePopover(false);
   closeDialog();
+  const {editor} = app;
+  if (editor && !await editor.flush()) {
+    ask({
+      title: 'Your last changes are not saved yet', text: editor.saveProblem, cancel: 'Stay here', confirm: 'Try again', action: goHome,
+      other: {label: 'Leave without them', action: () => {
+        editor.close({giveUp: true});
+        showStart();
+      }},
+    });
+    return;
+  }
+  // the button may have been pressed twice
+  if (app.editor !== editor) return;
+  editor?.close();
+  showStart();
+}
+
+function showStart() {
   if (app.player.active) app.player.close();
   if (app.setup) app.setup.session.close();
   app.setup = null;
-  const {editor} = app;
   app.editor = null;
   app.screen = 'start';
   setSetting('last_project', null);
   app.update();
-  if (editor) {
-    await editor.flush();
-    editor.close();
-  }
   loadProjects();
 }
 
 export async function deleteProject(project) {
   try {
     await api.deleteProject(project.id);
-    toast(`“${project.name}” is in the trash`, {
-      seconds: 10, action: {label: 'Undo', run: () => api.restoreProject(project.id).then(loadProjects, (error) => toast(error.message, {kind: 'problem'}))},
-    });
+    toast(`“${project.name}” was deleted`, {seconds: 10, action: {label: 'Undo', run: () => restoreProject(project)}});
   } catch (error) {
     toast(error.message, {kind: 'problem'});
   }
   loadProjects();
 }
 
+export async function restoreProject(project) {
+  try {
+    await api.restoreProject(project.id);
+  } catch (error) {
+    toast(error.message, {kind: 'problem'});
+  }
+  await loadProjects();
+}
+
 export async function duplicateProject(entry) {
   try {
     const project = await api.project(entry.id);
-    await api.saveProject({...project, id: newId(32), name: `${project.name} copy`});
+    const twin = {...project, id: newId(32), name: copyName(project.name)};
+    await api.saveProject(twin);
+    loadProjects();
+    // the picture of a project is made from its stitches
+    if (twin.items.length) await api.stitch(twin).catch(() => {});
   } catch (error) {
     toast(error.message, {kind: 'problem'});
   }
@@ -131,10 +156,12 @@ export async function renameProject(entry, name) {
 export async function openFiles(files, at = null) {
   files = [...files];
   if (!files.length || app.opening) return;
-  if (app.setup) {
-    toast('Finish this picture first, then add the next one.');
+  const unfinished = app.setup ? 'Finish this picture first, then add the next one.' : app.dialog?.stays ? 'Finish the name first, then add the file.' : '';
+  if (unfinished) {
+    toast(unfinished);
     return;
   }
+  closeDialog();
   app.opening = {files: files.map((file) => file.name)};
   dismissProblems();
   app.update();
@@ -282,5 +309,5 @@ export function finishSetup() {
 }
 
 export function confirmDelete(project) {
-  ask({title: `Delete “${project.name}”?`, text: 'You can bring it back for a moment afterwards.', confirm: 'Delete', danger: true, action: () => deleteProject(project)});
+  ask({title: `Delete “${project.name}”?`, text: 'You can put it back later, it stays in “Deleted projects”.', confirm: 'Delete', danger: true, action: () => deleteProject(project)});
 }

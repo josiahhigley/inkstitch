@@ -15,16 +15,19 @@ import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {openSend} from './send.js';
 import {itemName, pictureSettings} from './session.js';
-import {app, fabricOf, setSetting, threadOf, unit} from './state.js';
+import {app, fabricOf, setSetting, stabilizerOf, threadOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, stiffness, threadSteps, usesOf} from './threads.js';
-import {Button, closePopover, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch} from './ui.js';
-import {debounce, duration, inUnit, number, parseLength, plural, sizeText} from './util.js';
+import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
+import {debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plural, sizeText} from './util.js';
 
 const FABRIC_COLORS = [
   ['#ffffff', 'White'], ['#e6e2d9', 'Natural'], ['#c9ccd1', 'Gray'], ['#4a4d52', 'Charcoal'], ['#1d1d20', 'Black'], ['#22304d', 'Navy'], ['#5b708d', 'Denim blue'],
   ['#a9c4d8', 'Light blue'], ['#8fa38a', 'Sage'], ['#2f5443', 'Forest green'], ['#e8d5d8', 'Baby pink'], ['#b23a48', 'Red'], ['#dfae4f', 'Mustard'], ['#8b6f9c', 'Lavender'],
 ];
+
+// Nothing can be recognized if its longest side is shorter than this, in mm
+const SMALLEST = 5;
 
 export function Panel() {
   const {editor} = app;
@@ -46,7 +49,7 @@ export function Panel() {
 function FabricSection() {
   const {project} = app.editor;
   const fabric = fabricOf(project);
-  const facts = [['layers', 'Stabilizer', fabric.stabilizer], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', fabric.tip || fabric.hooping]];
+  const facts = [['layers', 'Stabilizer', stabilizerOf(app.editor)], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', fabric.tip || fabric.hooping]];
   return h('section', {class: 'panel-section', 'aria-label': 'Fabric'},
     h('h2', null, 'Fabric'),
     h('button', {type: 'button', class: 'fabric-now', 'aria-haspopup': 'dialog', onClick: (event) => openPopover({
@@ -102,18 +105,53 @@ function resizeBy(factor) {
   }
 }
 
+const measure = (items) => (items.length === 1 ? app.editor.scene.box(items[0]) : app.editor.scene.around(items));
+
+// Whether somebody may want this size, or has made a mistake
+function isSensible({width, height}, factor) {
+  const {hoop} = app.editor.project;
+  const longest = Math.max(width, height);
+  return factor * longest >= Math.min(SMALLEST, longest) && factor * longest <= Math.max(2 * hoop.width, 2 * hoop.height, longest);
+}
+
+// side: 'width' or 'height', wanted: what was typed, in mm
+function resizeTo(side, wanted) {
+  const {editor} = app;
+  const items = editor.targets;
+  const size = measure(items);
+  if (isSensible(size, wanted / size[side])) {
+    dismiss('size');
+    resizeBy(wanted / size[side]);
+    return;
+  }
+  // it is easy to forget which unit is chosen
+  const [now, other] = unit() === 'mm' ? ['mm', 'in'] : ['in', 'mm'];
+  const amount = Number(inUnit(wanted, now));
+  const meant = amount * (other === 'mm' ? 1 : MM_PER_INCH);
+  const possible = isSensible(size, meant / size[side]);
+  toast(`${amount} ${now} is ${wanted > size[side] ? 'far too big for the hoop' : 'too small to stitch'}.${possible ? ` Did you mean ${amount} ${other}?` : ''}`, {
+    id: 'size', seconds: 10, action: possible ? {label: `Use ${amount} ${other}`, run: () => {
+      editor.select(items.map((item) => item.id));
+      resizeTo(side, meant);
+    }} : null,
+  });
+}
+
 function SizeSection() {
   const {editor} = app;
-  const {project, scene} = editor;
+  const {project} = editor;
   const items = editor.targets;
   const shown = unit();
   const heading = editor.selected.length === 1 ? `Size of “${itemName(editor.selected[0])}”` : editor.selected.length ? `Size of ${editor.selected.length} items` : 'Size';
-  const size = items.length === 1 ? scene.box(items[0]) : scene.around(items);
+  const size = measure(items);
   const single = items.length === 1 ? items[0] : null;
-  const field = (label, value) => Field({
-    label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal', disabled: !size,
-    onCommit: (text) => { const wanted = parseLength(text, shown); if (wanted) resizeBy(wanted / value); },
-    onStep: (step) => resizeBy((value + step * (shown === 'mm' ? 1 : 1.27)) / value),
+  const field = (label, side, value = size[side]) => Field({
+    label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal',
+    onCommit: (text) => { const wanted = parseLength(text, shown); if (wanted) resizeTo(side, wanted); },
+    onStep: (step) => {
+      const factor = (value + step * (shown === 'mm' ? 1 : 1.27)) / value;
+      if (isSensible(size, factor)) resizeBy(factor);
+    },
   });
   const hoops = (event) => openMenu(event.currentTarget, app.info.hoops.map((hoop) => ({
     label: `${hoop.name} hoop`, checked: hoop.id === project.hoop.id, action: () => {
@@ -128,7 +166,7 @@ function SizeSection() {
       app.stage.unit = value;
       app.stage.draw();
     }})),
-    size ? h('div', {class: 'size-fields'}, field('Width', size.width), h('span', {class: 'times', 'aria-hidden': 'true'}, '×'), field('Height', size.height)) : h('p', {class: 'hint'}, 'Everything is hidden'),
+    size ? h('div', {class: 'size-fields'}, field('Width', 'width'), h('span', {class: 'times', 'aria-hidden': 'true'}, '×'), field('Height', 'height')) : h('p', {class: 'hint'}, 'Everything is hidden'),
     size && h('div', {class: 'size-line'}, h('span', null, sizeText(size.width, size.height, shown === 'mm' ? 'in' : 'mm')), h('button', {type: 'button', class: 'link', onClick: hoops}, `${project.hoop.name} hoop`, icon('chevronDown', 14))),
     size && h('div', {class: 'size-buttons', role: 'group', 'aria-label': 'Position'},
       IconButton({label: 'Center in the hoop', icon: 'center', onClick: () => editor.center(items)}),
@@ -329,8 +367,12 @@ export function CheckList(checks, onFix = null) {
 }
 
 function CheckSection() {
-  const {preview} = app.editor;
+  const {preview, problem} = app.editor;
   const checks = preview?.checks || [];
+  if (problem) {
+    return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
+      h('p', {class: 'hint'}, 'The stitches could not be updated, so your last change is not checked yet.'));
+  }
   return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
     !preview && h('p', {class: 'hint'}, 'Looked at as soon as the stitches are there'),
     checks.length ? CheckList(checks) : preview && h('div', {class: 'all-good'}, icon('checkCircle', 18), h('span', null, preview.blocks.length ? 'Everything looks good' : 'Nothing to check yet')));

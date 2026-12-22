@@ -18,6 +18,7 @@ export const app = {
   stage: null,
   player: null,
   projects: null,
+  deleted: [],
   fonts: null,
   opening: null,
   dropping: false,
@@ -40,6 +41,13 @@ export function setSetting(name, value) {
 
 export const unit = () => (app.settings.unit === 'mm' ? 'mm' : 'in');
 export const fabricOf = (project) => app.info.fabrics.find((fabric) => fabric.id === project.fabric) || app.info.fabrics[0];
+// What has to be below the fabric.  Many stitches need more of it than usual, then a check says how much.
+export function stabilizerOf({project, preview}) {
+  const {stabilizer} = fabricOf(project);
+  const layers = preview?.checks.find((check) => check.id === 'stabilizer')?.title.match(/(two|three) layers/);
+  return layers ? `${stabilizer.replace(/, \d layers$/, '')}, ${layers[0]}` : stabilizer;
+}
+
 export const threadOf = (color) => app.info.threads.find((thread) => thread.color.toLowerCase() === color.toLowerCase());
 
 export function say(text) {

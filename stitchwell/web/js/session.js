@@ -13,6 +13,10 @@ import {clamp, copy, debounce, newId, round} from './util.js';
 const UNDO_STEPS = 300;
 // Browsers may give up waiting for an answer after a minute, slow computers need longer for a big picture
 const PATIENCE = 40;
+// Seconds until the next try when a project could not be saved
+const RETRY = 3;
+// The server stitches nothing bigger, see MAX_SIZE_MM in service.py
+const MAX_SIZE = 400;
 
 // What decides about the stitches.  Names are part of it, because they are used in the checks.
 const stitchKey = ({fabric, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, hoop, sort, share, items]);
@@ -34,10 +38,16 @@ export const pictureSettings = (item) => ({style: 'filled', color_count: 6, back
 export const textSettings = (item) => ({text: '', font: '', height: 20, letter_spacing: 0, line_spacing: 1, align: 'center', curve: 'straight', curve_amount: 0.5, monogram: 'none', frame: 'none', ...item.settings});
 export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
 
+// A project is called like the first thing in it, until somebody gives it another name
+const projectName = (item) => itemName(item).slice(0, 60);
+export const copyName = (name) => `${name} copy`;
+
 export class Session {
-  constructor(project, onchange) {
+  // colors: stitch everything with these threads, what has been chosen is only shown
+  constructor(project, onchange, {colors = null} = {}) {
     this.project = project;
     this.onchange = onchange;
+    this.colors = colors;
     this.scene = new Scene();
     this.preview = null;
     this.converted = new Set();
@@ -60,8 +70,19 @@ export class Session {
     return this.project.items.find((item) => item.id === id);
   }
 
+  // What the server has to stitch
+  get order() {
+    const {project, colors} = this;
+    return colors ? {...project, items: project.items.map((item) => ({...item, colors}))} : project;
+  }
+
+  // Whether the stitches belong to the project as it is now
+  get current() {
+    return Boolean(this.preview) && !this.busy && !this.problem && this.asked === stitchKey(this.order);
+  }
+
   async stitch(again = false) {
-    const {project} = this;
+    const project = this.order;
     const key = stitchKey(project);
     if (this.closed || (key === this.asked && !again && !this.problem)) return;
     this.request?.abort();
@@ -218,37 +239,48 @@ export class Editor extends Session {
 
   // --------------------------------------------------------------------------------------------------------- saving
 
-  async saveNow(leaving = false) {
-    if (!leaving && this.saving) {
-      this.saveAgain = true;
-      return;
-    }
+  // One after another, so that an older version never replaces a newer one
+  saveNow() {
+    this.save.cancel();
+    this.saving ??= this.put().finally(() => { this.saving = null; });
+    return this.saving;
+  }
+
+  async put() {
     const {project} = this;
-    this.saving = true;
     try {
-      await api.saveProject(project, leaving);
+      await api.saveProject(project);
       this.saved = this.project === project ? 'saved' : 'saving';
-    } catch {
+      if (this.saved === 'saving') this.save();
+    } catch (error) {
       this.saved = 'failed';
-      this.save.cancel();
-      if (!this.closed) setTimeout(() => this.save(), 3000);
-    }
-    this.saving = false;
-    if (this.saveAgain) {
-      this.saveAgain = false;
-      this.save();
+      this.saveProblem = error.message;
+      clearTimeout(this.retry);
+      if (!this.givenUp) this.retry = setTimeout(() => this.saveNow(), RETRY * 1000);
     }
     this.onchange?.('saved');
   }
 
+  // True as soon as everything is saved, false if that is not possible now
   async flush() {
-    if (this.saved === 'saved') return;
-    this.save.cancel();
-    await this.saveNow(true);
+    do {
+      if (this.saved === 'saved') return true;
+      await this.saveNow();
+    } while (this.saved !== 'failed');
+    return false;
   }
 
-  close() {
-    this.flush();
+  // The page may be gone in a moment, so nothing can be waited for
+  leave() {
+    if (this.saved !== 'saved') api.saveProject(this.project, true).catch(() => {});
+  }
+
+  // giveUp: the last changes can't be saved and are not wanted any more
+  close({giveUp = false} = {}) {
+    this.givenUp = giveUp;
+    clearTimeout(this.retry);
+    if (giveUp) this.save.cancel();
+    else this.flush();
     // the picture of the project is made from its stitches
     super.close({needed: true});
   }
@@ -285,9 +317,18 @@ export class Editor extends Session {
 
   addItems(items, label) {
     return this.change(label, (project) => {
-      if (!project.items.length && project.name === 'Untitled') project.name = itemName(items[0]).slice(0, 60);
+      if (!project.items.length && project.name === 'Untitled') project.name = projectName(items[0]);
       project.items.push(...items);
     }, {select: items.map((item) => item.id)});
+  }
+
+  editText(id, values) {
+    this.change('Edit text', (project) => {
+      const item = project.items.find((entry) => entry.id === id);
+      const before = projectName(item);
+      Object.assign(item, values);
+      if ([before, copyName(before)].includes(project.name)) project.name = projectName(item);
+    });
   }
 
   copies(items, offset = 0) {
@@ -343,8 +384,8 @@ export class Editor extends Session {
   // Around the point x, y
   scale(item, factor, x, y) {
     const info = this.scene.known.get(item.id)?.info || this.scene.preview.items[item.id];
-    if (item.type === 'text') item.settings.height = round(textSettings(item).height * factor);
-    else item.width = round((item.width || info?.natural_width || info?.width || this.scene.hints.get(item.id)?.width || 100) * factor);
+    if (item.type === 'text') item.settings.height = round(clamp(textSettings(item).height * factor, 1, MAX_SIZE));
+    else item.width = round(clamp((item.width || info?.natural_width || info?.width || this.scene.hints.get(item.id)?.width || 100) * factor, 1, MAX_SIZE));
     item.x = round(x + (item.x - x) * factor);
     item.y = round(y + (item.y - y) * factor);
   }

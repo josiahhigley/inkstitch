@@ -20,6 +20,7 @@ const FREE_SPACE = 0.4;
 const HANDLE = 5;
 const REACH = 11;
 const SNAP = 6;
+const TOLERANCE = 0.05;
 // Purchased designs keep their stitches when they are resized
 export const RESIZE_LIMIT = 0.1;
 
@@ -821,17 +822,27 @@ export class Stage {
     }
   }
 
+  // The same rules as in checks.py.  Until there are new stitches, the boxes around the items have to do.
+  howItFits() {
+    const {session, hoop} = this;
+    const around = session.scene.around(session.project.items.filter((item) => !item.hidden));
+    if (!around) return 'inside';
+    const [left, top, right, bottom] = session.current ? session.preview.stats.bounds : [around.left, around.top, around.right, around.bottom];
+    const fits = (width, height) => width <= hoop.width + TOLERANCE && height <= hoop.height + TOLERANCE;
+    // the machine puts every design in the middle
+    if (!fits(right - left, bottom - top)) return fits(bottom - top, right - left) ? 'sideways' : 'large';
+    return fits(2 * Math.max(-left, right), 2 * Math.max(-top, bottom)) ? 'inside' : 'outside';
+  }
+
   // The area the needle can reach
   paintField(project) {
-    const {pen, view, colors, session} = this;
+    const {pen, view, colors} = this;
     const {hoop} = project;
     const light = isLight(project.fabric_color);
     const [left, top] = this.toScreen([-hoop.width / 2, -hoop.height / 2]);
     const [width, height] = [hoop.width * view.zoom, hoop.height * view.zoom];
-    const items = project.items.filter((item) => !item.hidden);
-    const around = items.length && session.scene.around(items);
-    const outside = around && (around.left < -hoop.width / 2 - 0.1 || around.right > hoop.width / 2 + 0.1 ||
-      around.top < -hoop.height / 2 - 0.1 || around.bottom > hoop.height / 2 + 0.1);
+    const fit = this.howItFits();
+    const outside = fit === 'outside' || fit === 'large';
     pen.beginPath();
     pen.roundRect(left, top, width, height, 3 * view.zoom);
     pen.lineCap = 'round';
@@ -851,7 +862,7 @@ export class Stage {
     }
     pen.lineWidth = 1.5;
     pen.stroke();
-    if (!items.length) {
+    if (!project.items.some((item) => !item.hidden)) {
       pen.beginPath();
       pen.moveTo(cx - 7, cy);
       pen.lineTo(cx + 7, cy);
@@ -866,7 +877,10 @@ export class Stage {
       pen.font = `500 11px ${colors.font}`;
       pen.textAlign = 'center';
       const size = `${inUnit(hoop.width, this.unit)} × ${inUnit(hoop.height, this.unit)} ${this.unit}`;
-      pen.fillText(outside ? 'Part of the design is outside of the hoop' : `${hoop.name} hoop, you can stitch ${size}`, cx, label);
+      pen.fillText({
+        inside: `${hoop.name} hoop, you can stitch ${size}`, outside: 'Part of the design is outside of the hoop',
+        large: 'Too big for the hoop', sideways: 'Too wide for the hoop, so it will be stitched sideways',
+      }[fit], cx, label);
     }
   }
 

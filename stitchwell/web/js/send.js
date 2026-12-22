@@ -11,7 +11,7 @@ import {classes, h} from './dom.js';
 import {icon} from './icons.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
-import {app, fabricOf, unit} from './state.js';
+import {app, fabricOf, stabilizerOf, unit} from './state.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
 import {duration, plural, sizeText} from './util.js';
 
@@ -23,6 +23,7 @@ export function openSend() {
   if (!editor?.preview?.blocks.length) return;
   send = {name: editor.project.name === 'Untitled' ? '' : editor.project.name, drives: null, busy: null, view: 'choose', result: null, problem: ''};
   openDialog({label: 'Send to the machine', class: 'send', content: SendDialog, onClose: () => {
+    keepName();
     clearTimeout(send.timer);
     send = null;
   }});
@@ -52,8 +53,15 @@ export function machineName(name) {
   return plain.slice(0, 24).replace(/[-_]+$/, '') || 'Design';
 }
 
+// The design has the same name everywhere: in the app, on the machine and on the color sheet
+function keepName() {
+  const name = send.name.trim();
+  if (name) app.editor.change('Rename', (project) => { project.name = name; }, {when: 'no'});
+}
+
 async function save(to, drive = null) {
   const mine = send;
+  keepName();
   mine.busy = to === 'drive' ? drive.id : to;
   mine.problem = '';
   app.update();
@@ -94,7 +102,10 @@ async function shareWithPhone() {
 export async function printSheet() {
   const {editor} = app;
   if (!editor?.preview?.blocks.length) return;
-  if (send) send.busy = 'print';
+  if (send) {
+    keepName();
+    send.busy = 'print';
+  }
   app.update();
   try {
     const page = new DOMParser().parseFromString(await api.sheet(editor.project), 'text/html');
@@ -151,15 +162,18 @@ function SendDialog() {
 
 function ChooseView() {
   const {editor} = app;
-  const errors = editor.preview.checks.filter((check) => check.level === 'error' && check.id !== 'resized');
-  const blocked = errors.length > 0 || Boolean(editor.busy);
+  const [errors, warnings] = ['error', 'warning'].map((level) => editor.preview.checks.filter((check) => check.level === level));
+  const blocked = errors.length > 0 || !editor.current;
   const {drives, busy} = send;
   const file = machineName(send.name);
   const row = (id, name, title, text, action, onClick) => h('li', {key: id, class: 'way'}, icon(name, 24), h('div', null, h('b', null, title), h('span', null, text)),
     Button({label: busy === id ? 'One moment…' : action, disabled: blocked || Boolean(busy), onClick}));
   return [
     h('header', null, h('h2', null, 'Send to the machine')),
-    errors.length > 0 && h('div', {class: 'send-errors'}, h('p', null, errors.length === 1 ? 'One thing has to be fixed first:' : 'A few things have to be fixed first:'), CheckList(errors)),
+    editor.problem && h('div', {class: 'send-checks error', role: 'alert'}, h('p', null, 'The stitches could not be updated:'), h('p', null, editor.problem),
+      Button({label: 'Try again', small: true, onClick: () => editor.stitch(true)})),
+    errors.length > 0 && h('div', {class: 'send-checks error'}, h('p', null, errors.length === 1 ? 'One thing has to be fixed first:' : 'A few things have to be fixed first:'), CheckList(errors)),
+    warnings.length > 0 && h('div', {class: 'send-checks warning'}, h('p', null, 'Good to know before you stitch:'), CheckList(warnings)),
     h('label', {class: 'field big'}, h('span', null, 'Name'), h('input', {
       type: 'text', value: send.name, placeholder: 'Emma bib', maxlength: 60, 'data-first': true, autocomplete: 'off', spellcheck: 'false', onInput: (event) => { send.name = event.target.value; app.update(); },
     }), h('small', null, `The machine shows it as “${file}”`)),
@@ -188,7 +202,7 @@ function AtTheMachine(first) {
   const {thread_changes: changes, bobbins} = editor.preview.stats;
   const words = (text) => text[0].toLowerCase() + text.slice(1);
   return h('ol', {class: 'steps'},
-    h('li', null, h('p', null, h('b', null, `Hoop it with ${words(fabric.stabilizer)}. `), fabric.topping ? `Put ${words(fabric.topping).replace(' for small letters', '')} on top. ` : '', `Needle: ${fabric.needle}.`)),
+    h('li', null, h('p', null, h('b', null, `Hoop it with ${words(stabilizerOf(editor))}. `), fabric.topping ? `Put ${words(fabric.topping).replace(' for small letters', '')} on top. ` : '', `Needle: ${fabric.needle}.`)),
     h('li', null, h('p', null, first)),
     h('li', null, h('p', null, h('b', null, `Start with ${block.machine_name}. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next thread.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)));
 }

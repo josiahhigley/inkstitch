@@ -27,7 +27,7 @@ function Page() {
   const screens = {loading: Loading, broken: Broken, start: StartScreen, setup: SetupScreen, hoop: HoopScreen};
   return [
     h('div', {class: `screen ${app.screen}`, key: 'screen', inert: Boolean(app.dialog)}, screens[app.screen]()),
-    app.dropping && app.screen !== 'start' && !app.setup && h('div', {class: 'drop-veil', key: 'veil'}, h('div', null, h('b', null, 'Let go to add it to the hoop'))),
+    app.dropping && app.screen !== 'start' && !app.setup && !app.dialog?.stays && h('div', {class: 'drop-veil', key: 'veil'}, h('div', null, h('b', null, 'Let go to add it to the hoop'))),
     app.opening?.files && app.screen !== 'start' && h('div', {class: 'opening note', key: 'opening', role: 'status'},
       h('span', null, app.opening.files.length === 1 ? `Opening “${app.opening.files[0]}”` : `Opening ${app.opening.files.length} files`), SewingLine()),
     DialogHost(),
@@ -115,7 +115,6 @@ window.addEventListener('stitchwell-command', (event) => {
 });
 window.addEventListener('stitchwell-files', (event) => {
   event.preventDefault();
-  closeDialog();
   openFiles(event.detail);
 });
 
@@ -269,7 +268,6 @@ window.addEventListener('drop', (event) => {
   depth = 0;
   app.dropping = false;
   app.update();
-  if (app.dialog) closeDialog();
   let place = null;
   if (app.screen === 'hoop' && app.editor.project.items.length && app.stage.root.contains(document.elementFromPoint(event.clientX, event.clientY))) {
     place = app.stage.toWorld(...app.stage.place(event)).map(Math.round);
@@ -294,11 +292,11 @@ window.addEventListener('copy', (event) => {
 // ------------------------------------------------------------------------------------------------------------- start
 
 const leave = () => {
-  app.editor?.flush();
+  app.editor?.leave();
   if (app.info) api.saveSettings(app.settings).catch(() => {});
 };
 window.addEventListener('pagehide', leave);
-document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && app.editor?.flush());
+document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && app.editor?.leave());
 
 async function begin() {
   app.update();
