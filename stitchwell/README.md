@@ -1,0 +1,93 @@
+# Stitchwell
+
+A Mac app for people with an embroidery machine: drop in a picture, a purchased design or type a name, check it, send it to
+the machine. It uses the stitch engine of Ink/Stitch (`lib`), but needs neither Inkscape nor wxPython.
+The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES files).
+
+## Parts
+
+| file | does |
+| --- | --- |
+| `model.py` | the project: plain JSON, used by the page, the engine and saved files |
+| `digitize/` | picture → `Artwork` (shapes which can be stitched, see `artwork.py`) |
+| `designs.py`, `lettering.py` | embroidery files, names and monograms |
+| `fabrics.py` | settings for each fabric |
+| `engine.py` | project → stitches in the order with the fewest thread changes |
+| `machine.py` | thread colors, limits and files of the machine |
+| `checks.py` | the quick review: problems in plain words, with fixes |
+| `render.py` | realistic pictures of stitches |
+| `service.py` | everything above as functions which return JSON |
+| `server.py` | HTTP on 127.0.0.1 |
+| `library.py` | saved projects, uploaded files, USB sticks, export |
+| `app.py` | the Mac window |
+| `web/` | the page: plain HTML, CSS and JavaScript modules, no build step, nothing is loaded from the internet |
+
+## Words in the app
+
+Write for someone who sews, not for someone who draws vectors. "Thread changes", not "color blocks". Say what to do, not
+only what is wrong. Never show an error code, a file path with an id, or a word of Python.
+
+## HTTP
+
+All requests are for `http://127.0.0.1:<port>/`. The page is served from `/`. Every `/api` request needs the header
+`X-Token` (or `?token=` for images) with the token in `<meta name="token">` of the page. Errors have a 4xx/5xx status and
+`{"error": "sentence for the user"}`.
+
+`GET /api/app` →
+
+```
+{"name": "Stitchwell", "version": "0.1.0", "platform": "darwin",
+ "hoops": [{"id", "name", "width", "height"}],
+ "fabrics": [{"id", "name", "stabilizer", "topping", "needle", "tip", "min_letter_height", "color", ...}],
+ "threads": [{"name", "number", "color"}],            the 61 Brother colors
+ "picture_extensions": ["jpg", ...], "design_extensions": ["pes", ...],
+ "settings": {...}}                                   free-form JSON the page keeps, PUT /api/settings to save
+```
+
+`POST /api/files` (multipart, one or more `file`) → `{"files": [File], "errors": [{"name", "error"}]}`. Zip files are unpacked.
+
+```
+File: {"id": "3f2a….jpg", "name": "Rex", "type": "picture" | "design",
+       "width", "height": pixels of a picture or mm of a design, "colors": [...] (designs), "stitches" (designs)}
+```
+
+`GET /api/files/<id>/thumbnail` → PNG (at most 512 px; stitches are drawn realistically).
+`GET /api/files/<id>/picture` → the original as something a browser can show (also for HEIC).
+
+`POST /api/stitch` with a project (`model.Project`) → `service.Service.preview`:
+
+```
+{"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
+             "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
+ "stats": {"stitches", "width", "height", "thread_changes", "trims", "minutes", "bounds": [left, top, right, bottom]},
+ "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
+             "fix": null | {"label", "changes": [{"item": id | null, "key": "width" | "settings.height", "value"}]}}],
+ "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
+                         "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed"}}}
+```
+
+A newer request for the same project cancels the older one, which gets status 409. While an item is dragged the page moves
+its runs itself and asks for new stitches when it is dropped.
+
+`GET /api/fonts` → `{"fonts": [{"id", "name", "size", "min", "max" (capital letter height in mm), "styles": ["script", "bold", ...],
+"monogram": bool}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
+
+`GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}]}`, `GET|PUT|DELETE /api/projects/<id>`,
+`GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
+of the app and `POST /api/projects/<id>/restore` brings them back.
+
+`GET /api/drives` → `{"drives": [{"id", "name", "free_mb", "ok": bool, "problem": "sentence" | ""}]}`.
+
+`POST /api/export` with `{"project": …, "name": "Emma bib", "to": "drive" | "mac", "drive": id}` →
+`{"file": "Emma-bib.pes", "place": "BROTHER" | "Downloads", "safe_to_unplug": bool, "note": ""}`. Projects with a check of level "error"
+which can't be stitched are refused.
+`POST /api/reveal` shows the last exported file in the Finder, `POST /api/share` opens the share menu (AirDrop).
+`POST /api/sheet` with a project → HTML page to print: picture in real size, threads in order, stabilizer, needle.
+
+## Working on it
+
+```
+python -m stitchwell --serve 8765        # only the server, open http://127.0.0.1:8765
+python -m stitchwell.tools.contact_sheet out.png pictures/*.png     # look at what the converter does
+python -m pytest stitchwell
+```
