@@ -236,6 +236,7 @@ def _place(stitched_item: StitchedItem, item: Item) -> List[Unit]:
 
 def _design_units(item: Item, design: Design, placement: inkex.Transform) -> List[Unit]:
     matrix = np.array(placement.matrix)
+    has_stops = any(block.stop for block in design.blocks)
     units = []
     for block in design.blocks:
         groups = []
@@ -247,6 +248,9 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
         lines = MultiLineString([[tuple(point) for point in group.stitches] for group in groups])
         # the area between the stitches is covered too
         geometry = lines.buffer(0.4 * PIXELS_PER_MM, quad_segs=1).simplify(0.1 * PIXELS_PER_MM)
+        if has_stops:
+            # An applique: a piece of fabric will cover everything inside of the lines
+            geometry = geometry.convex_hull
         units.append(Unit(item, block.color, block.color, geometry, groups=groups, stop=block.stop))
     return units
 

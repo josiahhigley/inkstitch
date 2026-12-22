@@ -80,6 +80,28 @@ class EngineTest(TestCase):
         pattern = pystitch.read(path)
         self.assertEqual(pattern.count_color_changes() + pattern.count_stitch_commands(pystitch.STOP), 2)
 
+    def test_name_inside_of_an_applique_is_stitched_after_it(self) -> None:
+        # The placement line only touches the edge.  A name inside of it must not end up below the piece of fabric.
+        pattern = pystitch.EmbPattern()
+        pattern.add_thread({"color": "#ff0000"})
+        square = [(0, 0), (800, 0), (800, 800), (0, 800), (0, 0)]
+        for step in range(2):
+            if step:
+                pattern.add_command(pystitch.STOP)
+            for (x, y), (next_x, next_y) in zip(square, square[1:]):
+                for part in range(20):
+                    pattern.add_stitch_absolute(pystitch.STITCH, x + (next_x - x) * part / 20, y + (next_y - y) * part / 20)
+        pattern.end()
+        pystitch.write(pattern, os.path.join(self.directory, "applique.pes"), {"version": 6})
+        applique = Item(type="design", file="applique.pes")
+        # below the applique in blue, inside of it in blue too
+        other = self.design("b.pes", [("#0000ff", 0)])
+        other.y = -70
+        name = self.design("c.pes", [("#0000ff", 0)])
+        blocks = self.service.preview(Project(items=[other, applique, name]))["blocks"]
+        order = [run["item"] for block in blocks for run in block["runs"]]
+        self.assertGreater(order.index(name.id), max(index for index, item in enumerate(order) if item == applique.id))
+
     def test_file_has_the_size_and_colors_of_the_preview(self) -> None:
         item = self.design("a.pes", [("#ffc8c8", 0), ("#f3930a", 200)])
         item.x, item.y, item.rotation = 12, -7, 90
