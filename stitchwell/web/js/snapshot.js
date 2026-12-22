@@ -21,14 +21,15 @@ function snapshot(target, scene, project, view, fabric, {hoop = null, colors} = 
 }
 
 // The stitches of a session, as large as possible in the canvas
-export function paintSession(target, session, {margin = 6, bounds = null} = {}) {
+// below: a part of the canvas which is covered by something else
+export function paintSession(target, session, {margin = 6, bounds = null, below = 0} = {}) {
   const {project, scene} = session;
   const items = project.items.filter((item) => !item.hidden);
   const around = bounds || (items.length && scene.around(items));
   const fabric = {id: project.fabric, color: project.fabric_color};
-  const zoom = around ? Math.min(target.width / (around.width + 2 * margin), target.height / (around.height + 2 * margin)) : 8;
+  const zoom = around ? Math.min(target.width / (around.width + 2 * margin), (target.height - below) / (around.height + 2 * margin)) : 8;
   const [x, y] = around ? around.center : [0, 0];
-  snapshot(target, scene, project, {x, y, zoom, ratio: 1}, fabric);
+  snapshot(target, scene, project, {x, y: y + below / 2 / zoom, zoom, ratio: 1}, fabric);
 }
 
 // Stitches which don't belong to a project: blocks as they come from the server
@@ -42,12 +43,13 @@ export function paintBlocks(target, blocks, fabric, {zoom, x = 0, y = 0}) {
 let pending = new Map();
 
 // A canvas for h() which always shows the stitches of the session
-export function sessionCanvas(session, props = {}) {
+export function sessionCanvas(session, {below = 0, ...props} = {}) {
   return ['canvas', {
     ...props, 'aria-hidden': 'true',
     ref: (canvas) => {
       if (!canvas) return;
       canvas.session = session;
+      canvas.below = below;
       refresh(canvas);
     },
     'data-version': `${session.scene.version} ${JSON.stringify(session.project.items.map((item) => [item.x, item.y, item.width, item.rotation, item.hidden, item.settings.height]))} ${session.project.fabric}${session.project.fabric_color}`,
@@ -68,5 +70,5 @@ function refresh(canvas) {
   pending = new Map([...pending].filter(([other]) => other.isConnected));
   pending.set(canvas, signature);
   [canvas.width, canvas.height] = [width, height];
-  paintSession(canvas, session);
+  paintSession(canvas, session, {below: canvas.below * ratio});
 }

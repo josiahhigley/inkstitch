@@ -7,7 +7,7 @@
 // fragment shader makes a round, shiny thread out of it.  Moving an item only changes its matrix.
 
 import {fabricTile, patternStrength, TILE_MM, TILE_SIZE} from './fabric.js';
-import {rgb} from './util.js';
+import {clamp, rgb} from './util.js';
 
 export const THREAD_WIDTH = 0.4;
 // bytes for each stitch: x0 y0 x1 y1 (float), r g b visible (byte), item, block (uint16)
@@ -84,8 +84,9 @@ void main() {
   vec3 tangent = normalize(vec3(direction, bend));
   vec3 side = vec3(-direction.y, direction.x, 0.0);
   float up = sqrt(max(0.0, 1.0 - across * across));
-  vec3 normal = normalize(side * across + vec3(0.0, 0.0, 1.0) * up);
-  float diffuse = max(dot(normal, LIGHT), 0.0);
+  // Rows cover one side of the row before.  Which one depends on the way they are sewn, so both sides are nearly as bright:
+  // the parts of an area would look like different colors.
+  float diffuse = 0.2 + 0.56 * up + 0.16 * across * dot(side, LIGHT);
   float glance = dot(tangent, HALF_WAY);
   float shine = pow(max(0.0, 1.0 - glance * glance), 14.0);
   float ridge = pow(up, 3.0);
@@ -393,14 +394,22 @@ export class CanvasRenderer {
     this.matrices = matrices;
   }
 
-  fabric(id, color) {
-    const key = `${id} ${color}`;
+  // The tile is averaged for small sizes, otherwise the weave turns into a plaid
+  fabric(id, color, scale) {
+    const step = 2 ** clamp(Math.round(Math.log2(TILE_SIZE / (TILE_MM * scale))), 0, 6);
+    const size = TILE_SIZE / step;
+    const key = `${id} ${color} ${size}`;
     if (!this.patterns.has(key)) {
       const tile = document.createElement('canvas');
-      tile.width = tile.height = TILE_SIZE;
-      const pixels = fabricTile(id);
+      tile.width = tile.height = size;
+      const full = fabricTile(id);
+      const pixels = new Float32Array(size * size);
+      for (let index = 0; index < full.length; index++) {
+        const [x, y] = [index % TILE_SIZE, Math.floor(index / TILE_SIZE)];
+        pixels[Math.floor(y / step) * size + Math.floor(x / step)] += full[index] / (step * step);
+      }
       const context = tile.getContext('2d');
-      const image = context.createImageData(TILE_SIZE, TILE_SIZE);
+      const image = context.createImageData(size, size);
       const base = rgb(color);
       const strength = patternStrength(color);
       for (let index = 0; index < pixels.length; index++) {
@@ -411,7 +420,9 @@ export class CanvasRenderer {
         image.data[index * 4 + 3] = 255;
       }
       context.putImageData(image, 0, 0);
-      this.patterns.set(key, this.context.createPattern(tile, 'repeat'));
+      const pattern = this.context.createPattern(tile, 'repeat');
+      pattern.setTransform(new DOMMatrix().scale(TILE_MM / size));
+      this.patterns.set(key, pattern);
     }
     return this.patterns.get(key);
   }
@@ -424,8 +435,7 @@ export class CanvasRenderer {
     context.fillStyle = hoop ? colors.desk : fabric.color;
     context.fillRect(0, 0, canvas.width, canvas.height);
     context.setTransform(scale, 0, 0, scale, left, top);
-    const pattern = this.fabric(fabric.id, fabric.color);
-    pattern.setTransform(new DOMMatrix().scale(TILE_MM / TILE_SIZE));
+    const pattern = this.fabric(fabric.id, fabric.color, scale);
     if (hoop) {
       const frame = (extra, corner) => {
         context.beginPath();
@@ -455,6 +465,8 @@ export class CanvasRenderer {
   drawStitches(count, part, highlight, pixel, view) {
     const {context, floats, bytes, words, matrices, canvas} = this;
     context.lineCap = 'round';
+    // From far away the edges of the threads can't be seen, only their color
+    const near = clamp((THREAD_WIDTH / pixel - 1.5) / 2.5, 0, 1);
     const [halfWidth, halfHeight] = [canvas.width * pixel / 2 + 1, canvas.height * pixel / 2 + 1];
     let start = 0;
     while (start < count) {
@@ -479,7 +491,7 @@ export class CanvasRenderer {
       if (!visible || matrix[6] < 0.01) continue;
       context.globalAlpha = highlight < 0 || block === highlight ? matrix[6] : 0.16;
       const shade = (factor, add) => `rgb(${r * factor + add}, ${g * factor + add}, ${b * factor + add})`;
-      context.strokeStyle = shade(0.72, 4);
+      context.strokeStyle = shade(0.93 - 0.21 * near, 8 - 4 * near);
       context.lineWidth = Math.max(THREAD_WIDTH, pixel);
       context.stroke(path);
       if (THREAD_WIDTH > 2 * pixel) {

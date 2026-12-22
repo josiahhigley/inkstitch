@@ -8,7 +8,7 @@
 import {api} from './api.js';
 import {Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
 import {app, say, setSetting} from './state.js';
-import {ask, closeDialog, closePopover, toast} from './ui.js';
+import {ask, closeDialog, closePopover, dismissProblems, toast} from './ui.js';
 import {copy, newId, plural, round} from './util.js';
 
 // ------------------------------------------------------------------------------------------------------- projects
@@ -136,6 +136,7 @@ export async function openFiles(files, at = null) {
     return;
   }
   app.opening = {files: files.map((file) => file.name)};
+  dismissProblems();
   app.update();
   try {
     const result = await api.upload(files);
@@ -250,10 +251,15 @@ export function cancelSetup() {
 export function finishSetup() {
   const {setup} = app;
   const [picture] = setup.session.project.items;
-  const known = setup.session.scene.known.get(setup.id);
-  setup.session.close();
+  const {session} = setup;
+  const known = session.scene.known.get(setup.id);
   if (!app.editor) startProject();
   const {editor} = app;
+  // The stitches may not be ready yet, then the hoop waits for them
+  if (session.busy) editor.started = session.busy.since;
+  const hint = session.scene.hints.get(setup.id);
+  if (hint) editor.scene.hints.set(setup.id, hint);
+  session.close({needed: true});
   for (const key of setup.session.converted) editor.converted.add(key);
   if (setup.isNew) {
     const [x, y] = setup.at || [0, 0];

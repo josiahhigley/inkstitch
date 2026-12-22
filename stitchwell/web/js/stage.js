@@ -11,6 +11,8 @@ import {turnItem} from './session.js';
 import {calm, clamp, inUnit, isLight, isMac, round} from './util.js';
 
 const REAL_SIZE = 96 / 25.4;
+// Room for the buttons below the hoop
+export const BOTTOM = 86;
 const MIN_ZOOM = 0.12 * REAL_SIZE;
 const MAX_ZOOM = 32 * REAL_SIZE;
 // how far the hoop can be pushed away, as a part of the window
@@ -47,7 +49,7 @@ export class Stage {
 
     this.view = {x: 0, y: 0, zoom: REAL_SIZE, ratio: 1};
     this.size = {width: 0, height: 0};
-    this.insets = {top: 18, right: 18, bottom: 86, left: 18};
+    this.insets = {top: 18, right: 18, bottom: BOTTOM, left: 18};
     this.fitted = true;
     this.tool = 'select';
     this.space = false;
@@ -144,6 +146,13 @@ export class Stage {
     this.fitted = true;
     if (!this.size.width) return;
     this.go(this.fitView(), animated);
+  }
+
+  // Something lies over the lower edge.  A view which was moved by hand stays.
+  coverBottom(height) {
+    if (this.insets.bottom === height) return;
+    this.insets.bottom = height;
+    if (this.fitted) this.fit();
   }
 
   // Show one thing large
@@ -313,11 +322,13 @@ export class Stage {
     // Safari and Mac windows report a pinch like this, with the zoom since its beginning
     root.addEventListener('gesturestart', (event) => {
       event.preventDefault();
-      this.gesture = {zoom: this.view.zoom};
+      this.gesture = {zoom: this.view.zoom, time: performance.now()};
     }, options);
     root.addEventListener('gesturechange', (event) => {
       event.preventDefault();
-      if (this.gesture && event.scale > 0) this.zoomAt(this.gesture.zoom * event.scale, ...this.place(event));
+      if (!this.gesture || !(event.scale > 0)) return;
+      this.gesture.time = performance.now();
+      this.zoomAt(this.gesture.zoom * event.scale, ...this.place(event));
     }, options);
     root.addEventListener('gestureend', (event) => {
       event.preventDefault();
@@ -353,7 +364,9 @@ export class Stage {
 
   wheel(event) {
     event.preventDefault();
-    if (this.gesture) return;
+    // the end of a pinch is not always reported
+    if (this.gesture && performance.now() - this.gesture.time < 250) return;
+    this.gesture = null;
     const step = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.size.height : 1;
     let [dx, dy] = [event.deltaX * step, event.deltaY * step];
     if (event.ctrlKey || event.metaKey) {

@@ -75,6 +75,7 @@ const COMMANDS = {
   'zoom-out': () => app.stage.zoomStep(-1),
   'zoom-fit': () => app.stage.fit(),
   'zoom-real': () => app.stage.zoomTo(1),
+  shortcuts: () => shortcuts(),
   copy: () => copyItems(),
   cut: () => {
     copyItems();
@@ -135,6 +136,10 @@ function shortcuts() {
     h('div', {class: 'dialog-buttons'}, h('span', {class: 'spacer'}), Button({label: 'Close', kind: 'primary', 'data-first': true, onClick: closeDialog})),
   ]});
 }
+
+// The hoop only gets a ring for people who move through the page with the keyboard
+window.addEventListener('keydown', (event) => event.key === 'Tab' && document.documentElement.classList.add('by-keys'), {capture: true});
+window.addEventListener('pointerdown', () => document.documentElement.classList.remove('by-keys'), {capture: true});
 
 window.addEventListener('keydown', (event) => {
   const {key} = event;

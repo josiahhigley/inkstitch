@@ -271,6 +271,11 @@ export function dismiss(id) {
   app.update();
 }
 
+// What was wrong with something which is over now
+export function dismissProblems() {
+  for (const entry of app.toasts.filter((other) => other.kind === 'problem')) dismiss(entry.id);
+}
+
 export function ToastHost() {
   return h('div', {class: 'toasts', role: 'status', 'aria-live': 'polite', key: 'toasts'}, app.toasts.map((entry) => h('div', {class: classes('toast', entry.kind), key: entry.id},
     entry.kind === 'problem' && icon('error', 18), h('span', null, entry.text),

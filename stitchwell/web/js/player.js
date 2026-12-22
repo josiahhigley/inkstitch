@@ -6,6 +6,7 @@
 // Watch the machine: shows the stitches one after another
 
 import {apply} from './scene.js';
+import {BOTTOM} from './stage.js';
 import {clamp} from './util.js';
 
 // stitches per second of the machine at full speed
@@ -29,6 +30,7 @@ export class Player {
     // a big design takes about half a minute, a small one is shown calmly
     this.speed = this.total / (30 * MACHINE_SPEED) > 40 ? 100 : this.total / (10 * MACHINE_SPEED) > 25 ? 30 : 10;
     this.stage.player = this;
+    this.stage.coverBottom(BOTTOM + 58);
     this.play();
   }
 
@@ -36,6 +38,7 @@ export class Player {
     this.pause();
     this.active = false;
     this.stage.player = null;
+    this.stage.coverBottom(BOTTOM);
     this.stage.draw();
     this.onchange();
   }

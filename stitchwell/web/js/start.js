@@ -86,6 +86,17 @@ function Recents() {
     h('ul', null, projects.map((project) => ProjectCard(project))));
 }
 
+// The picture ends where the design ends, the fabric goes on
+function showPicture(image) {
+  const dot = document.createElement('canvas');
+  dot.width = dot.height = 1;
+  const pen = dot.getContext('2d');
+  pen.drawImage(image, 0, 0, 1, 1, 0, 0, 1, 1);
+  const [red, green, blue, alpha] = pen.getImageData(0, 0, 1, 1).data;
+  if (alpha > 250) image.parentElement.style.background = `rgb(${red}, ${green}, ${blue})`;
+  image.classList.add('ready');
+}
+
 function ProjectCard(project) {
   const menu = (anchor) => openMenu(anchor, [
     {label: 'Open', action: () => openProject(project.id)},
@@ -100,7 +111,7 @@ function ProjectCard(project) {
   }},
   h('button', {type: 'button', class: 'project-open', 'aria-label': `Open ${project.name}`, onClick: () => openProject(project.id)},
     h('span', {class: 'project-picture'}, h('img', {
-      src: api.projectThumbnailUrl(project), alt: '', loading: 'lazy', draggable: 'false', onLoad: (event) => event.target.classList.add('ready'),
+      src: api.projectThumbnailUrl(project), alt: '', loading: 'lazy', draggable: 'false', onLoad: (event) => showPicture(event.target),
       onError: (event) => { event.target.hidden = true; },
     }), icon('hoop', 34))),
   h('div', {class: 'project-text'},

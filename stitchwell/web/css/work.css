@@ -48,7 +48,7 @@
 .canvas { position: relative; min-width: 0; min-height: 0; background: var(--desk); }
 .stage-box, .stage { position: absolute; inset: 0; overflow: hidden; }
 .stage { outline: none; touch-action: none; }
-.stage:focus-visible::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); pointer-events: none; }
+.by-keys .stage:focus-visible::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); pointer-events: none; }
 .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .stage-overlay { pointer-events: none; }
 
@@ -111,7 +111,8 @@
 .note span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note small { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .note .sewing-line { flex: none; width: 72px; }
-.note.problem { color: var(--danger); }
+.note.problem { width: max-content; max-width: min(480px, calc(100% - 32px)); color: var(--danger); }
+.note.problem .button { flex: none; white-space: nowrap; }
 .note.problem span { color: var(--text); white-space: normal; font-weight: 400; }
 @keyframes appear { from { opacity: 0; } }
 
@@ -226,14 +227,14 @@
 .thread.lifted { opacity: 0.35; }
 .thread.target { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); }
 .thread.target .thread-text span { color: var(--accent-text); font-weight: 500; }
-.thread-ghost { position: fixed; z-index: 30; margin: -13px 0 0 -13px; pointer-events: none; filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.35)); }
+.thread-ghost { position: fixed; z-index: 30; margin: 6px 0 0 8px; pointer-events: none; filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.35)); }
 .thread-hidden { display: grid; gap: 6px; padding: 4px 0; }
 .thread-dot.hidden { opacity: 0.5; background-image: linear-gradient(to top right, transparent 45%, var(--paper) 45% 55%, transparent 55%); }
 
 .checks { display: grid; gap: 10px; }
 .check { display: grid; grid-template-columns: 18px 1fr; gap: 9px; }
 .check .icon { margin-top: 0; color: var(--text-3); }
-.check b { font-weight: 550; }
+.check b { display: block; font-weight: 550; }
 .check p { margin-top: 2px; color: var(--text-2); font-size: 12px; }
 .check .button { margin-top: 7px; }
 .check.error > .icon { color: var(--danger); }
@@ -314,6 +315,10 @@
 .drop-veil div { padding: 16px 26px; border-radius: 18px; background: var(--glass); box-shadow: var(--shadow-3); font-size: 16px; }
 .opening.note { position: fixed; top: 66px; z-index: 26; }
 
+/* the threads are more important when there is little room, the tip is also where the fabric is chosen */
+@media (max-height: 760px) {
+  .facts .hooping { display: none; }
+}
 @media (max-width: 1080px) {
   .columns { grid-template-columns: 196px minmax(0, 1fr) 292px; }
   .setup .columns { grid-template-columns: minmax(0, 1fr) 312px; }
@@ -321,6 +326,8 @@
   .panel-foot { padding: 12px 14px 14px; gap: 10px; }
 }
 @media (max-width: 940px) {
-  .columns { grid-template-columns: 168px minmax(0, 1fr) 276px; }
+  .columns { grid-template-columns: 180px minmax(0, 1fr) 276px; }
+  .layers > div:last-child { padding: 8px; }
+  .layers > div:last-child .button { min-width: 0; padding: 0 8px; }
   .player-count { display: none; }
 }

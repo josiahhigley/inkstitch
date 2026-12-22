@@ -63,6 +63,8 @@ export function SetupScreen() {
     onChange: (value) => { delete pending[name]; set({[name]: value}, {when: 'later'}); },
   });
   const errors = info?.errors || [];
+  // nobody has to wait for the stitches
+  const early = !session.preview && session.busy && Date.now() - session.busy.since > 3000;
   const nothing = session.preview && !session.preview.blocks.length && !session.busy && !errors.length;
 
   return h('main', {class: 'work setup', key: 'setup'},
@@ -108,7 +110,8 @@ export function SetupScreen() {
             h('p', null, 'Try to keep the background, more colors or another style.'))) :
             info?.grade && h('div', {class: classes('grade', info.grade)}, icon(GRADES[info.grade][0], 20), h('div', null, h('b', null, GRADES[info.grade][1]),
               info.advice && h('p', null, info.advice))),
-          Button({label: 'Looks good', kind: 'primary large wide', disabled: !session.preview || setup.cropping || errors.length > 0 || nothing, onClick: finishSetup})))));
+          early && h('p', {class: 'hint'}, 'You can go on already. The stitches appear in the hoop when they are ready.'),
+          Button({label: early ? 'Go on' : 'Looks good', kind: 'primary large wide', disabled: !session.preview && !early || setup.cropping || errors.length > 0 || nothing, onClick: finishSetup})))));
 }
 
 // ------------------------------------------------------------------------------------------------------------ crop
@@ -143,7 +146,9 @@ function Cropper({item, crop}) {
   const down = (event) => {
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    draft.drag = {mode: event.target.dataset.grip || 'new', start: point(event), box: copy(draft.box)};
+    // the whole picture can't be moved, so a part of it is chosen
+    const {grip} = event.target.dataset;
+    draft.drag = {mode: grip && (grip !== 'move' || draft.box.join() !== WHOLE.join()) ? grip : 'new', start: point(event), box: copy(draft.box)};
   };
   const move = (event) => {
     if (!draft?.drag) return;
@@ -194,7 +199,7 @@ function Cropper({item, crop}) {
         style: {left: percent(left), top: percent(top), width: percent(right - left), height: percent(bottom - top)},
       }, ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((grip) => h('i', {class: `grip ${grip}`, 'data-grip': grip}))))),
     h('div', {class: 'crop-buttons'},
-      Button({label: 'Whole picture', kind: 'plain', onClick: () => { draft.box = [...WHOLE]; app.update(); }}),
+      Button({label: 'Whole picture', kind: 'plain', disabled: draft.box.join() === WHOLE.join(), onClick: () => { draft.box = [...WHOLE]; app.update(); }}),
       h('span', {class: 'spacer'}), Button({label: 'Cancel', onClick: close}), Button({label: 'Use this part', kind: 'primary', onClick: use})));
 }
 

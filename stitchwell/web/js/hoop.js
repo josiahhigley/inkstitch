@@ -84,7 +84,8 @@ function Toolbar() {
 
 const thumbs = new Map();
 
-function thumbnail(id) {
+function thumbnail(item) {
+  const {id} = item;
   const {scene} = app.editor;
   const known = scene.known.get(id);
   let entry = thumbs.get(id);
@@ -97,6 +98,15 @@ function thumbnail(id) {
   if (known && entry.known !== known) {
     entry.known = known;
     scene.paint(entry.canvas, id);
+  } else if (!known && !entry.original && item.type === 'picture') {
+    // the picture itself, until it has stitches
+    const picture = app.stage.picture(item.file, item.type);
+    if (picture.complete && picture.naturalWidth) {
+      const scale = 60 / Math.max(picture.naturalWidth, picture.naturalHeight);
+      const [width, height] = [picture.naturalWidth * scale, picture.naturalHeight * scale];
+      entry.original = true;
+      entry.canvas.getContext('2d').drawImage(picture, 34 - width / 2, 34 - height / 2, width, height);
+    }
   }
   return entry.canvas;
 }
@@ -137,7 +147,7 @@ function Layer(item, index, count) {
       openMenu({x: event.clientX, y: event.clientY}, itemMenu(editor.selected), name);
     },
   },
-  renaming === item.id ? h('div', {class: 'layer-main'}, h('span', {class: 'layer-picture', mount: thumbnail(item.id)}), h('input', {
+  renaming === item.id ? h('div', {class: 'layer-main'}, h('span', {class: 'layer-picture', mount: thumbnail(item)}), h('input', {
     type: 'text', class: 'layer-rename', value: name, 'aria-label': 'Name', ref: (input) => input?.select(),
     onPointerdown: (event) => event.stopPropagation(),
     onKeydown: (event) => {
@@ -162,7 +172,7 @@ function Layer(item, index, count) {
       app.stage.draw();
     },
     onDblclick: () => { renaming = item.id; app.update(); },
-  }, h('span', {class: 'layer-picture', mount: thumbnail(item.id)}), h('span', {class: 'layer-text'}, h('b', null, name), h('span', null, problem ? 'Has a problem' : item.hidden ? 'Not stitched' : kind))),
+  }, h('span', {class: 'layer-picture', mount: thumbnail(item)}), h('span', {class: 'layer-text'}, h('b', null, name), h('span', null, problem ? 'Has a problem' : item.hidden ? 'Not stitched' : kind))),
   IconButton({label: item.hidden ? `Show ${name}` : `Hide ${name}`, icon: item.hidden ? 'eyeOff' : 'eye', size: 18, class: classes('layer-eye', item.hidden && 'off'),
     onPointerdown: (event) => event.stopPropagation(), onClick: () => editor.hide([item], !item.hidden)}));
 }

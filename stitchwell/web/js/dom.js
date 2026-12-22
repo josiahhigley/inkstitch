@@ -29,7 +29,8 @@ export function h(type, props, ...children) {
 function setProp(el, name, value, old) {
   if (name === 'key' || name === 'ref' || name === 'mount') return;
   if (name.startsWith('on')) {
-    el[name.toLowerCase()] = value || null;
+    // a handler which returns false would stop the browser from doing its part
+    el[name.toLowerCase()] = value ? (event) => { value(event); } : null;
   } else if (name === 'style') {
     const next = value || {};
     for (const key of Object.keys(old || {})) if (!(key in next)) el.style.removeProperty(key);

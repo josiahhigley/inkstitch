@@ -19,7 +19,7 @@ import {clamp, copy, debounce, inches, inUnit, newId, round, sizeText} from './u
 
 const STYLE_NAMES = {
   script: 'Script', block: 'Block', bold: 'Bold', serif: 'Serif', fun: 'Fun', small: 'Small', monogram: 'Monogram', outline: 'Outline', kids: 'Kids', classic: 'Classic',
-  multicolor: 'Colorful',
+  multicolor: 'Colorful', line: 'Fine lines', vintage: 'Vintage', 'cross-stitch': 'Cross stitch',
 };
 // Whose letters are shown from left to right, and what they are called
 const MONOGRAMS = {
@@ -31,7 +31,7 @@ const MONOGRAMS = {
 };
 const FRAMES = {none: 'No frame', circle: 'Circle', double: 'Double circle', diamond: 'Diamond', laurel: 'Laurel wreath', scallop: 'Scalloped circle'};
 // The letters of the circle are not in the list of fonts
-const CIRCLE_SIZE = {min: 25, max: 100, size: 50};
+const CIRCLE_SIZE = {min: 25, max: 120, size: 50};
 let draft = null;
 
 export async function loadFonts() {
@@ -239,7 +239,7 @@ function Lettering() {
           size && h('span', {class: classes('preview-size', tooLarge && 'warn')}, tooLarge ? `${sizeText(size.width, size.height, unit())}: too big for the hoop` : sizeText(size.width, size.height, unit()))),
         own ? h('p', {class: 'own-letters'}, 'This monogram has its own letters, so there is no font to choose.') : FontList(fonts, settings))),
     h('footer', {class: 'dialog-buttons'},
-      (info?.notes || []).length > 0 && h('p', {class: 'foot-note'}, info.notes[0]), h('span', {class: 'spacer'}),
+      (info?.notes?.[0] || font?.note) && h('p', {class: 'foot-note'}, info?.notes?.[0] || font.note), h('span', {class: 'spacer'}),
       Button({label: 'Cancel', onClick: closeDialog}),
       Button({label: draft.waiting ? 'One moment…' : isNew ? 'Add to the hoop' : 'Done', kind: 'primary', disabled: !settings.text.trim() || draft.waiting, onClick: finish})),
   ];

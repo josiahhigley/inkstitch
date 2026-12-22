@@ -11,6 +11,8 @@ import {Scene} from './scene.js';
 import {clamp, copy, debounce, newId, round} from './util.js';
 
 const UNDO_STEPS = 300;
+// Browsers may give up waiting for an answer after a minute, slow computers need longer for a big picture
+const PATIENCE = 40;
 
 // What decides about the stitches.  Names are part of it, because they are used in the checks.
 const stitchKey = ({fabric, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, hoop, sort, share, items]);
@@ -64,11 +66,13 @@ export class Session {
     if (this.closed || (key === this.asked && !again && !this.problem)) return;
     this.request?.abort();
     const request = (this.request = new AbortController());
+    request.sent = Date.now();
     this.asked = key;
     this.problem = null;
     const conversions = project.items.filter((item) => item.type === 'picture' && !item.hidden && !this.converted.has(conversionKey(item, project.fabric)));
-    this.busy = {since: this.busy?.since && this.busy.conversions.length ? this.busy.since : Date.now(), conversions};
-    const started = Date.now();
+    const started = this.started || Date.now();
+    this.busy = {since: this.busy?.since && this.busy.conversions.length ? this.busy.since : started, conversions};
+    this.started = 0;
     this.onchange?.('busy');
     if (conversions.length) this.follow(request);
     try {
@@ -88,6 +92,11 @@ export class Session {
         this.busy = null;
         this.asked = '';
         this.later();
+        return;
+      }
+      if (error.status === 0 && Date.now() - request.sent > PATIENCE * 1000) {
+        this.started = started;
+        this.stitch(true);
         return;
       }
       this.busy = null;
@@ -112,10 +121,15 @@ export class Session {
     }
   }
 
-  close() {
+  // needed: somebody else waits for the same stitches, so the server has to go on
+  close({needed = false} = {}) {
+    if (this.closed) return;
     this.closed = true;
     this.later.cancel();
     this.request?.abort();
+    // a newer request for the project stops the work on the older one
+    if (this.busy && !needed) api.stitch({...this.project, items: []}).catch(() => {});
+    this.busy = null;
   }
 }
 
@@ -235,7 +249,8 @@ export class Editor extends Session {
 
   close() {
     this.flush();
-    super.close();
+    // the picture of the project is made from its stitches
+    super.close({needed: true});
   }
 
   // ------------------------------------------------------------------------------------------------------ selection

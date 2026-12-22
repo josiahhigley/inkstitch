@@ -141,7 +141,7 @@ function SendDialog() {
   const {preview, project} = editor;
   const {stats} = preview;
   return [
-    h('div', {class: 'send-picture'}, h(...sessionCanvas(editor)),
+    h('div', {class: 'send-picture'}, h(...sessionCanvas(editor, {below: 92})),
       h('div', {class: 'send-facts'}, h('b', null, plural(stats.thread_changes, 'thread change')),
         h('span', null, `${sizeText(stats.width, stats.height, unit())}, ${number(stats.stitches)} stitches`), h('span', null, `about ${duration(stats.minutes)}, ${project.hoop.name} hoop`))),
     h('div', {class: 'send-main'}, {choose: ChooseView, done: DoneView, phone: PhoneView}[send.view]()),

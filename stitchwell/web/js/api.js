@@ -27,7 +27,7 @@ async function call(method, path, {body, signal, keepalive, as = 'json'} = {}) {
     response = await fetch(path, {method, headers, body: payload, signal, keepalive});
   } catch (error) {
     if (error.name === 'AbortError') throw error;
-    throw new ApiError('Stitchwell is not answering. Quit the app and open it again, your work is saved.', 0);
+    throw new ApiError('Stitchwell is not answering. Try again in a moment. If that does not help, quit the app and open it again.', 0);
   }
   if (!response.ok) {
     let message = '';

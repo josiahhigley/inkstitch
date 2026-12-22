@@ -51,7 +51,7 @@ function FabricSection() {
     h('button', {type: 'button', class: 'fabric-now', 'aria-haspopup': 'dialog', onClick: (event) => openPopover({
       anchor: event.currentTarget, side: 'left', label: 'Fabric', class: 'fabric-popover', content: FabricChooser,
     })}, h('span', {class: 'fabric-swatch', style: {'background-image': fabricImage(fabric.id, project.fabric_color)}}), h('b', null, fabric.name), icon('chevronDown', 16)),
-    h('dl', {class: 'facts'}, facts.filter(([,, value]) => value).map(([name, label, value]) => h('div', {key: label}, icon(name, 18), h('dt', null, label), h('dd', null, value)))));
+    h('dl', {class: 'facts'}, facts.filter(([,, value]) => value).map(([name, label, value]) => h('div', {key: label, class: name === 'hoop' ? 'hooping' : ''}, icon(name, 18), h('dt', null, label), h('dd', null, value)))));
 }
 
 function FabricChooser() {
@@ -76,6 +76,7 @@ function FabricChooser() {
       type: 'color', value: project.fabric_color, 'aria-label': 'Any color', onInput: (event) => editor.change('Change fabric color', (next) => { next.fabric_color = event.target.value; }, {series: 'fabric color', when: 'no'}),
       onChange: remember,
     }))),
+    h('p', {class: 'hint fabric-tip'}, icon('hoop', 18), fabricOf(project).tip || fabricOf(project).hooping),
   ];
 }
 
@@ -330,6 +331,7 @@ function CheckSection() {
   const {preview} = app.editor;
   const checks = preview?.checks || [];
   return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
+    !preview && h('p', {class: 'hint'}, 'Looked at as soon as the stitches are there'),
     checks.length ? CheckList(checks) : preview && h('div', {class: 'all-good'}, icon('checkCircle', 18), h('span', null, preview.blocks.length ? 'Everything looks good' : 'Nothing to check yet')));
 }
 
