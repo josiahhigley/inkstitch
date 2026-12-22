@@ -142,14 +142,16 @@ def adjust_shape_for_pull_compensation(shape, angle, row_spacing, pull_compensat
 
     lines = [shgeo.LineString((start, end)) for start, end in segments]
     buffer_amount = row_spacing/2 + 0.01
-    buffered_lines = [line.buffer(buffer_amount) for line in lines]
+    buffered_lines = [line.buffer(buffer_amount, quad_segs=2) for line in lines]
 
     polygon = ensure_polygon(unary_union(buffered_lines))
     exterior = smooth_path(polygon.exterior.coords, 0.2)
     min_hole_area = row_spacing ** 2
     interiors = [smooth_path(interior.coords) for interior in polygon.interiors if shgeo.Polygon(interior).area > min_hole_area]
 
-    shape = make_valid(shgeo.Polygon(exterior, interiors))
+    # The outline has many points for each row now.  They slow down everything which follows (routing took minutes for
+    # big shapes), and most of them make no visible difference.
+    shape = make_valid(shgeo.Polygon(exterior, interiors).simplify(0.1))
     shape = ensure_polygon(shape)
 
     return shape
