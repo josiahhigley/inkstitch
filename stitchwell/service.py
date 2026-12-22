@@ -27,6 +27,7 @@ from .fabrics import Fabric, get_fabric
 from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, block_threads, bounds, machine_blocks, turned, write_pes
 from .miniature import miniature
 from .model import Item, PictureSettings, Project, picture_settings, text_settings
+from .thread_words import thread_words
 from .uploads import png, prepared_picture
 
 T = TypeVar("T")
@@ -44,6 +45,7 @@ SECONDS_TO_ASK_AGAIN = 10.0
 
 # Nobody can stitch what is more than twice as long as the longest hoop, and it would take all memory of the computer
 MIN_SIZE_MM, MAX_SIZE_MM = 1.0, 400.0
+MISSING_FILE = "Its file is missing. Drop it in again and delete this one."
 TOO_SMALL = "This is too small to stitch. Make it larger."
 TOO_BIG = "This is far too big for the hoop. Make it smaller."
 
@@ -117,7 +119,7 @@ class Service:
     def find_file(self, file_id: str) -> str:
         path = self.files_dir / Path(file_id).name
         if not file_id or not path.is_file():
-            raise FileNotFoundError("The original file is missing.")
+            raise FileNotFoundError(MISSING_FILE)
         return str(path)
 
     def digitize(self, item: Item, fabric: Fabric) -> Artwork:
@@ -146,9 +148,13 @@ class Service:
             stitched = self.stitch(project)
             blocks = machine_blocks(stitched.plan, ITEM_TAG)
             stats = _stats(blocks, project)
+            stats.topping = checks.topping(get_fabric(project.fabric), stitched)
             hints = applique.stop_hints(blocks, _applique_steps(stitched))
-            found = checks.run_checks(stitched, stats, blocks)
-            result = Result(stitched, blocks, hints, stats, checks.verdict(stitched, stats, found), found)
+            result = _judged(stitched, blocks, hints, stats)
+            self._results.put(key, result)
+        elif result.stitched.project.fabric_color != project.fabric_color:
+            # the stitches are the same, but dark thread can't be seen on dark fabric
+            result = _judged(replace(result.stitched, project=project), result.blocks, result.hints, result.stats)
             self._results.put(key, result)
         # Another project may have the same stitches, or this one had another name
         return replace(result, stitched=replace(result.stitched, project=project))
@@ -527,8 +533,13 @@ class Cache(Generic[T]):
                 self._values.popitem(last=False)
 
 
+def _judged(stitched: Stitched, blocks: List[MachineBlock], hints: List[str], stats: checks.Stats) -> Result:
+    found = checks.run_checks(stitched, stats, blocks)
+    return Result(stitched, blocks, hints, stats, checks.verdict(stitched, stats, found), found)
+
+
 def _content(project: Project) -> str:
-    """Everything which changes the stitches or what is said about them."""
+    """Everything which changes the stitches."""
     data = project.to_dict()
     for name in ("name", "id", "fabric_color"):
         del data[name]
@@ -551,9 +562,10 @@ def _without_angles(settings: PictureSettings) -> PictureSettings:
 def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
     """One block for each thread or stop.  Points are [x, y, x, y, ...] in mm."""
     result = []
-    for block, thread in zip(blocks, block_threads(blocks)):
+    for block, thread, words in zip(blocks, block_threads(blocks), thread_words(blocks)):
         result.append({
             "color": block.color, "machine_name": thread.name, "machine_color": thread.color,
+            "looks": words.looks, "shade": words.shade, "number": words.number,
             "stop": block.stop, "trims": block.trims, "stitches": block.stitches,
             "thread_length": round(block.thread_lengths[0], 1),
             "runs": [{"item": owner or None, "points": (points.ravel() / UNITS_PER_MM).tolist()}

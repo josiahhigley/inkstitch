@@ -10,9 +10,10 @@ import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
 import {startProject} from './flow.js';
 import {icon} from './icons.js';
+import {bestArea, factorFor, freeAreas, placeIn} from './place.js';
 import {newItem, newProject, Session, textSettings} from './session.js';
 import {sessionCanvas} from './snapshot.js';
-import {app, said, setSetting, threadOf, unit} from './state.js';
+import {app, fabricOf, said, setSetting, threadOf, unit} from './state.js';
 import {ThreadPicker, resetPicker} from './threadpicker.js';
 import {Button, closeDialog, openDialog, openPopover, Segmented, SewingLine, Slider, toast} from './ui.js';
 import {clamp, copy, debounce, inches, inUnit, newId, round, shorten, sizeText} from './util.js';
@@ -83,6 +84,8 @@ export function openLettering({item = null, at = null} = {}) {
 }
 
 const letter = () => draft.session.project.items[0];
+// Some letters are in no font, for example Russian ones
+const hasNothing = () => draft.session.current && !draft.session.preview.blocks.length;
 
 // Browsers only have six connections, so the samples must not take all of them: the stitches are more important
 const waitingImages = new Set();
@@ -170,6 +173,11 @@ async function finish() {
   waitingImages.clear();
   while (draft?.session === session && (session.busy || !session.preview) && !session.problem) await new Promise((resolve) => { setTimeout(resolve, 50); });
   if (!draft || draft.session !== session) return;
+  if (hasNothing()) {
+    draft.waiting = false;
+    app.update();
+    return;
+  }
   paintThreads();
   const {settings, colors, id} = letter();
   setSetting('font', settings.font);
@@ -180,8 +188,10 @@ async function finish() {
   if (known) app.editor.scene.known.set(id, known);
   if (isNew) {
     const {editor} = app;
-    const [x, y] = at || freePlace(editor, known, session.project.items[0]);
-    editor.addItems([{...copy(session.project.items[0]), x, y}], `Add “${settings.text}”`);
+    const item = copy(session.project.items[0]);
+    if (at) [item.x, item.y] = at;
+    else findPlace(editor, item);
+    editor.addItems([item], `Add “${settings.text}”`);
     app.stage.setTool('select');
     openHoop();
   } else {
@@ -194,14 +204,28 @@ export function onLetteringDone(action) {
   openHoop = action;
 }
 
-// Below what is there already, if there is enough room
-function freePlace(editor, known, letter) {
-  const items = editor.project.items.filter((item) => !item.hidden);
-  const around = items.length && editor.scene.around(items);
-  if (!around) return [0, 0];
-  const height = known ? known.bounds.bottom - known.bounds.top : textSettings(letter).height * 1.4;
-  const y = around.bottom + 5 + height / 2;
-  return y + height / 2 <= editor.project.hoop.height / 2 ? [0, round(y)] : [0, 0];
+// Below what is there already or beside it, and a little smaller if there is not enough room.  Never in the middle of a picture.
+function findPlace(editor, item) {
+  const {hoop} = editor.project;
+  const there = editor.scene.around(editor.project.items.filter((entry) => !entry.hidden));
+  if (!there) return;
+  const box = editor.scene.around([item]);
+  const room = bestArea(freeAreas(hoop, there), box);
+  const factor = room ? factorFor(box, room) : 0;
+  const {height, font: id} = item.settings;
+  const smallest = Math.max(app.fonts?.find((font) => font.id === id)?.min || 0, fabricOf(editor.project).min_letter_height || 0, height / 2);
+  if (factor < 1 && height * factor < smallest) {
+    // at least at the edge of the hoop
+    const [area] = freeAreas(hoop, null);
+    Object.assign(item, placeIn(area, box, [0, area.bottom]));
+    return;
+  }
+  if (factor < 1) {
+    item.settings.height = Math.floor(height * factor * 10) / 10;
+    toast('The letters are smaller now, so that they fit beside the rest.', {id: 'smaller'});
+  }
+  const {x, y} = placeIn(room, {width: box.width * factor, height: box.height * factor});
+  Object.assign(item, {x: round(x - box.center[0] * factor, 1), y: round(y - box.center[1] * factor, 1)});
 }
 
 // --------------------------------------------------------------------------------------------------------- the dialog
@@ -217,7 +241,7 @@ function Lettering() {
   const own = mode === 'monogram' && MONOGRAMS[settings.monogram]?.own;
   const font = own ? CIRCLE_SIZE : fonts.find((entry) => entry.id === settings.font);
   const info = session.preview?.items[letter().id];
-  const size = info && settings.text.trim() ? session.scene.box(letter()) : null;
+  const size = info && session.preview.blocks.length && settings.text.trim() ? session.scene.box(letter()) : null;
   const {hoop} = session.project;
   const tooLarge = size && (Math.max(size.width, size.height) > Math.max(hoop.width, hoop.height) || Math.min(size.width, size.height) > Math.min(hoop.width, hoop.height));
 
@@ -254,7 +278,7 @@ function Lettering() {
     h('footer', {class: 'dialog-buttons'},
       (info?.notes?.[0] || font?.note) && h('p', {class: 'foot-note'}, said(info?.notes?.[0] || font.note)), h('span', {class: 'spacer'}),
       Button({label: 'Cancel', onClick: closeDialog}),
-      Button({label: draft.waiting ? 'One moment…' : isNew ? 'Add to the hoop' : 'Done', kind: 'primary', disabled: !settings.text.trim() || draft.waiting, onClick: finish})),
+      Button({label: draft.waiting ? 'One moment…' : isNew ? 'Add to the hoop' : 'Done', kind: 'primary', disabled: !settings.text.trim() || draft.waiting || hasNothing(), onClick: finish})),
   ];
 }
 
@@ -302,7 +326,8 @@ function changeMonogram(kind) {
 function NameInput(settings) {
   return h('label', {class: 'field big', key: 'name'}, h('span', null, 'Text'),
     h('textarea', {
-      rows: Math.min(3, settings.text.split('\n').length), value: settings.text, placeholder: 'Emma', 'data-first': true, spellcheck: 'false', autocomplete: 'off', maxlength: 60,
+      // a line which is too long moves sideways: two lines would look as if they were stitched like that
+      wrap: 'off', rows: Math.min(3, settings.text.split('\n').length), value: settings.text, placeholder: 'Emma', 'data-first': true, spellcheck: 'false', autocomplete: 'off', maxlength: 60,
       onInput: (event) => { event.target.dataset.typing = '1'; set({text: event.target.value}); },
       onKeydown: (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {

@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 from lib.svg import PIXELS_PER_MM
 from shapely.affinity import scale as scaled
+from shapely.geometry import MultiPolygon, box
 from stitchwell import lettering
 from stitchwell.artwork import Artwork
 from stitchwell.engine import Engine
@@ -172,9 +173,15 @@ class TextTest(TestCase):
         self.assertAlmostEqual(6, wide - tight, delta=0.3)
 
     def test_missing_letters_are_named(self) -> None:
-        self.assertEqual(["This font has no 日. Please choose another font if you need it."], notes("Emma日"))
-        self.assertIn("日 and 本", notes("日本日")[0])
+        self.assertEqual(["None of the fonts has 日, so it is left out. Please write it with the letters A to Z."], notes("Emma日"))
+        self.assertIn("日 and 本, so they are", notes("日本日")[0])
         self.assertEqual([], stitched("日").layers)
+        self.assertEqual(["None of the fonts has 🙂, so it is left out."], notes("Emma 🙂"))
+        # there is a way out, so nobody has to look through all of them
+        [note] = notes("Анна")
+        self.assertRegex(note, "^This font has no А, н and а. The font “.+” has them.$")
+        name = note.split("“")[1].split("”")[0]
+        self.assertEqual([], notes("Анна", font=next(info.id for info in FONTS if info.name == name)))
 
     def test_accents(self) -> None:
         file = font_file("dejavufont")
@@ -325,6 +332,23 @@ class MonogramTest(TestCase):
                 text = stitched("ESM", font=SERIF, monogram="classic", height=30, frame=frame["id"])
                 self.assertEqual([lettering.TEXT_COLOR, lettering.FRAME_COLOR], [layer.color for layer in text.layers])
                 self.assertLessEqual(sum(group.trim_after for group in text.layers[1].groups[:-1]), 1)
+
+    def test_letters_are_in_the_middle_of_the_frame(self) -> None:
+        for font in ("magnolia_KOR", "venezia", "auberge_marif"):
+            for frame in ("circle", "scallop", "diamond"):
+                *letters, line = placed("ASM", font=font, monogram="classic", height=40, frame=frame)
+                left, top, right, bottom = MultiPolygon([box(*letter.shape.bounds) for letter in letters]).bounds
+                middle = line.shape.bounds
+                off = np.array([left + right - middle[0] - middle[2], top + bottom - middle[1] - middle[3]]) / 2 / PIXELS_PER_MM
+                self.assertLess(np.abs(off).max(), 0.2, (font, frame))
+
+    def test_no_thread_between_a_letter_and_its_dot(self) -> None:
+        """The dot of the i is a part of its stroke in some fonts, and a thread lay between them."""
+        for layer in stitched("i", font="auberge_marif", height=30).layers:
+            for group, following in zip(layer.groups, layer.groups[1:]):
+                start, end = group.stitches[-1], following.stitches[0]
+                if math.hypot(end.x - start.x, end.y - start.y) > 2.5 * PIXELS_PER_MM:
+                    self.assertTrue(group.trim_after)
 
 
 class SampleTest(TestCase):

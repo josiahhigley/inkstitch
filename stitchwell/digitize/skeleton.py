@@ -6,7 +6,7 @@
 """The center lines of thin shapes, as a graph: lines which meet at nodes."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -23,6 +23,15 @@ class Edge:
     end: int
     # x, y in pixels, from the start node to the end node
     points: np.ndarray
+    # the points which were measured last, and their length
+    _measured: Tuple[Optional[np.ndarray], float] = field(default=(None, 0.0), repr=False)
+
+    @property
+    def length(self) -> float:
+        """Cleaning asks for it again and again, so it is only measured when there are other points."""
+        if self._measured[0] is not self.points:
+            self._measured = self.points, float(lengths(self.points)[-1])
+        return self._measured[1]
 
 
 @dataclass
@@ -95,6 +104,7 @@ class _Tracer:
         self.neighbours = {(y, x): [(y + dy, x + dx) for dy, dx in NEIGHBOURS if (y + dy, x + dx) in pixels] for y, x in sorted(pixels)}
         self.graph = Graph()
         self.node_of: Dict[Pixel, int] = {}
+        self.connected: Set[Pixel] = set()
 
     def trace(self) -> Graph:
         self._find_nodes()
@@ -133,8 +143,8 @@ class _Tracer:
 
     def _connect(self, first: int, second: int) -> None:
         """Two nodes without any pixel between them."""
-        pairs = {(edge.start, edge.end) for edge in self.graph.edges if len(edge.points) == 2}
-        if first != second and (first, second) not in pairs and (second, first) not in pairs:
+        if first != second and (first, second) not in self.connected and (second, first) not in self.connected:
+            self.connected.add((first, second))
             self.graph.edges.append(Edge(first, second, np.array([self.graph.nodes[first], self.graph.nodes[second]])))
 
     def _follow(self, start: int, pixel: Pixel, step: Pixel) -> None:
@@ -175,7 +185,8 @@ class _Tracer:
 
 def clean(graph: Graph, distance: np.ndarray, min_spur: float) -> Graph:
     """Remove the short branches which skeletons have at every bump, and join nodes which belong together."""
-    while _clean_one(graph, distance, min_spur) or _join_chains(graph):
+    thickest = float(distance.max())
+    while _clean_one(graph, distance, min_spur, thickest) or _join_chains(graph):
         pass
     used = {node for edge in graph.edges for node in (edge.start, edge.end)}
     graph.nodes = {number: position for number, position in graph.nodes.items() if number in used}
@@ -188,11 +199,21 @@ def radius_at(distance: np.ndarray, points: np.ndarray) -> np.ndarray:
     return distance[np.clip(points[:, 1], 0, distance.shape[0] - 1), np.clip(points[:, 0], 0, distance.shape[1] - 1)]
 
 
-def _clean_one(graph: Graph, distance: np.ndarray, min_spur: float) -> bool:
+def _radius_of(distance: np.ndarray, node: np.ndarray) -> float:
+    """radius_at for a single point, many times faster"""
+    x, y = (min(max(round(value), 0), size - 1) for value, size in zip(node.tolist(), distance.shape[::-1]))
+    return float(distance[y, x])
+
+
+def _clean_one(graph: Graph, distance: np.ndarray, min_spur: float, thickest: float) -> bool:
+    """thickest: no place of the shape has a bigger radius"""
     degrees = graph.degrees()
-    for edge in sorted(graph.edges, key=lambda edge: lengths(edge.points)[-1]):
-        length = lengths(edge.points)[-1]
-        inner = float(radius_at(distance, np.array([graph.nodes[edge.start], graph.nodes[edge.end]])).max())
+    for edge in sorted(graph.edges, key=lambda edge: edge.length):
+        length = edge.length
+        if length >= 2.5 * thickest + min_spur:
+            # it is not a spur, and neither are all the longer ones
+            break
+        inner = max(_radius_of(distance, graph.nodes[edge.start]), _radius_of(distance, graph.nodes[edge.end]))
         ends = degrees[edge.start] == 1, degrees[edge.end] == 1
         is_spur = ends[0] != ends[1] and length < 1.25 * inner + min_spur
         is_tiny_loop = edge.start == edge.end and length < 2.5 * inner + min_spur and degrees[edge.start] > 2

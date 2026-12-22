@@ -301,7 +301,7 @@ input[type="range"]::-webkit-slider-thumb {
 /* ---- fields ---- */
 
 .field { display: grid; gap: 4px; min-width: 0; }
-.field > span:first-child { color: var(--text-2); font-size: 12px; }
+.field > span:first-child:not(.field-box) { color: var(--text-2); font-size: 12px; }
 .field-box { position: relative; display: flex; align-items: center; }
 .field-box em { position: absolute; right: 9px; color: var(--text-3); font-style: normal; pointer-events: none; }
 .field-box input { padding-right: 28px; }
@@ -315,7 +315,8 @@ input[type="range"]::-webkit-slider-thumb {
   box-shadow: inset 0 0 0 1px var(--line-strong);
   font-variant-numeric: tabular-nums;
 }
-.field textarea { height: auto; padding: 7px 11px; resize: none; line-height: 1.35; }
+.field textarea { height: auto; padding: 7px 11px; overflow-x: auto; resize: none; line-height: 1.35; scrollbar-width: none; }
+.field textarea::-webkit-scrollbar { display: none; }
 .field.big input, .field.big textarea { min-height: 36px; padding-left: 11px; border-radius: 9px; font-size: 16px; }
 .field small { color: var(--text-3); font-size: 12px; }
 .field input:focus, .field textarea:focus, .search input:focus {

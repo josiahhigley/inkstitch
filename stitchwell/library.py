@@ -35,7 +35,7 @@ from .machine import MachineBlock, bounds, file_name, pes_bytes
 from .model import Item, Project
 from .render import render_stitches
 from .service import Result, Service, blocks_to_json
-from .uploads import Uploads, png, write_atomically
+from .uploads import DISK_FULL, Uploads, png, write_atomically
 
 if sys.platform == "darwin":
     import fcntl
@@ -54,6 +54,7 @@ MAX_NAME_LENGTH = 24
 DOWNLOADS = "Downloads"
 
 DAMAGED = "This project is damaged."
+LOST = "{count} could not be read any more. What is left of {it} was kept: ask the person who helps you with your computer."
 NEWER = "This project was made with a newer Stitchwell. Update the app to open it."
 
 
@@ -135,6 +136,8 @@ class Library:
         self.uploads = Uploads(self.folder / "files")
         self._lock = RLock()
         self._drawing = Lock()
+        # how many projects had to be given up since somebody was told about it
+        self._lost = 0
         # what has been stitched last for a project, and the projects whose pictures don't show it yet
         self._stitched: Dict[str, Result] = {}
         self._old_pictures: Set[str] = set()
@@ -228,15 +231,25 @@ class Library:
         data = _parse(_content(path))
         if data is None and (path.exists() or backup.exists()):
             data = _parse(_content(backup))
-            if path.exists():
-                self.damaged.mkdir(exist_ok=True)
-                shutil.copy2(path, self.damaged / f"{project_id} {datetime.now():%Y-%m-%d %H-%M-%S}.json")
+            for file in (path, backup) if data is None else (path,):
+                if file.exists():
+                    self.damaged.mkdir(exist_ok=True)
+                    shutil.copy2(file, self.damaged / f"{project_id} {datetime.now():%Y-%m-%d %H-%M-%S}{file.suffix}")
             if data is not None:
                 logger.warning("project %s was damaged, the version before is used", project_id)
                 write_atomically(path, _to_json(data))
             else:
+                logger.warning("project %s is damaged, and there is no version before", project_id)
                 path.unlink(missing_ok=True)
+                backup.unlink(missing_ok=True)
+                self._lost += 1
         return data
+
+    def told_about_lost_projects(self) -> str:
+        """What the user has to know, only once."""
+        with self._lock:
+            lost, self._lost = self._lost, 0
+        return "" if not lost else LOST.format(count="One project" if lost == 1 else f"{lost} projects", it="it" if lost == 1 else "them")
 
     # ---------------------------------------------------------------------------------------------------------- pictures
 
@@ -376,7 +389,6 @@ class Export:
 
 
 FULL = "{} is full. Move something from it to your computer, then try again."
-DISK_FULL = "Your disk is full. Make some room and try again."
 REMOVED = "The stick was removed too early, so the design isn't on it. Plug it in and try again."
 REMOVED_AFTERWARDS = "The stick was removed too early, so the design on it may be damaged. Plug it in and save it once more."
 READ_ONLY = "{} is locked, so nothing can be saved there. Look for a small switch on the stick, or use another one."

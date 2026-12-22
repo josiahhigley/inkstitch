@@ -13,16 +13,20 @@ from functools import partial
 from itertools import combinations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+import cv2
 import numpy as np
 from lib.threads.similar import CLOSE_COLORS, color_distance
 
 from . import machine
+from .digitize.color import to_lab
 from .digitize.grade import PALE_LINES
+from .digitize.words import is_rough
 from .engine import Stitched, arrange, count_thread_changes
-from .fabrics import Fabric, get_fabric
+from .fabrics import FOR_SMALL_LETTERS, Fabric, get_fabric
 from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, Project, text_settings
+from .thread_words import OTHER_THREAD, thread_words
 from .units import duration
 
 
@@ -77,8 +81,9 @@ class Stats:
     bounds: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     # how the embroidery will feel: "soft", "medium" or "stiff"
     stiffness: str = "soft"
-    # what has to be below the fabric
+    # what has to be below the fabric, and the film on top of it if this design needs one
     stabilizer: str = ""
+    topping: str = ""
     # how far it has to be moved on the machine, see offset_on_machine
     offset: Optional[List[float]] = field(default_factory=lambda: [0.0, 0.0])
 
@@ -110,8 +115,20 @@ WORTH_TURNING = 1.05
 # What fabrics.py says about fabrics which always need more than one layer
 TWO_LAYERS = ", 2 layers"
 LAYERS = {2: "two layers", 3: "three layers"}
-# The machine knows 61 colors.  With more than this between a thread and the closest one of them its name is misleading (CIEDE2000).
-OTHER_THREAD = 14.0
+# Letters which are lower than this sink into soft fabrics without a film (mm)
+SMALL_LETTERS_MM = 20.0
+# What is less different from the fabric than this can hardly be seen (CIEDE2000), and what is better has this much more or less light (Lab)
+HARD_TO_SEE, EASY_TO_SEE = 14.0, 35.0
+# White snow on white fabric is fine.  With more than this share of its stitches nobody recognizes the design any more.
+HIDDEN_SHARE = 0.6
+# Two things are in each other's way if they share this much of the smaller one, unless that is much smaller: it can be meant to be there
+COVERED, MUCH_SMALLER = 0.5, 0.25
+# Nobody sees something any more which is covered so much
+BURIED = 0.8
+# What is narrower than this disappears between the loops of a towel (mm), unless so much of a design is wider
+THIN_MM, WIDE_SHARE = 1.2, 0.3
+# Gaps between stitches which are smaller than this belong to a thing (mm)
+GAP_MM = 5
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 # A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
@@ -136,10 +153,13 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
         if item.id in stitched.items:
             checks += _item_checks(stitched, item, fabric, has_room)
     if blocks:
-        checks += _hoop_checks(stitched, stats)
-        checks += _limit_checks(stats)
+        checks += _hoop_checks(stitched, stats, blocks)
+        checks += _covered_checks(stitched, blocks)
+        checks += _fabric_color_checks(stitched, blocks)
+        checks += _limit_checks(stitched, stats)
         checks += _density_checks(stitched, [run.points / UNITS_PER_MM for block in blocks for run in block.runs])
         checks += _stitch_checks(blocks)
+        checks += _thin_line_checks(stitched, blocks, fabric)
         checks += _stabilizer_checks(stats, fabric)
         checks += _color_checks(stitched, blocks)
         checks += _name_checks(stitched, blocks)
@@ -174,7 +194,7 @@ def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Option
 
 def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRoom) -> List[Check]:
     result = stitched.items[item.id]
-    name = item.name or text_settings(item).text or {"text": "The text", "design": "The design"}.get(item.type, "The picture")
+    name = _name_of(item)
     checks = [Check("item-error", "error", f"“{name}” has a problem", message, item.id) for message in result.errors]
     # what makes it hard to stitch is said by the check below
     notes = [note for note in result.notes if (note != NO_COLORS or not item.colors) and not (result.grade == "poor" and note == result.advice)]
@@ -187,6 +207,10 @@ def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRo
     if item.type == "text" and result.units:
         checks += _small_text_checks(item, name, fabric, has_room)
     return checks
+
+
+def _name_of(item: Item) -> str:
+    return item.name or text_settings(item).text or {"text": "The text", "design": "The design"}.get(item.type, "The picture")
 
 
 def _small_text_checks(item: Item, name: str, fabric: Fabric, has_room: HasRoom) -> List[Check]:
@@ -226,12 +250,16 @@ def _resize_checks(item: Item, name: str, scale: float, has_room: HasRoom) -> Li
 
 # ------------------------------------------------------------------------------------------------------- whole design
 
-def _limit_checks(stats: Stats) -> List[Check]:
+def _limit_checks(stitched: Stitched, stats: Stats) -> List[Check]:
     checks = []
     if stats.stitches > machine.MAX_STITCHES:
         level = "error" if stats.stitches > machine.HARD_MAX_STITCHES else "warning"
+        types = {item.type for item in stitched.project.items if not item.hidden}
+        # a bought design has as many stitches in every size
+        advice = "Use fewer details or make it smaller." if types == {"picture"} else (
+            "Look for a smaller version of it, or stitch it in two parts." if len(stitched.items) == 1 else "Stitch it in two parts.")
         checks.append(Check("too-many-stitches", level, f"{stats.stitches:,} stitches are a lot for the machine",
-                            f"Brother gives {machine.MAX_STITCHES:,} as the limit for this hoop. Use fewer details or make it smaller."))
+                            f"Brother gives {machine.MAX_STITCHES:,} as the limit for this hoop, and the machine may refuse the file. {advice}"))
     if stats.thread_changes + 1 > machine.MAX_COLOR_BLOCKS:
         checks.append(Check("too-many-colors", "error", f"{stats.thread_changes + 1} color steps are too many for the machine",
                             f"It takes up to {machine.MAX_COLOR_BLOCKS}. Use fewer colors."))
@@ -277,11 +305,11 @@ def _height_on_cap(project: Project, width: float, height: float) -> float:
     return width if sideways else height
 
 
-def _hoop_checks(stitched: Stitched, stats: Stats) -> List[Check]:
+def _hoop_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock]) -> List[Check]:
     hoop = stitched.project.hoop
     fits = _fits(stats.width, stats.height, hoop)
     if not fits and not must_be_turned(hoop, stats):
-        return [_too_large(stitched, stats)]
+        return [_too_large(stitched, stats, blocks)]
     checks = []
     if not fits:
         checks.append(Check("turned", "tip", "It fits into the hoop sideways",
@@ -299,14 +327,94 @@ def _hoop_checks(stitched: Stitched, stats: Stats) -> List[Check]:
     return checks
 
 
-def _too_large(stitched: Stitched, stats: Stats) -> Check:
+def _too_large(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock]) -> Check:
     hoop, width, height = stitched.project.hoop, stats.width, stats.height
     upright, sideways = min(hoop.width / width, hoop.height / height), min(hoop.width / height, hoop.height / width)
     turn = sideways > WORTH_TURNING * upright
-    fix = _scale_fix(stitched, stats, 0.97 * (sideways if turn else upright), "Make it fit", turn)
+    fix = _scale_fix(stitched, stats, 0.97 * (sideways if turn else upright), "Make it fit", turn) or _into_the_hoop(stitched, blocks)
+    subject = "It is" if len(stitched.items) == 1 else "Everything together is"
     return Check("too-large", "error", "Too big for the hoop",
-                 f"It is {round(width, 1):g} × {round(height, 1):g} mm, the hoop has {hoop.width:.0f} × {hoop.height:.0f} mm."
-                 + ("" if fix else " Make some of it smaller or move it closer together."), fix=fix)
+                 f"{subject} {round(width, 1):g} × {round(height, 1):g} mm, the hoop has {hoop.width:.0f} × {hoop.height:.0f} mm.", fix=fix)
+
+
+def _into_the_hoop(stitched: Stitched, blocks: Sequence[MachineBlock]) -> Fix:
+    """Only what is too big itself gets smaller, and only what is outside moves."""
+    room = np.array([stitched.project.hoop.width, stitched.project.hoop.height])
+    changes, too_big = [], []
+    bounds = _item_bounds(blocks)
+    for item in stitched.project.items:
+        if item.id not in bounds:
+            continue
+        center = np.array([item.x, item.y])
+        box = bounds[item.id] - center
+        size = box[1] - box[0]
+        if (size > room + SIZE_TOLERANCE_MM).any():
+            too_big.append(item)
+            upright, sideways = (room / size).min(), (room / size[::-1]).min()
+            factor = 0.97 * upright
+            if sideways > WORTH_TURNING * upright:
+                factor = 0.97 * min(sideways, 1.0)
+                (left, top), (right, bottom) = box
+                box = np.array([(-bottom, left), (-top, right)])
+                changes.append(_change(item, "rotation", (item.rotation + 90) % 360))
+            key, value = _size_of(stitched, item)
+            changes.append(_change(item, key, round(float(value * factor), 1)))
+            box = box * factor
+        moved = center + np.maximum(-room / 2 - (box[0] + center), 0) - np.maximum(box[1] + center - room / 2, 0)
+        changes += [_change(item, key, round(float(new), 2)) for key, old, new in zip("xy", center, moved) if abs(new - old) > SIZE_TOLERANCE_MM]
+    label = "Move everything into the hoop" if not too_big else f"Make “{_name_of(too_big[0])}” fit" if len(too_big) == 1 else "Make them fit"
+    return Fix(label, changes)
+
+
+def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
+    """Pictures and designs which lie on top of each other, maybe because they were all put into the middle of the hoop."""
+    items = [item for item in stitched.project.items if item.id in stitched.items]
+    if len(items) < 2:
+        return []
+    # a piece of fabric is there to be covered
+    wanted = {item.id for item in items if not any(unit.applique for unit in stitched.items[item.id].units)}
+    areas = {owner: cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM)) > 0 for owner, canvas in _drawn(blocks, wanted, 1).items()}
+    found = []
+    for lower, upper in combinations([item for item in items if item.id in areas], 2):
+        below, above = int(areas[lower.id].sum()), int(areas[upper.id].sum())
+        shared = int((areas[lower.id] & areas[upper.id]).sum())
+        smaller = min(below, above)
+        in_the_way = "text" not in (lower.type, upper.type) and shared > COVERED * smaller and smaller > MUCH_SMALLER * max(below, above)
+        if in_the_way or shared > BURIED * below:
+            found.append((lower, upper))
+    if not found:
+        return []
+    lower, upper = found[0]
+    others = [item for item in items if any(item in pair for pair in found[1:]) and item not in found[0]]
+    more = f" The same happens to {_listed([_name_of(item) for item in others])}." if others else ""
+    return [Check("covered", "warning", f"“{_name_of(upper)}” lies on top of “{_name_of(lower)}”",
+                  "The machine stitches both, one over the other: it gets thick and stiff, and what is below can't be seen. "
+                  f"Move one of them, or put it into a project of its own.{more}", upper.id)]
+
+
+def _drawn(blocks: Sequence[MachineBlock], wanted: Set[str], pixels_per_mm: float) -> Dict[str, np.ndarray]:
+    """For each item where it has stitches.  All pictures show the same part of the hoop."""
+    runs = [(owner, piece * (pixels_per_mm / UNITS_PER_MM)) for block in blocks for run in block.runs for owner, piece in run.pieces()
+            if owner in wanted]
+    if not runs:
+        return {}
+    margin = GAP_MM * pixels_per_mm
+    start = np.min([piece.min(axis=0) for _owner, piece in runs], axis=0) - margin
+    width, height = (np.max([piece.max(axis=0) for _owner, piece in runs], axis=0) - start + margin).astype(int) + 1
+    result: Dict[str, np.ndarray] = {}
+    for owner, piece in runs:
+        canvas = result.setdefault(owner, np.zeros((height, width), dtype=np.uint8))
+        cv2.polylines(canvas, [(piece - start).astype(np.int32)], False, 1)
+    return result
+
+
+def _disk(size: float) -> np.ndarray:
+    return np.asarray(cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (round(size),) * 2))
+
+
+def _listed(names: Sequence[str]) -> str:
+    quoted = [f"“{name}”" for name in names]
+    return " and ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
 
 
 def _is_inside(bounds: Sequence[float], hoop: Hoop) -> bool:
@@ -375,13 +483,19 @@ def _scale_fix(stitched: Stitched, stats: Stats, factor: float, label: str, turn
     if len(items) != 1:
         return None
     item = items[0]
-    key, value = ("settings.height", text_settings(item).height) if item.type == "text" else \
-        ("width", item.width or stitched.items[item.id].size[0])
+    key, value = _size_of(stitched, item)
     placed = [change for change in (_turned if turn else _centered)(stitched, stats) if change["item"] == item.id]
     for change in placed:
         if change["key"] in ("x", "y"):
             change["value"] = round(change["value"] * factor, 2)
     return Fix(label, [_change(item, key, round(value * factor, 1)), *placed])
+
+
+def _size_of(stitched: Stitched, item: Item) -> Tuple[str, float]:
+    """The setting for the size of an item and its value"""
+    if item.type == "text":
+        return "settings.height", text_settings(item).height
+    return "width", item.width or stitched.items[item.id].size[0]
 
 
 def _layers(fabric: Fabric, stitches: int) -> int:
@@ -396,6 +510,14 @@ def stabilizer(fabric: Fabric, stitches: int = 0) -> str:
     layers = LAYERS.get(_layers(fabric, stitches))
     kind = fabric.stabilizer.removesuffix(TWO_LAYERS)
     return f"{kind}, {layers}" if layers else kind
+
+
+def topping(fabric: Fabric, stitched: Stitched) -> str:
+    """The film on top of the fabric, if this design needs it."""
+    kind = fabric.topping.removesuffix(FOR_SMALL_LETTERS)
+    small_letters = any(item.type == "text" and text_settings(item).height < SMALL_LETTERS_MM
+                        for item in stitched.project.items if item.id in stitched.items)
+    return kind if small_letters or not fabric.topping.endswith(FOR_SMALL_LETTERS) else ""
 
 
 def _stabilizer_checks(stats: Stats, fabric: Fabric) -> List[Check]:
@@ -458,10 +580,28 @@ def _stitch_checks(blocks: Sequence[MachineBlock]) -> List[Check]:
     return []
 
 
+def _thin_line_checks(stitched: Stitched, blocks: Sequence[MachineBlock], fabric: Fabric) -> List[Check]:
+    if not is_rough(fabric):
+        return []
+    items = {item.id: item for item in stitched.project.items if item.type != "text"}
+    pixels_per_mm = 4.0
+    checks = []
+    for owner, canvas in _drawn(blocks, set(items), pixels_per_mm).items():
+        # the rows of an area are closer than this
+        solid = cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(0.7 * pixels_per_mm))
+        wide = cv2.morphologyEx(solid, cv2.MORPH_OPEN, _disk(THIN_MM * pixels_per_mm))
+        if wide.sum() < WIDE_SHARE * solid.sum():
+            better = "Use the style “Filled”" if items[owner].type == "picture" else "Use a design with areas instead of lines"
+            checks.append(Check("thin-lines", "warning", "Thin lines sink into this fabric",
+                                f"Most of “{_name_of(items[owner])}” is thin lines. The loops or the pile of this fabric ({fabric.name}) hide them, "
+                                f"at the latest after washing. {better}, or a smoother fabric.", owner))
+    return checks
+
+
 # ------------------------------------------------------------------------------------------------------------ colors
 
 def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
-    """Two threads which look the same are one thread change too many."""
+    """Two threads which look the same, or have the same name on the machine, are one thread change too many."""
     amounts: Dict[str, int] = {}
     names: Dict[str, str] = {}
     for block, thread in zip(blocks, machine.block_threads(blocks)):
@@ -473,17 +613,19 @@ def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Ch
     for first, second in combinations(amounts, 2):
         distance = color_distance(machine.rgb(first), machine.rgb(second))
         # a color which somebody has chosen stays
-        if distance < CLOSE_COLORS and not {first, second} <= chosen:
+        same = distance < CLOSE_COLORS or names[first] == names[second] and distance < OTHER_THREAD
+        if same and not {first, second} <= chosen:
             pairs.append((distance, first, second))
-    for _distance, first, second in sorted(pairs)[:MAX_TRIED_PAIRS]:
+    for distance, first, second in sorted(pairs)[:MAX_TRIED_PAIRS]:
         keep = first if amounts[first] >= amounts[second] else second
         colors = _with_one_thread(stitched, {first, second}, keep)
         saved = count_thread_changes(stitched.units) - _thread_changes_with(stitched, colors)
         if saved > 0:
-            name = names[keep].lower()
+            name = names[keep]
             less_work = "a thread change" if saved == 1 else f"{saved} thread changes"
             changes = [_change(item, "colors", colors[item.id]) for item in stitched.project.items if item.id in colors]
-            return [Check("similar-colors", "tip", "Two threads look almost the same", f"Use one {name} for both and save {less_work}.",
+            title = "Two threads look almost the same" if distance < CLOSE_COLORS else f"The machine calls two threads “{name}”"
+            return [Check("similar-colors", "tip", title, f"Use one {name.lower()} for both and save {less_work}.",
                           fix=Fix("Use one thread", changes))]
     return []
 
@@ -492,13 +634,57 @@ def _name_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Che
     """Skin can be "Amber Red" for the machine, and nobody should put that on the needle."""
     # who has chosen a thread knows it
     chosen = {unit.color for unit in stitched.units if unit.chosen}
-    names = dict.fromkeys(thread.name for block, thread in zip(blocks, machine.block_threads(blocks)) if not block.applique
-                          and block.color not in chosen and color_distance(machine.rgb(block.color), machine.rgb(thread.color)) > OTHER_THREAD)
-    if not names:
+    misleading = dict.fromkeys((words.looks, thread.name) for block, thread, words in zip(blocks, machine.block_threads(blocks), thread_words(blocks))
+                               if words.looks and block.color not in chosen)
+    if not misleading:
         return []
-    quoted = " and ".join(filter(None, (", ".join(f"“{name}”" for name in list(names)[:-1]), f"“{list(names)[-1]}”")))
+    texts = [f"The {looks} thread is “{name}” there." for looks, name in misleading]
     return [Check("thread-names", "tip", "Choose the thread by its color, not by its name",
-                  f"The machine has no name for every color. What it calls {quoted} should look like the color you see here.")]
+                  f"The machine has no name for every color. {' '.join(texts)}")]
+
+
+def _fabric_color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
+    """Black thread on a black shirt"""
+    fabric = machine.rgb(stitched.project.fabric_color)
+    names = {block.color: words.looks or thread.name.lower()
+             for block, thread, words in zip(blocks, machine.block_threads(blocks), thread_words(blocks))}
+    # the stitches of each item with each thread
+    found: Dict[str, Dict[str, int]] = {}
+    for block in blocks:
+        for owner, points in (piece for run in block.runs if not block.applique for piece in run.pieces()):
+            amounts = found.setdefault(owner, {})
+            amounts[block.color] = amounts.get(block.color, 0) + len(points)
+    checks = []
+    for item in stitched.project.items:
+        amounts = found.get(item.id, {})
+        hidden = [color for color in amounts if color_distance(machine.rgb(color), fabric) < HARD_TO_SEE]
+        if not hidden or sum(amounts[color] for color in hidden) < HIDDEN_SHARE * sum(amounts.values()):
+            continue
+        main = max(hidden, key=lambda color: amounts[color])
+        thread = _easy_to_see(main, fabric)
+        colors = dict(item.colors)
+        colors.update({unit.source_color: thread.color for unit in stitched.units if unit.item.id == item.id and unit.color in hidden})
+        checks.append(Check("hard-to-see", "warning", f"“{_name_of(item)}” can hardly be seen on this fabric",
+                            f"The {names[main]} thread looks nearly like the fabric. "
+                            f"Choose a thread which is much {_lighter_or_darker(thread, fabric)}. If your fabric has another color, choose that.",
+                            item.id, Fix(f"Use {thread.name}", [_change(item, "colors", colors)])))
+    return checks
+
+
+def _easy_to_see(color: str, fabric: machine.RGB) -> machine.MachineThread:
+    """The thread which has the same kind of color, but much more or less light than the fabric."""
+    ground = _lab(fabric)[0]
+    clear = [thread for thread in machine.machine_threads() if abs(_lab(thread.rgb)[0] - ground) > EASY_TO_SEE]
+    kind = _lab(machine.rgb(color))[1:]
+    return min(clear, key=lambda thread: float(np.hypot(*(_lab(thread.rgb)[1:] - kind)) - 0.5 * abs(_lab(thread.rgb)[0] - ground)))
+
+
+def _lighter_or_darker(thread: machine.MachineThread, fabric: machine.RGB) -> str:
+    return "lighter" if _lab(thread.rgb)[0] > _lab(fabric)[0] else "darker"
+
+
+def _lab(color: machine.RGB) -> np.ndarray:
+    return to_lab(np.array([color]))[0]
 
 
 def _with_one_thread(stitched: Stitched, both: Set[str], keep: str) -> Dict[str, Dict[str, Optional[str]]]:

@@ -10,13 +10,17 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .color import difference, to_lab
+from .color import difference, norm, to_lab, to_rgb
 from .flat import groups, merge_colors
 from .masks import NOTHING, closed, components, distance_to, fill_from_neighbours, grow, opened, parts_of
 from .picture import Picture
 
 # measured on a small copy of this size, shadows are big and soft
 SMALL = 250
+# Crayons leave gaps of paper which are as wide as this (mm)
+STROKE_GAP = 3.0
+# A pen is darker than this (lightness), and two lines of it differ less than this (CIEDE2000)
+DARK_PEN, SAME_PEN = 55.0, 12.0
 
 
 def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -29,12 +33,12 @@ def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
     lab = to_lab(clear)
     colors, areas = groups(lab[ink], ppm ** 2)
     colors = merge_colors(colors, areas, max(count, 6), same=7)
-    nearest = np.argmin(np.linalg.norm(lab[ink][:, None] - colors[None], axis=2), axis=1)
+    nearest = np.argmin(norm(lab[ink][:, None] - colors[None]), axis=1)
     areas = np.bincount(nearest, minlength=len(colors)) / len(nearest)
     keep = _without_mixtures(colors, areas)
     colors = merge_colors(colors[keep], areas[keep], count, same=7)
     # What is next to each other was drawn with the same pen
-    votes = np.stack([cv2.GaussianBlur(((np.linalg.norm(lab - color, axis=2) * ink).astype(np.float32)), (0, 0), 0.6 * ppm) for color in colors])
+    votes = np.stack([cv2.GaussianBlur(((norm(lab - color) * ink).astype(np.float32)), (0, 0), 0.6 * ppm) for color in colors])
     labels[ink] = votes.argmin(axis=0)[ink]
     labels = _same_pen_along_lines(labels, lab, ink, colors, ppm)
     # Lines which were drawn several times become one.  Thread is wider than a pen, they would lie on top of each other anyway.
@@ -57,6 +61,30 @@ def content_box(picture: Picture) -> Optional[Tuple[float, float, float, float]]
         box.append(((used[0] - margin) / len(along), (used[-1] + 1 + margin) / len(along)))
     (left, right), (top, bottom) = box
     return left, top, right, bottom
+
+
+def fill_between_strokes(labels: np.ndarray, paper: int, ppm: float) -> np.ndarray:
+    """Crayons leave stripes of white paper in everything they fill.  paper: its number"""
+    empty = labels == paper
+    return fill_from_neighbours(labels, empty & closed(~empty, 0.5 * STROKE_GAP * ppm), ~empty)
+
+
+def one_color_for_each_pen(colors: np.ndarray, labels: np.ndarray, ppm: float) -> None:
+    """A gray pencil line is brown where it crosses orange crayon and pale where it is thin, but nobody wants to change the thread for that.
+
+    The last color is the paper.  Changes the labels."""
+    light = [to_rgb(color) / 255 for color in colors]
+    pens = sorted((index for index in range(len(colors) - 1) if colors[index][0] < DARK_PEN and (labels == index).any()),
+                  key=lambda index: -int((labels == index).sum()))
+    for number, pen in enumerate(pens):
+        crayons = [index for index in range(len(colors) - 1) if colors[index][0] > colors[pen][0] + 15]
+        crossing = [to_lab((255 * light[pen] * light[crayon])[None])[0] for crayon in crayons]
+        thin = [to_lab((255 * (light[pen] + share * (light[-1] - light[pen])))[None])[0] for share in (0.0, 0.15, 0.3)]
+        for other in pens[number + 1:]:
+            mask = labels == other
+            is_line = opened(mask, 0.8 * ppm).sum() < 0.3 * mask.sum()
+            if any(difference(color, colors[other]) < SAME_PEN for color in crossing + (thin if is_line else [])):
+                labels[mask] = pen
 
 
 def _same_pen_along_lines(labels: np.ndarray, lab: np.ndarray, ink: np.ndarray, colors: np.ndarray, ppm: float) -> np.ndarray:

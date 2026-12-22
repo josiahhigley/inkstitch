@@ -39,6 +39,16 @@ class SheetTest(FolderTest):
             self.assertIn(words, sheet)
         self.assertLess(sheet.index("background:#ed171f"), sheet.index("background:#0a55a3"))
 
+    def test_names_which_mean_another_color(self) -> None:
+        sheet = self.sheet(60, 60, ["#8d5a4a", "#ed171f"])
+        self.assertIn("<b>Brown</b>", sheet)
+        self.assertIn("The machine calls it Amber Red.", sheet)
+        self.assertNotRegex(sheet, r"Amber Red \d")
+        self.assertRegex(sheet, r"<b>Red \d+</b>")
+
+    def test_film_only_for_small_letters(self) -> None:
+        self.assertNotIn("film", self.sheet(60, 60, fabric="tshirt"))
+
     def test_name_was_changed(self) -> None:
         (self.folder / "rose.pes").write_bytes(design_bytes(60, 80))
         service = Service(str(self.folder))

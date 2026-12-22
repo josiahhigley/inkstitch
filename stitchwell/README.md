@@ -16,6 +16,7 @@ The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES 
 | `engine.py` | project → stitches in the order with the fewest thread changes |
 | `machine.py` | thread colors, limits and files of the machine |
 | `checks.py` | the quick review: problems in plain words, with fixes; the stabilizer and the place on the machine |
+| `thread_words.py` | plain words for the thread colors, because the machine has only 61 names and some of them mean another color |
 | `layers.py` | what lies on top of what, so fewer thread changes are needed |
 | `applique.py` | what has to be done with the fabric when the machine stops |
 | `render.py` | realistic pictures of stitches |
@@ -74,6 +75,9 @@ SVG files stay SVG for both, without scripts.
 ```
 {"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
              "minutes": 1.2, "thread_length": meters,
+             "looks": "brown" | "",                            if the name of the machine means another color ("Amber Red")
+             "shade": "lighter" | "darker" | "",               than the thread before it which has the same name on the machine
+             "number": "800" | "",                             on the spool from Brother, only if it has this color
              "hint": "Lay the fabric over this line" | "",      what to do when the machine stops after it, for appliques
              "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
  "stats": {"stitches", "width", "height", "thread_changes", "trims", "bounds": [left, top, right, bottom],
@@ -81,6 +85,7 @@ SVG files stay SVG for both, without scripts.
            "thread_length", "bobbin_length": meters, "bobbins": 0.4 of a full one,
            "stiffness": "soft" | "medium" | "stiff",            how the embroidery will feel on this fabric
            "stabilizer": "Tear-away, medium, two layers",       for this fabric and so many stitches
+           "topping": "Water-soluble film" | "",                only if this design needs it on this fabric
            "offset": [right, down] | null},                     mm to move it with the arrows of the machine, which starts in the
                                                                 middle; [0, 0] if it is there, null if there is no room for it
  "checks": [{"id", "level": "error" | "warning" | "tip", "title", "detail", "item": id | null,
@@ -100,6 +105,7 @@ chosen (at first inches): the page with `said()` in `state.js`, the sheet with `
 
 A new picture starts with the style "sketch" if it is a photo and "filled" if not (`setUpPictures` in `flow.js`). It is a part of the saved
 project before its settings are chosen. The style is always saved: without one it is "filled", as in projects of the first version.
+`place.js` decides where new things go in the hoop, and `drop.js` reads folders which are dropped.
 
 An item with an impossible size (see `min_size` and `max_size`, for text it is the height of its capital letters) only has an error in
 `items`. The other items are stitched, and the project can be saved.
@@ -120,10 +126,11 @@ The converter tells its stage with `progress.stage("Finding the colors of {name}
 `GET /api/fonts` → `{"fonts": [{"id", "name", "size", "min", "max" (capital letter height in mm), "styles": ["script", "bold", ...],
 "monogram": bool, "script": bool, "capitals_only": bool, "colors": number of threads, "note": ""}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
 
-`GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}]}`, `GET|PUT|DELETE /api/projects/<id>`,
+`GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}], "problem": ""}`, `GET|PUT|DELETE /api/projects/<id>`,
 `GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
 of the app and `POST /api/projects/<id>/restore` brings them back.  `GET /api/projects?trash=1` lists what is in there.
-PUT → `{"id", "changed"}`.  A project with things only a newer version knows is refused by GET, because it couldn't be saved again.
+`problem` tells once that a damaged project was put aside.  The setting `not_used` is a list of at most 500 project ids which the page doesn't
+show as deleted projects.  PUT → `{"id", "changed"}`.  A project with things only a newer version knows is refused by GET, because it couldn't be saved again.
 
 `GET /api/drives` → `{"drives": [{"id", "name", "free_mb", "ok": bool, "problem": "sentence" | ""}]}`.
 
@@ -144,6 +151,8 @@ python -m stitchwell --self-test         # what the installer runs before it rep
 bash stitchwell/mac/try_without_mac.sh /tmp/apps    # build and check both Mac apps on Linux
 bash stitchwell/mac/check_on_mac.sh      # on a real Mac: writes a report about what can't be tested elsewhere
 ```
+
+If Terminal says "Possible malware, Paste blocked", click "Paste Anyway". macOS 26.4 and newer can say this to people who rarely use Terminal.
 
 The report also has a list of what still has to be tried by hand, for example dragging, printing and a real USB stick. When an
 installation fails, `install.sh` keeps the new app as `failed.app` in its folder in `~/Library/Caches`, and the check looks at that one.

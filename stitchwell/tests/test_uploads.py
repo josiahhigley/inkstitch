@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Authors
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
+import errno
 import json
 import os
 import struct
@@ -11,6 +12,8 @@ import warnings
 import zlib
 from base64 import b64encode
 from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
@@ -180,6 +183,12 @@ class PictureTest(UploadsTest):
         self.assertIn("empty", self.error("empty.jpg", b""))
         self.assertIn("too small", self.error("icon.png", picture_bytes((8, 8))))
         self.assertEqual([path.name for path in self.folder.iterdir() if path.is_file()], [])
+
+    def test_full_disk(self) -> None:
+        for name, content in (("dog.png", picture_bytes()), ("rose.pes", design_bytes(20, 20))):
+            with self.subTest(name), patch("os.replace", side_effect=OSError(errno.ENOSPC, "full")), \
+                    patch.object(Path, "write_bytes", side_effect=OSError(errno.ENOSPC, "full")):
+                self.assertEqual(self.error(name, content), "Your disk is full. Make some room and try again.")
 
     def test_picture_which_would_be_gigantic(self) -> None:
         def chunk(kind: bytes, data: bytes) -> bytes:

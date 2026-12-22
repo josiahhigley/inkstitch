@@ -10,6 +10,24 @@ import {icon} from './icons.js';
 import {app} from './state.js';
 import {clamp} from './util.js';
 
+// People who are used to double clicks press everything twice.  The second click of a pair must not hit what the first one has brought.
+export const PAIR = 450;
+const NEAR = 8;
+let lastClick = null;
+
+export function isSecondClick(event) {
+  // clicks made with the keyboard have no place
+  if (!event.detail) return false;
+  // a click on a label is followed by one on its field
+  const target = event.target.closest?.('label') || event.target.closest?.('button, a, input') || event.target;
+  const now = {time: performance.now(), x: event.clientX, y: event.clientY, target, words: target.textContent};
+  const last = lastClick;
+  const isPair = last && now.time - last.time < PAIR && Math.hypot(now.x - last.x, now.y - last.y) < NEAR;
+  if (isPair && (last.target !== target || last.words !== now.words)) return true;
+  lastClick = now;
+  return false;
+}
+
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), textarea, select, a[href], [tabindex="0"]';
 
 // ------------------------------------------------------------------------------------------------------- controls
@@ -234,7 +252,7 @@ export function DialogHost() {
   return h('div', {
     key: `dialog ${dialog.opened}`, class: 'scrim',
     onPointerdown: (event) => {
-      if (event.target === event.currentTarget && !dialog.stays) closeDialog();
+      if (event.target === event.currentTarget && !dialog.stays && performance.now() - dialog.opened > PAIR) closeDialog();
     },
   }, h('div', {
     class: classes('dialog', dialog.class), role: 'dialog', 'aria-modal': 'true', 'aria-label': dialog.label, tabindex: -1,
@@ -255,6 +273,14 @@ export function ask({title, text, confirm, cancel = 'Cancel', other = null, dang
         Button({label: cancel, onClick: closeDialog}), Button({label: confirm, kind: danger ? 'danger' : 'primary', 'data-first': true, onClick: close(action)})),
     ],
   });
+}
+
+// Several things at once: [[name, text], ...]
+export function openMessages(title, messages) {
+  openDialog({label: title, class: 'messages', content: () => [
+    h('h2', null, title), h('dl', null, messages.map(([name, text]) => h('div', null, h('dt', null, name), h('dd', null, text)))),
+    h('div', {class: 'dialog-buttons'}, h('span', {class: 'spacer'}), Button({label: 'Close', kind: 'primary', 'data-first': true, onClick: closeDialog})),
+  ]});
 }
 
 // ------------------------------------------------------------------------------------------------- short messages

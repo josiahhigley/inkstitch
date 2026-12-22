@@ -9,6 +9,7 @@ A file is stored under the hash of its content, so nothing is stored twice and n
 on its content: many downloads have the wrong extension.
 """
 
+import errno
 import hashlib
 import json
 import logging
@@ -57,6 +58,8 @@ PICTURE_SIZE = 2400
 # distance of Lab colors, more than the noise of a JPEG file
 SAME_COLOR = 12.0
 THUMBNAIL_SIZE = 512
+DAMAGED = "This file could not be opened. It may be damaged."
+DISK_FULL = "Your disk is full. Make some room and try again."
 MAX_DESIGN_BYTES = 30_000_000
 MAX_SVG_BYTES = 30_000_000
 
@@ -139,9 +142,10 @@ class Uploads:
                 result.files += self._add(name, content, hoop)
             except (UploadError, DesignError) as error:
                 result.errors.append({"name": _file_name(name), "error": str(error)})
-            except Exception:
+            except Exception as error:
                 logger.exception("upload")
-                result.errors.append({"name": _file_name(name), "error": "This file could not be opened. It may be damaged."})
+                is_full = isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT)
+                result.errors.append({"name": _file_name(name), "error": DISK_FULL if is_full else DAMAGED})
         return result
 
     def _add(self, name: str, content: bytes, hoop: Hoop) -> List[File]:

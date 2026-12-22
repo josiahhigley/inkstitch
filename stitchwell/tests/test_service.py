@@ -8,15 +8,18 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from threading import enumerate as enumerate_threads
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Tuple
 from unittest.mock import patch
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw
 
 from lib.utils.threading import ExitThread
 from stitchwell import service as service_module
+from stitchwell.digitize.picture import HIGHEST
 from stitchwell.model import Item, Project
 from stitchwell.service import Service, StillWorking
+from stitchwell.uploads import Uploads
 
 from .helpers import FolderTest, SlowDigitizer, design_bytes, picture_bytes
 
@@ -56,6 +59,77 @@ class ServiceTest(FolderTest):
             time.sleep(0.005)
 
 
+class OddFilesTest(FolderTest):
+    """What people have on their computers, with the real converter: there is a result or one friendly sentence, never an exception."""
+
+    def art(self, mode: str = "RGB", size: Tuple[int, int] = (240, 180), ground: object = "white") -> Image.Image:
+        width, height = size
+        image = Image.new("RGBA", size, ground)  # type: ignore[arg-type]
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((0.2 * width, 0.2 * height, 0.8 * width, 0.8 * height), fill=(220, 40, 60, 255))
+        draw.rectangle((0.4 * width, 0.4 * height, 0.6 * width, 0.6 * height), fill=(40, 90, 200, 255))
+        return image.convert(mode)
+
+    def saved(self, image: Image.Image, image_format: str = "PNG", **options: Any) -> bytes:
+        buffer = BytesIO()
+        image.save(buffer, image_format, **options)
+        return buffer.getvalue()
+
+    def convert(self, name: str, content: bytes, width: float = 40) -> Dict[str, Any]:
+        """The only item of the preview, with the number of stitches."""
+        received = Uploads(self.folder).receive([(name, content)])
+        self.assertEqual([], received.errors, name)
+        item = Item(id="a", type="picture", name="Rex", file=received.files[0].id, width=width, settings={"style": "filled"})
+        preview = Service(str(self.folder)).preview(Project(id=name, items=[item]))
+        self.assertEqual([], preview["items"]["a"]["errors"], name)
+        return {**preview["items"]["a"], "stitches": preview["stats"]["stitches"]}
+
+    def test_with_stitches(self) -> None:
+        clear = (0, 0, 0, 0)
+        turned = Image.Exif()
+        turned[0x0112] = 6
+        sixteen = np.array(self.art("L")).astype(np.uint16) * 257
+        files = {
+            "phone.heic": self.saved(self.art(), "HEIF", quality=60), "turned.jpg": self.saved(self.art(), "JPEG", exif=turned),
+            "print.jpg": self.saved(self.art("CMYK"), "JPEG"), "scan.png": self.saved(Image.fromarray(sixteen)),
+            "gray.png": self.saved(self.art("LA", ground=clear)), "palette.png": self.saved(self.art("RGBA", ground=clear).quantize(16)),
+            "moving.gif": self.saved(self.art(), "GIF", save_all=True, append_images=[self.art(ground="yellow")]),
+            "web.webp": self.saved(self.art("RGBA", ground=clear), "WEBP"), "print.tif": self.saved(self.art("CMYK"), "TIFF"),
+            "old.bmp": self.saved(self.art(), "BMP"), "icon.png": self.saved(self.art(size=(20, 20))),
+        }
+        for name, content in files.items():
+            with self.subTest(name=name):
+                item = self.convert(name, content)
+                self.assertGreater(item["stitches"], 500)
+                self.assertAlmostEqual(item["width"], 40, delta=1)
+                self.assertEqual(name == "turned.jpg", item["height"] > 41)
+
+    def test_extreme_sizes(self) -> None:
+        for name, size, width in (("wide.png", (5000, 100), 100), ("high.png", (100, 5000), 4), ("big.jpg", (8000, 6000), 30)):
+            with self.subTest(name=name):
+                item = self.convert(name, self.saved(self.art(size=size), "PNG" if name.endswith("png") else "JPEG"), width)
+                self.assertGreater(item["stitches"], 100)
+                self.assertLess(item["height"], HIGHEST)
+
+    def test_nothing_in_it(self) -> None:
+        for color in ("white", "black", (0, 0, 0, 0)):
+            with self.subTest(color=color):
+                item = self.convert("empty.png", self.saved(Image.new("RGBA", (200, 150), color)))
+                self.assertEqual((0, "poor"), (item["stitches"], item["grade"]))
+                self.assertIn("nothing to stitch", item["advice"])
+
+    def test_sentence(self) -> None:
+        photo = self.saved(self.art(size=(800, 600)), "JPEG")
+        dot = self.saved(self.art(size=(1, 1)))
+        for name, content, words in (("doc.pdf", self.saved(self.art(), "PDF"), "PDF files can't be used"), ("dot.png", dot, "too small"),
+                                     ("half.jpg", photo[:len(photo) // 2], "damaged"), ("diary.png", b"Dear diary, no picture. " * 20, "damaged"),
+                                     ("nothing.png", b"", "empty")):
+            with self.subTest(name=name):
+                received = Uploads(self.folder).receive([(name, content)])
+                self.assertEqual([], received.files)
+                self.assertIn(words, received.errors[0]["error"])
+
+
 class ResultTest(ServiceTest):
     def test_picture(self) -> None:
         preview = self.service.preview(self.project())
@@ -77,7 +151,7 @@ class ResultTest(ServiceTest):
         project = Project(items=[Item(id="lost", type="design", file="lost.pes"), Item(id="rose", type="design", file="rose.pes")])
         with self.assertLogs("stitchwell"):
             items = self.service.preview(project)["items"]
-        self.assertEqual(items["lost"]["errors"], ["The original file is missing."])
+        self.assertEqual(items["lost"]["errors"], ["Its file is missing. Drop it in again and delete this one."])
         self.assertEqual(items["rose"]["errors"], [])
 
     def test_same_stitches_for_another_project(self) -> None:

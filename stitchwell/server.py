@@ -104,7 +104,7 @@ def create_app(folder: Path) -> Flask:
         if request.path.startswith("/api/"):
             token = request.headers.get("X-Token") or request.args.get("token") or ""
             if not hmac.compare_digest(token.encode(), server.token.encode()):
-                return _error("This page is too old. Quit the app and open it again, your work is saved.", 403)
+                return _error("This page is too old. Quit the app and open it again.", 403)
         return None
 
     @app.after_request
@@ -327,7 +327,10 @@ def _add_projects(app: Flask, server: Backend) -> None:
 
     @app.get("/api/projects")
     def projects() -> Response:
-        return jsonify({"projects": library.list_projects(trash=request.args.get("trash") == "1")})
+        if request.args.get("trash") == "1":
+            return jsonify({"projects": library.list_projects(trash=True)})
+        # it is told only once, so not to somebody who only looks into the trash
+        return jsonify({"projects": library.list_projects(), "problem": library.told_about_lost_projects()})
 
     @app.get("/api/projects/<project_id>")
     def load(project_id: str) -> Response:
@@ -385,7 +388,7 @@ def _add_machine(app: Flask, server: Backend) -> None:
     @app.post("/api/share")
     def share() -> Response:
         if not native.share(str(_last_file(server))):
-            raise LibraryError("Sharing only works in the Mac app. The file is in your Downloads folder.")
+            raise LibraryError("The share menu did not open. The file is in your Downloads folder.")
         return jsonify({})
 
     @app.post("/api/sheet")

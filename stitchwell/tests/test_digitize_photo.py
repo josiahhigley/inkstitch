@@ -5,7 +5,7 @@
 
 import tempfile
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, List, Tuple
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -15,8 +15,9 @@ from shapely.geometry import Point
 from shapely.ops import unary_union
 
 from stitchwell.artwork import Artwork
-from stitchwell.digitize import digitize, grade, photo, subject
-from stitchwell.digitize.picture import read_picture
+from stitchwell.digitize import convert, digitize, faces, grade, photo, subject
+from stitchwell.digitize.memory import Memory
+from stitchwell.digitize.picture import HIGHEST, LARGEST_AREA, ColorCounts, Picture, find_kind, read_picture
 from stitchwell.fabrics import get_fabric
 from stitchwell.model import PictureSettings
 
@@ -107,11 +108,24 @@ class PhotoTest(TestCase):
         with patch.object(photo, "_clear_colors", lambda colors, *_args: np.maximum(colors, (55, -128, -128))):
             assert_eyes(self, digitize(self.path("pet"), WIDTH, PictureSettings(style="filled"), COTTON))
 
+    def test_eyes_are_never_red(self) -> None:
+        """The dark thread gets its color from every dark place, for example from the shadows of a red collar."""
+        def red_shadows(colors: np.ndarray, *_args: Any) -> np.ndarray:
+            return np.where(colors[:, :1] == colors[:, 0].min(), (18.0, 45.0, 28.0), colors)
+
+        with patch.object(photo, "_clear_colors", red_shadows):
+            artwork = digitize(self.path("pet"), WIDTH, PictureSettings(style="filled"), COTTON)
+        dark = min((shape.color for shape in artwork.shapes), key=lambda color: sum(bytes.fromhex(color[1:])))
+        red, green, _blue = bytes.fromhex(dark[1:])
+        self.assertLess(red - green, 35, dark)
+        assert_eyes(self, artwork)
+
     def test_unclear_subject_gets_a_frame(self) -> None:
         picture = read_picture(self.path("pet"), WIDTH, None)
         # the same picture everywhere: there is nothing special to look at
         picture.lab = np.tile(picture.lab[:80, :80], (12, 12, 1))[:picture.size[0], :picture.size[1]]
         picture.rgb = np.tile(picture.rgb[:80, :80], (12, 12, 1))[:picture.size[0], :picture.size[1]]
+        picture.glance = None
         found = subject.find(picture, self.path("pet"), PictureSettings())
         self.assertEqual("frame", found.kind)
         self.assertGreater(found.mask.mean(), 0.3)
@@ -196,6 +210,58 @@ class PhotoTest(TestCase):
         artwork.shapes = [shape for shape in artwork.shapes if not is_dark(shape.color)]
         without_eyes = grade.measure(picture, artwork, COTTON)
         self.assertLess(without_eyes.details, whole.details - 0.1)
+
+    def tower(self) -> str:
+        """A bright narrow thing in a wide garden."""
+        image = cv2.resize(pet_photo(), (900, 600))
+        garden = image[:, :200]
+        image = np.concatenate([garden, garden[:, ::-1]] * 3, axis=1)
+        cv2.rectangle(image, (570, 60), (612, 560), (236, 226, 214), -1, cv2.LINE_AA)
+        for y in range(120, 540, 90):
+            cv2.circle(image, (591, y), 11, (150, 30, 30), -1, cv2.LINE_AA)
+        path = self.path("tower")
+        cv2.imwrite(path, image[..., ::-1])
+        return path
+
+    def test_work_for_a_narrow_subject(self) -> None:
+        """At 100 mm it is much higher than every hoop.  That needs minutes and gigabytes if somebody isn't careful."""
+        passes: List[int] = []
+        convert_once = convert._convert
+
+        def count(picture: Picture, *args: Any) -> Artwork:
+            passes.append(picture.lab.shape[0] * picture.lab.shape[1])
+            return convert_once(picture, *args)
+
+        for style in ("sketch", "filled"):
+            passes.clear()
+            with patch.object(convert, "_convert", count):
+                artwork = digitize(self.tower(), WIDTH, PictureSettings(style=style), COTTON)
+            self.assertTrue(artwork.shapes)
+            self.assertLess(artwork.height, HIGHEST + 1)
+            self.assertLessEqual(len(passes), 4, style)
+            self.assertLess(max(passes), 1.5 * LARGEST_AREA, style)
+
+    def test_everything_is_looked_for_once(self) -> None:
+        """Every style and every size of a photo asks for the same subject, and that takes longer than all the rest."""
+        with patch.object(subject, "_known", Memory(12)), patch.object(faces, "_known", Memory(40)), \
+                patch.object(subject, "_look_at_all", wraps=subject._look_at_all) as look:
+            for width, style in ((WIDTH, "sketch"), (WIDTH, "filled"), (WIDTH, "outline")):
+                digitize(self.path("pet"), width, PictureSettings(style=style), COTTON)
+            count = look.call_count
+            digitize(self.path("pet"), 90, PictureSettings(style="sketch", detail=0.7), COTTON)
+        self.assertLessEqual(count, 3)
+        self.assertLessEqual(look.call_count, count + 1)
+
+    def test_few_colors_make_no_clip_art(self) -> None:
+        """Something white on a dark table: nearly everything has two colors, but hardly a pixel has exactly the same one as another."""
+        picture = read_picture(self.path("pet"), WIDTH, None)
+        rgba = np.dstack([picture.rgb, np.full(picture.size, 255, dtype=np.uint8)])
+        for exact, kind in ((0.26, "photo"), (0.6, "flat")):
+            self.assertEqual(kind, find_kind(picture, ColorCounts(0.06, exact, 0.62), rgba))
+
+    def test_glance_is_the_same_in_every_size(self) -> None:
+        first, second = (read_picture(self.path("pet"), width, None).glance for width in (30.0, 160.0))
+        np.testing.assert_array_equal(first, second)
 
     def test_nothing_to_stitch(self) -> None:
         artwork = Artwork(50, 50, [])

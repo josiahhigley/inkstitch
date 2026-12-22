@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 from .checks import Stats, must_be_turned, whole_mm
 from .fabrics import Fabric, get_fabric
 from .library import picture_of
-from .machine import file_name, machine_threads
+from .machine import file_name
 from .service import Result, blocks_to_json
 from .units import MM_PER_INCH, duration, in_unit
 
@@ -49,9 +49,9 @@ STYLE = """
 .cross.x { height: 0.2mm; width: 6mm; top: calc(50% - 0.1mm); }
 .cross.y { width: 0.2mm; height: 6mm; left: calc(50% - 0.1mm); }
 .cross.left { left: -3mm; } .cross.right { right: -3mm; } .cross.top { top: -3mm; } .cross.bottom { bottom: -3mm; }
-.left { flex: none; }
-.left .fabric { margin-top: 0; }
-.left h2 { margin-top: 5mm; }
+/* as wide as the picture, or as the recipe needs: a long sentence must not take the room for the threads */
+.beside { flex: none; width: min-content; }
+.beside h2 { margin-top: 5mm; min-width: 72mm; }
 .side { flex: 1; min-width: 0; }
 h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads { list-style: none; margin: 0 0 4mm; padding: 0; }
@@ -66,7 +66,7 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .compact .threads li div { display: flex; flex: 1; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 2mm; }
 .compact .threads small span { display: none; }
 .threads small.hint { color: #1f1d1a; font-weight: 600; }
-.compact .threads small.hint { flex-basis: 100%; }
+.compact .threads small.hint, .compact .threads small.remark { flex-basis: 100%; }
 .fabric { display: grid; grid-template-columns: auto 1fr; gap: 0.8mm 3mm; margin: 0; }
 .wide .fabric { grid-template-columns: auto 1fr auto 1fr; }
 .fabric dt { color: #57534c; } .fabric dd { margin: 0; }
@@ -98,7 +98,7 @@ def color_sheet(result: Result, unit: str = "in") -> str:
 <p class="facts">{size}<br>{stats.stitches:,} stitches, {changes}<br>
 about {duration(stats.minutes)}, {escape(project.hoop.name)} hoop{turned}</p>
 </header>
-<div class="main"><div class="left">{_picture(result)}{left}</div><div class="side">{side}</div></div>
+<div class="main"><div class="beside">{_picture(result)}{left}</div><div class="side">{side}</div></div>
 <footer class="foot"><span class="ruler" style="width:{ruler}"></span><span>This line is {length} long if the page is printed in real size (100%).
 Then you can cut out the picture and use it to find the right place: the marks show the middle.</span></footer>
 </div></body></html>"""
@@ -115,7 +115,6 @@ def _picture(result: Result) -> str:
 
 
 def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[str]:
-    numbers = {thread.name: thread.number for thread in machine_threads()}
     rows = []
     previous: Dict[str, Any] = {}
     for index, (block, hint) in enumerate(zip(blocks, hints)):
@@ -123,15 +122,22 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[
         detail = f"{block['stitches']:,}<span> stitches, {_thread_length(block['thread_length'], unit)}</span>"
         if previous.get("stop"):
             detail = "<span>Same thread. </span>" + detail
+        # the name of the machine is no help if it means another color
+        title, remark = f"{name} {block['number']}".strip(), ""
+        if block["looks"]:
+            title, remark = block["looks"].capitalize(), f"The machine calls it {name}."
+        if block["shade"]:
+            remark = f"The {block['shade']} one of two."
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
-                    f'<div><b>{escape(name)} {numbers.get(name, "")}</b><small>{detail}</small>'
+                    f'<div><b>{escape(title)}</b><small>{detail}</small>'
+                    + (f'<small class="remark">{remark}</small>' if remark else "")
                     + (f'<small class="hint">{hint}</small>' if hint else "") + '</div></li>')
         previous = block
     return rows
 
 
 def _recipe(fabric: Fabric, stats: Stats, unit: str) -> str:
-    rows = [("Stabilizer", stats.stabilizer), ("On top", fabric.topping), ("Needle", fabric.needle), ("Hooping", in_unit(fabric.hooping, unit)),
+    rows = [("Stabilizer", stats.stabilizer), ("On top", stats.topping), ("Needle", fabric.needle), ("Hooping", in_unit(fabric.hooping, unit)),
             ("Position", _position(stats.offset, unit)), ("Speed", f"{fabric.speed} stitches per minute"), ("Bobbin", _bobbin(stats.bobbins))]
     return "".join(f"<dt>{name}</dt><dd>{escape(text)}</dd>" for name, text in rows if text)
 

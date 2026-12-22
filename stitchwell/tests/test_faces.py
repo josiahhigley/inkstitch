@@ -17,6 +17,7 @@ import numpy as np
 from stitchwell.digitize import faces, features, photo, sketch
 from stitchwell.digitize.chains import Line
 from stitchwell.digitize.faces import Face
+from stitchwell.digitize.memory import Memory
 from stitchwell.digitize.picture import Picture, read_picture
 
 Color = Tuple[int, int, int]
@@ -73,7 +74,7 @@ class FinderTest(TestCase):
         def look(rgb: np.ndarray, look_at: int, _lowest: float) -> List[Face]:
             in_mirror = not rgb[0, 0].any()
             return [face_at(400 if in_mirror else 200, 150, (mirrored if in_mirror else scores)[sizes.index(look_at)], 60)]
-        with patch.object(faces, "_find_once", look):
+        with patch.object(faces, "_find_once", look), patch.object(faces, "_known", Memory(1)):
             return faces.find(picture)
 
     def test_person(self) -> None:

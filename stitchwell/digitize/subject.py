@@ -19,7 +19,8 @@ from ..model import PictureSettings
 from . import faces as face_finder
 from .faces import Face
 from .masks import closed, distance_inside, distance_to, opened, parts_of
-from .picture import Picture
+from .memory import Memory
+from .picture import GLANCE, Picture, smaller_copy
 
 logger = logging.getLogger("stitchwell")
 
@@ -31,7 +32,7 @@ BORDERS = (0.0, 0.2, 0.4)
 # "Everything" is no answer
 TOO_MUCH = 0.8
 # Outlines are found on a copy of this size (longer side in pixels)
-MEDIUM = 480
+MEDIUM = GLANCE
 # A cut-out needs this part of the photo.  If more than UNSURE of the subject could also be background, nothing really stands out.
 SMALLEST, LARGEST, UNSURE = 0.02, 0.95, 1.0
 # how much the colors count at the edge, compared with the network
@@ -81,7 +82,7 @@ class _View:
         self.size = picture.size
         self.faces = face_finder.find(picture.rgb)
         scale = MEDIUM / max(picture.size)
-        self.rgb = cv2.resize(picture.rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        self.rgb = picture.glance if picture.glance is not None else smaller_copy(picture.rgb, MEDIUM)
         self.shape = self.rgb.shape[0], self.rgb.shape[1]
         self.heads = [face.moved(0, 0, scale) for face in face_finder.important(self.faces, picture.size)]
         self.pets = [face.moved(0, 0, scale) for face in self.faces if not face.person and face.height > 0.12 * max(picture.size)]
@@ -143,8 +144,11 @@ def _neck(face: Face, size: Tuple[int, int]) -> np.ndarray:
 
 # ------------------------------------------------------------------------------------------------------------ look for it
 
+_known: Memory[Optional[np.ndarray]] = Memory(12)
+
+
 def _look_of_system(view: _View, path: str, crop: Optional[List[float]]) -> Optional[np.ndarray]:
-    mask = native.subject_mask(path)
+    mask = _known.ask_about_file(path, "subject", lambda: native.subject_mask(path))
     if mask is None:
         return None
     if crop and len(crop) == 4:
@@ -163,14 +167,20 @@ _network: Any = None
 def _look(view: _View, _path: str, _crop: Optional[List[float]]) -> Optional[np.ndarray]:
     """0...1 for each pixel: how likely it is a part of the subject.  None without the model or with an error."""
     try:
-        looks = [_look_once(view.rgb, border) for border in BORDERS]
+        return _known.ask(view.rgb, None, lambda: _look_at_all(view.rgb))
     except Exception as error:
         logger.warning("can't look for the subject: %s", error)
         return None
+
+
+def _look_at_all(rgb: np.ndarray) -> np.ndarray:
+    looks = [_look_once(rgb, border) for border in BORDERS]
     looks = [look for look in looks if float(look.mean()) < TOO_MUCH] or looks
     # what only one of them has seen can be a part of it, too
     result: np.ndarray = 0.5 * np.mean(looks, axis=0) + 0.5 * np.max(looks, axis=0)
-    return result if np.isfinite(result).all() else None
+    if not np.isfinite(result).all():
+        raise ValueError("the network has no opinion")
+    return result
 
 
 def _look_once(rgb: np.ndarray, border: float) -> np.ndarray:

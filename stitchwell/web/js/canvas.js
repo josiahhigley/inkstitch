@@ -28,7 +28,7 @@ export function ZoomControls() {
   const presets = (event) => openMenu(event.currentTarget, [
     {label: 'Fit the hoop', shortcut: `${command}0`, checked: stage.fitted, action: () => stage.fit()},
     '-',
-    ...[0.5, 1, 2, 4, 8].map((zoom) => ({label: zoom === 1 ? '100% (real size)' : `${zoom * 100}%`, shortcut: zoom === 1 ? `${command}1` : '',
+    ...[0.5, 1, 2, 4, 8].map((zoom) => ({label: `${zoom * 100}%`, shortcut: zoom === 1 ? `${command}1` : '',
       checked: !stage.fitted && Math.abs(stage.percent - zoom) < 0.01, action: () => stage.zoomTo(zoom)})),
   ], 'Zoom');
   return h('div', {class: 'float zoom', role: 'group', 'aria-label': 'Zoom'},

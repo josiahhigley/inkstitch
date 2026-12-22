@@ -15,7 +15,9 @@ from typing import Any, Iterator, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from .color import norm
 from .masks import closed, components, opened
+from .memory import Memory
 
 logger = logging.getLogger("stitchwell")
 
@@ -70,6 +72,7 @@ class Face:
 
 _lock = Lock()
 _detector: Any = None
+_known: Memory[List[Face]] = Memory(40)
 
 
 @contextmanager
@@ -99,15 +102,19 @@ def _detect(bgr: np.ndarray) -> Optional[np.ndarray]:
 def find(rgb: np.ndarray, look_at: int = LOOK_AT, lowest: float = ANIMAL) -> List[Face]:
     """The biggest face first.  Without the model or with an error there are none.  lowest: score"""
     try:
-        result = _find_once(rgb, look_at, lowest)
-        if any(face.person for face in result):
-            others = [found for factor in SIZES for found in _both_ways(rgb, round(look_at * factor), lowest)]
-            for face in result:
-                if np.median([_score_of(face, found) for found in others]) < SURE_PERSON:
-                    face.score = min(face.score, PERSON - 0.01)
+        return list(_known.ask(rgb, (look_at, lowest), lambda: _find(rgb, look_at, lowest)))
     except Exception as error:
         logger.warning("can't look for faces: %s", error)
         return []
+
+
+def _find(rgb: np.ndarray, look_at: int, lowest: float) -> List[Face]:
+    result = _find_once(rgb, look_at, lowest)
+    if any(face.person for face in result):
+        others = [found for factor in SIZES for found in _both_ways(rgb, round(look_at * factor), lowest)]
+        for face in result:
+            if np.median([_score_of(face, found) for found in others]) < SURE_PERSON:
+                face.score = min(face.score, PERSON - 0.01)
     return sorted(result, key=lambda face: -face.height)
 
 
@@ -188,17 +195,17 @@ def hair_of(lab: np.ndarray, face: Face, skin: np.ndarray, where: np.ndarray) ->
     """The color of the hair (None for a bald head) and where it is.  where: the pixels which can belong to the person"""
     size = where.shape[:2]
     above = face.oval(size, 1.25, 1.55, 0.2) & ~face.oval(size, 0.95, 1.0, 1.0) & where
-    differs = np.linalg.norm(lab - skin, axis=2) > 13
+    differs = norm(lab - skin) > 13
     if above.sum() < 20 or (above & differs).sum() < 0.3 * above.sum():
         return None, np.zeros(size, dtype=bool)
     pixels = lab[above & differs].astype(float)
     color = np.median(pixels, axis=0)
-    alike = np.linalg.norm((lab - color) * (0.7, 1.0, 1.0), axis=2) < 16
+    alike = norm((lab - color) * (0.7, 1.0, 1.0)) < 16
     darkest, dark = np.percentile(pixels[:, 0], (10, 33))
     if color[0] > skin[0] + 25 and darkest < color[0] - IN_THE_SUN:
         # dark hair in bright sunlight
         color = np.median(pixels[pixels[:, 0] <= dark], axis=0)
-        alike |= (np.linalg.norm((lab - color) * (0.7, 1.0, 1.0), axis=2) < 16) & face.oval(size, 1.7, 1.9, 0.15)
+        alike |= (norm((lab - color) * (0.7, 1.0, 1.0)) < 16) & face.oval(size, 1.7, 1.9, 0.15)
     # long hair reaches the shoulders
     around = face.oval(size, 2.0, 1.9, 2.0) & ~face.oval(size, 0.9, 0.85, 1.05)
     hair = closed(opened(around & where & alike & differs, 0.02 * face.height), 0.04 * face.height)

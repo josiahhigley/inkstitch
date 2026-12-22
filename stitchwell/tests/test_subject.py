@@ -13,6 +13,7 @@ import pytest
 from stitchwell import native
 from stitchwell.digitize import subject
 from stitchwell.digitize.faces import Face
+from stitchwell.digitize.memory import Memory
 from stitchwell.digitize.picture import Picture, read_picture
 from stitchwell.model import PictureSettings
 
@@ -53,6 +54,7 @@ def photo(tmp_path: Path) -> str:
 def looks(monkeypatch: pytest.MonkeyPatch) -> List[str]:
     """Which ways to look for the subject were used.  The system has no answer."""
     used: List[str] = []
+    monkeypatch.setattr(subject, "_known", Memory(12))
 
     def system(_path: str) -> None:
         used.append("system")

@@ -122,6 +122,39 @@ class FlatTest(GradeTest):
         picture.width_mm = picture.height_mm = 100.0
         self.assert_grade("good", "", self.judge(picture, FLAG))
 
+    def test_blurry_rim_of_a_line(self) -> None:
+        """It fades far beyond the thread, but nothing is missing.  A pale line next to it is another part."""
+        places = range(-30, 31, 15)
+        lines = [(BLACK, box(-40, y - 1.6, 40, y + 1.6)) for y in places]
+        thread = [(BLACK, box(-40, y - 1.2, 40, y + 1.2)) for y in places]
+        picture = picture_of(lines)
+        picture.rgb = cv2.GaussianBlur(picture.rgb, (0, 0), 0.5 * SCALE)
+        picture.lab = to_lab(picture.rgb)
+        self.assert_grade("good", "", self.judge(picture, thread))
+        self.assertLess(grade.measure(picture, Artwork(100, 100, [shape(area, color) for color, area in thread]), COTTON).missing, 0.02)
+        # a pencil or a crayon has an even wider rim
+        picture = picture_of(lines, "drawing")
+        picture.rgb = cv2.GaussianBlur(picture.rgb, (0, 0), 0.65 * SCALE)
+        picture.lab = to_lab(picture.rgb)
+        self.assert_grade("good", "", self.judge(picture, thread))
+        beside = [(RED, box(-40, y + 1.6, 40, y + 2.8)) for y in places]
+        self.assertEqual(grade.MISSING, self.judge(picture_of([*lines, *beside]), lines).advice)
+
+    def judge_drawn_faces(self, height: float, count: int = 1, score: float = 0.95) -> Artwork:
+        picture = picture_of(FLAG)
+        faces = [face_at(20 * index, 0, height, picture, score) for index in range(count)]
+        with patch.object(grade.face_finder, "find", lambda *_args: faces):
+            return self.judge(picture, FLAG)
+
+    def test_small_faces_in_clip_art(self) -> None:
+        small = self.judge_drawn_faces(12)
+        self.assertEqual("fair", small.grade)
+        self.assertIn("The face is only 12 mm high", small.advice)
+        self.assertIn("The faces are only 12 mm high", self.judge_drawn_faces(12, count=2).advice)
+        self.assert_grade("good", "", self.judge_drawn_faces(25))
+        # a round thing
+        self.assert_grade("good", "", self.judge_drawn_faces(12, score=0.8))
+
     def test_other_colors(self) -> None:
         self.assert_grade("fair", grade.MORE_COLORS, self.judge(picture_of(FLAG), [*FLAG[:2], (GREEN, FLAG[2][1])]))
         self.assert_grade("poor", grade.MORE_COLORS, self.judge(picture_of(FLAG), [(RED, box(-40, -30, 40, 30)), FLAG[2]]))
@@ -151,6 +184,22 @@ class FlatTest(GradeTest):
         self.assert_grade("good", "", self.judge(picture_of(FLAG), lines_of(FLAG), style="outline"))
         self.assert_grade("poor", grade.MISSING_LINES, self.judge(picture_of(FLAG), lines_of(FLAG[2:]), style="outline"))
         self.assert_grade("fair", grade.PALE_LINES, self.judge(picture_of(FLAG), lines_of(FLAG, "#f4e8c0"), style="outline"))
+
+    def test_outline_of_short_pieces(self) -> None:
+        def ring(share: float) -> List[Colored]:
+            return [(BLACK, Point(0, 0).buffer(40).exterior.intersection(
+                Polygon([(0, 0), *((90 * np.cos(angle), 90 * np.sin(angle)) for angle in (turn, turn + share * np.pi / 24))])).buffer(0.6))
+                    for turn in np.arange(48) * np.pi / 24]
+
+        picture = picture_of([(BLUE, Point(0, 0).buffer(40))])
+        self.assert_grade("fair", grade.BROKEN_LINES, self.judge(picture, ring(0.8), style="outline"))
+        self.assert_grade("good", "", self.judge(picture, [(BLACK, Point(0, 0).buffer(40).exterior.buffer(0.6))], style="outline"))
+
+    def test_crayons_get_no_advice_about_photos(self) -> None:
+        for kind in ("photo", "drawing"):
+            picture = picture_of(FLAG, kind=kind)
+            picture.crayons = True
+            self.assert_grade("good", "", self.judge(picture, lines_of(FLAG[:2], BLACK), style="outline"))
 
     def test_sketch_is_for_photos(self) -> None:
         self.assert_grade("fair", grade.USE_FILLED, self.judge(picture_of(FLAG), lines_of(FLAG, BLACK), style="sketch"))
@@ -237,8 +286,21 @@ class PhotoGradeTest(GradeTest):
         self.assertEqual("fair", small.grade)
         self.assertIn("dots", small.advice)
 
+    def test_dark_patches_hide_the_face_of_a_pet(self) -> None:
+        apart, height = 24.0, 60.0
+        head = Point(0, 0).buffer(1.4 * apart)
+        details = [(BLACK, Point(side * 0.5 * apart, -0.12 * height).buffer(0.13 * apart)) for side in (-1, 1)]
+        details.append((BLACK, Point(0, 0.2 * height).buffer(0.14 * apart)))
+        cheeks = [Point(side * 0.75 * apart, 0.3 * apart).buffer(0.3 * apart) for side in (-1, 1)]
+        for fur, wanted, advice in (("#a08060", "poor", grade.PET_HAS_PATCHES), ("#201810", "fair", grade.FUR_HAS_PATCHES)):
+            # the same black cheeks are wrong for a brown dog and right for a black one
+            picture = picture_of([(FUR, head), *((fur, cheek) for cheek in cheeks), *details], "photo", ground="#507040")
+            face = face_at(0, 0, height, picture, score=0.6)
+            with patch.object(grade.face_finder, "find", lambda *_args: [face]):
+                self.assert_grade(wanted, advice, self.judge(picture, [(FUR, head), *((BLACK, cheek) for cheek in cheeks), *details]))
+
     def test_pet_without_eyes(self) -> None:
-        self.assert_grade("fair", grade.PET_LOOKS_AWAY, self.judge_pet(eyes=False, style="sketch"))
+        self.assert_grade("poor", grade.PET_LOOKS_AWAY, self.judge_pet(eyes=False, style="sketch"))
         self.assert_grade("poor", grade.FILLED_THING, self.judge_pet(eyes=False))
 
     def test_second_pet_without_eyes(self) -> None:
@@ -248,7 +310,7 @@ class PhotoGradeTest(GradeTest):
         picture = picture_of([*heads, *details[0], *details[1]], "photo", ground="#507040")
         faces = [face_at(*place, 32, picture, score=0.7) for place in places]
         with patch.object(grade.face_finder, "find", lambda *_args: faces):
-            for drawn, wanted, advice in ((details, "good", ""), (details[:1], "fair", grade.MORE_ANIMALS), ([], "fair", grade.PET_LOOKS_AWAY)):
+            for drawn, wanted, advice in ((details, "good", ""), (details[:1], "fair", grade.MORE_ANIMALS), ([], "poor", grade.PET_LOOKS_AWAY)):
                 shapes = [*lines_of(heads, BLACK), *(part for parts in drawn for part in parts)]
                 self.assert_grade(wanted, advice, self.judge(picture, shapes, style="sketch"))
 

@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 
-from stitchwell import app, library
+from stitchwell import app, library, native, self_test
 from stitchwell.app import App, OnlyOne, Server
 from stitchwell.model import Project
 
@@ -129,6 +129,11 @@ def test_the_page_knows_every_command_of_the_menus() -> None:
     known = set(re.findall(r"^  '?([\w-]+)'?: ", commands[:commands.index("\n};")], re.MULTILINE))
     names = {command[1] for _title, menu in app.MENUS for command in menu if command[1]}
     assert names and not names - known
+
+
+def test_everybody_looks_for_save() -> None:
+    commands = [(name, command, key) for _title, menu in app.MENUS for name, command, key, _shift, _selector in menu]
+    assert ("Save", "save", "s") in commands
 
 
 def test_shortcuts_are_unique() -> None:
@@ -381,3 +386,98 @@ def test_an_app_which_hangs_can_say_where(tmp_path: Path) -> None:
         process.terminate()
         output = process.communicate(timeout=10)[1]
     assert "most recent call first" in output and "in serve" in output
+
+
+# ---- what only a Mac has ----
+
+def test_the_app_works_without_what_macos_does_in_another_way(make_app: Callable[[Optional[str]], App], monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture) -> None:
+    started = make_app("start")
+    monkeypatch.setattr(app, "MAC", True)
+    # The import fails here like it would on a Mac where something is missing
+    monkeypatch.setitem(sys.modules, "stitchwell.cocoa", None)
+    assert [menu.title for menu in started._menus()] == [title for title, _commands in app.MENUS]
+    started.show()
+    started._begin()
+    assert started._ready.is_set()
+    started.window.create_file_dialog = lambda *_args, **_options: ("/tmp/Emma.pes",)
+    assert started._choose_files() == ["/tmp/Emma.pes"]
+    started.finish()
+    assert not started.only_one.contact.exists()
+    assert "Only without complete_menus" in caplog.text
+
+
+class Nothing:
+    """Something of macOS which isn't there"""
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(name)
+
+
+@pytest.fixture
+def cocoa(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """cocoa.py on a Mac which has nothing of what it asks for"""
+    class Delegate:
+        pass
+
+    calls: List[Tuple[Any, ...]] = []
+    view = type("BrowserView", (), {"AppDelegate": Delegate, "BrowserDelegate": Delegate})
+    for name, module in {
+            "AppKit": Nothing(), "Foundation": Nothing(), "UniformTypeIdentifiers": Nothing(), "objc": Nothing(), "PyObjCTools": SimpleNamespace(
+                AppHelper=SimpleNamespace(callAfter=lambda function, *arguments: calls.append((function, *arguments)))),
+            "webview.platforms.cocoa": SimpleNamespace(BrowserView=view, menu_handler=Nothing())}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    import webview.platforms
+    monkeypatch.setattr(webview.platforms, "cocoa", sys.modules["webview.platforms.cocoa"], raising=False)
+    monkeypatch.delitem(sys.modules, "stitchwell.cocoa", raising=False)
+    import stitchwell
+    from stitchwell import cocoa as module_
+    monkeypatch.setattr(module_, "calls", calls, raising=False)
+    yield module_
+    del stitchwell.cocoa
+    sys.modules.pop("stitchwell.cocoa", None)
+
+
+def test_nothing_which_macos_calls_ends_with_an_error(cocoa: Any, make_app: Callable[[Optional[str]], App]) -> None:
+    """It would end the app"""
+    started = make_app("start")
+    started.window.native = Nothing()
+    started.window.events.before_show = started.window
+    cocoa.prepare(started)
+    view = cocoa.BrowserView
+    page = view.BrowserDelegate()
+    answers: List[Any] = []
+    page.webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler_(None, Nothing(), None, answers.append)
+    # WebKit has to get an answer
+    assert answers == [None]
+    page._webView_printFrame_(Nothing(), None)
+    page.webViewWebContentProcessDidTerminate_(Nothing())
+    view.print_webview(Nothing())
+    view.AppDelegate().application_openURLs_(None, [Nothing()])
+    view._process_menu_items(None, started._menus()[0].items, SimpleNamespace(title=lambda: "Window"))
+    cocoa.send_to_text("undo:")
+    cocoa.show(started.window)
+    for function, *arguments in cocoa.calls:
+        function(*arguments)
+
+
+def test_quitting_does_not_depend_on_the_reason(cocoa: Any, make_app: Callable[[Optional[str]], App]) -> None:
+    """macOS waits for an answer, and until then nothing else can be done in the app"""
+    started = make_app("start")
+    started.window.events.before_show = started.window
+    cocoa.prepare(started)
+    application = SimpleNamespace(replyToApplicationShouldTerminate_="reply")
+    assert cocoa.BrowserView.AppDelegate().applicationShouldTerminate_(application) == cocoa.TERMINATE_LATER
+    wait_until(lambda: cocoa.calls)
+    assert cocoa.calls == [("reply", True)]
+
+
+def test_the_self_test_does_not_ask_for_more_than_the_app_needs(cocoa: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(native, "drives", lambda: [])
+    test = self_test._Test(tmp_path)
+    assert "NOTHING of cocoa.py works, 0 USB sticks, subject of the photo not found" in test.mac()
+    words = "NOTHING of cocoa.py works"
+    assert words in (Path(app.__file__).parent / "mac/check_on_mac.sh").read_text()
+    # Without a window there is no app
+    monkeypatch.setitem(sys.modules, "webview.platforms.cocoa", None)
+    with pytest.raises(ImportError):
+        test.mac()

@@ -342,6 +342,7 @@ check_self_test() {
     else
         result PROBLEM "The self-test failed: $(tail -n 1 "$WORK/self-test.txt")"
     fi
+    ! grep -q 'NOTHING of cocoa.py works' "$WORK/self-test.txt" || result PROBLEM "The app starts only without its shortcuts and without files from the Finder"
 }
 
 # The place of the disk image, or nothing
@@ -366,10 +367,11 @@ make_stick() {
 
 check_stick() {
     local path hidden
-    make_stick || { result PROBLEM "hdiutil can't make a disk image"; return; }
+    # That would be about this Mac, not about the app
+    make_stick || { result note "Saving on a USB stick was NOT tried: macOS did not make a disk image. Please try a real stick"; return; }
     path="$(attach_stick)"
     cat "$WORK/attached.txt"
-    [ -n "$path" ] || { result PROBLEM "The disk image was not opened"; return; }
+    [ -n "$path" ] || { result note "Saving on a USB stick was NOT tried: macOS did not open the disk image. Please try a real stick"; return; }
 
     show diskutil list external physical
     show diskutil list external
@@ -412,9 +414,14 @@ check_photo() {
 
 check_window() {
     # If it doesn't close by itself, it is stopped after a while
-    if in_app window "$PICTURES"; then result ok "The window has closed"; else result PROBLEM "The app ended with an error"; fi
+    if ! in_app window "$PICTURES"; then
+        result PROBLEM "The app ended with an error"
     # It is the last thing before the end
-    grep -qi '^RESULT .*with a full disk' "$WORK/window.txt" || result PROBLEM "The app ended before it was asked to"
+    elif grep -qi '^RESULT .*with a full disk' "$WORK/window.txt"; then
+        result ok "The window has closed"
+    else
+        result PROBLEM "The app ended before it was asked to"
+    fi
 }
 
 # After Cmd+Q the app may need some seconds to save
@@ -603,10 +610,12 @@ main() {
     summary
     printf '\n'
     by_hand
-    if [ "$count" -eq 0 ]; then
-        printf 'DONE: Stitchwell works on this Mac, no problems were found.\n'
-    else
+    if [ "$count" -ne 0 ]; then
         printf 'DONE: Problems were found (%s), see the list above.\n' "$count"
+    elif grep -q 'NOT tried' "$WORK/results.txt"; then
+        printf 'DONE: No problems were found, but not everything was tried, see the list above.\n'
+    else
+        printf 'DONE: Stitchwell works on this Mac, no problems were found.\n'
     fi
     printf 'What to do next: send this report and the pictures next to it to the person who makes Stitchwell.\n   %s\n\n' \
         "$target/stitchwell-report.txt"

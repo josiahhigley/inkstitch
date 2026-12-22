@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .color import difference
+from .color import difference, norm
 from .masks import NOTHING, distance_inside, distance_to, fill_from_neighbours, grow, opened, parts_of
 from .picture import Picture
 
@@ -40,7 +40,18 @@ def find_colors(picture: Picture, visible: np.ndarray, count: int, fixed: Option
         colors = np.vstack([colors, fixed])
     labels = _assign(picture, visible, sure, colors, edges)
     labels = remove_stripes(labels, colors, picture.pixels(0.35))
-    return colors, labels
+    return colors, _with_calm_borders(picture, labels, len(colors), edges) if picture.soft else labels
+
+
+def _with_calm_borders(picture: Picture, labels: np.ndarray, count: int, edges: "Edges") -> np.ndarray:
+    """Where a color fades into another one, there is no edge to follow, and every little shadow would make the border ragged."""
+    result = labels.copy()
+    for box, part, _area in parts_of((labels != NOTHING) & ~grow(edges.busy, picture.pixels(0.4))):
+        here = [index for index in range(count) if (part & (labels[box] == index)).any()]
+        if len(here) > 1:
+            votes = [cv2.GaussianBlur((part & (labels[box] == index)).astype(np.float32), (0, 0), picture.pixels(1.8)) for index in here]
+            result[box][part] = np.array(here)[np.argmax(votes, axis=0)][part]
+    return result
 
 
 def _like_background(picture: Picture, color: np.ndarray, same: float) -> np.ndarray:
@@ -109,6 +120,8 @@ def _darkest_alike(colors: np.ndarray) -> np.ndarray:
 class Edges:
     # Pixels which only have their color because they are between two other colors
     any: np.ndarray
+    # Pixels which are different from the ones next to them
+    busy: np.ndarray
     # direction across the edge
     x: np.ndarray
     y: np.ndarray
@@ -119,19 +132,19 @@ class Edges:
 def _find_edges(picture: Picture) -> Edges:
     lab = picture.lab
     window = np.ones((3, 3), dtype=np.uint8)
-    busy = np.linalg.norm(cv2.dilate(lab, window) - cv2.erode(lab, window), axis=2) > 5
+    busy = norm(cv2.dilate(lab, window) - cv2.erode(lab, window)) > 5
     smooth = cv2.GaussianBlur(lab, (0, 0), 1.0)
     dx, dy = cv2.Sobel(smooth, cv2.CV_32F, 1, 0), cv2.Sobel(smooth, cv2.CV_32F, 0, 1)
     strongest = np.argmax(dx ** 2 + dy ** 2, axis=2)[..., None]
     dx, dy = np.take_along_axis(dx, strongest, 2)[..., 0], np.take_along_axis(dy, strongest, 2)[..., 0]
     length = np.maximum(np.hypot(dx, dy), 1e-3)
-    edges = Edges(busy, dx / length, dy / length, [])
+    edges = Edges(busy, busy, dx / length, dy / length, [])
     for radius in (2.5, 5.0, 8.0, 12.0):
         first, second = (cv2.remap(lab, *_beside(edges, side * radius), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) for side in (-1, 1))
         span = second - first
-        size = np.maximum(np.linalg.norm(span, axis=2), 1e-3)
+        size = np.maximum(norm(span), 1e-3)
         along = ((lab - first) * span).sum(axis=2) / size ** 2
-        off = np.linalg.norm(lab - first - along[..., None] * span, axis=2) / size
+        off = norm(lab - first - along[..., None] * span) / size
         between = (size > 12) & (along > 0.1) & (along < 0.9) & (off < 0.25)
         if radius < 10:
             edges.any = edges.any | between
@@ -179,7 +192,7 @@ def _is_mixture(color: np.ndarray, others: np.ndarray, tolerance: float) -> bool
 
 
 def _closest(lab: np.ndarray, colors: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    distances = np.stack([np.linalg.norm(lab - color, axis=2) for color in colors.astype(np.float32)])
+    distances = np.stack([norm(lab - color) for color in colors.astype(np.float32)])
     return distances.argmin(axis=0).astype(np.int16), distances
 
 

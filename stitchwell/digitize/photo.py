@@ -15,11 +15,11 @@ from ..artwork import Artwork
 from ..fabrics import Fabric
 from ..model import PictureSettings
 from . import areas, chains, features, flow, strokes, subject
-from .color import difference, to_hex
+from .color import difference, norm, to_hex
 from .faces import Face, hair_of, important, maybe_animals, skin_color
 from .flat import merge_colors
 from .masks import NOTHING, closed, components, distance_inside, fill_from_neighbours, grow, opened, parts_of
-from .picture import Picture, read_picture
+from .picture import HIGHEST, Picture, read_picture
 from .shapes import Maker
 
 # Everything smaller than some of these pixels is lost in thread anyway
@@ -48,6 +48,8 @@ CONNECT = 0.3
 NARROW = 0.9
 # a thread which is darker than this can draw eyes and mouths
 INK = 34.0
+# Lab.  Eyes which are more red than this look evil.  A thread with less than this share of the subject has no other use.
+REDDEST, RARE = 11.0, 0.04
 # Lab
 WHITE = np.array([96.0, 0.0, 1.0])
 # mm², of an eye or a mouth
@@ -119,11 +121,11 @@ def _enlarged(picture: Picture, path: str, found: subject.Subject) -> subject.Su
     across, down = picture.region[2] - x, picture.region[3] - y
     top, bottom = max((rows[0] - margin) / height, 0, -y / down), min((rows[-1] + 1 + margin) / height, 1, (1 - y) / down)
     left, right = max((columns[0] - margin) / width, 0, -x / across), min((columns[-1] + 1 + margin) / width, 1, (1 - x) / across)
-    factor = width / (columns[-1] + 1 - columns[0])
+    factor = min(width / (columns[-1] + 1 - columns[0]), picture.pixels(HIGHEST) / (rows[-1] + 1 - rows[0]))
     if factor < 1.02 and bottom - top > 0.98:
         return found
     closer = read_picture(path, picture.width_mm * (right - left) * factor,
-                          [x + left * across, y + top * down, x + right * across, y + bottom * down])
+                          [x + left * across, y + top * down, x + right * across, y + bottom * down], picture)
     for name in ("rgb", "lab", "opaque", "pixels_per_mm", "width_mm", "height_mm", "original_size", "region"):
         setattr(picture, name, getattr(closer, name))
     part = np.s_[round(top * height):round(bottom * height), round(left * width):round(right * width)]
@@ -185,7 +187,7 @@ def people_of(picture: Picture, seen: Study, found: List[Face]) -> People:
             result.head = small.oval(size, 2.0, 1.9, 0.9) & seen.seen & ~inside
         # a bald head, ears and the neck
         near = small.oval(size, 1.5, 1.45, 2.0) & seen.seen & ~where
-        skinny = inside | near & (np.linalg.norm((seen.calm - looks) * (0.4, 1.0, 1.0), axis=2) < 13)
+        skinny = inside | near & (norm((seen.calm - looks) * (0.4, 1.0, 1.0)) < 13)
         inside = _touching(skinny, inside)
         # the same thread for everybody who has nearly the same skin
         alike = [tone for tone in result.skins if float(difference(tone.color, skin)) < OTHER_SKIN]
@@ -413,6 +415,10 @@ def find_colors(picture: Picture, seen: Study, visible: np.ndarray, count: int, 
     if eyes and threads[:, 0].min() > INK:
         # few places of a pale animal are really dark, and their average isn't
         threads[darkest] = colors[darkest]
+    ink = int(np.argmin(threads[:, 0]))
+    if eyes and (small == ink).mean() < RARE * (small != NOTHING).mean():
+        # it is only for eyes and mouths, but took its color from the shadows of something red
+        threads[ink, 1:] *= min(REDDEST / max(threads[ink, 1], REDDEST), 1.0)
     return threads, labels
 
 
@@ -463,7 +469,7 @@ def _tones_of_people(people: People, calm: np.ndarray, ppm: float, count: int) -
     if people.hair is not None and len(result) < count:
         looks = np.median(calm[people.hair.where], axis=0)
         # it is still hair where the light is reflected and where it is in the shade
-        alike = people.head & (np.linalg.norm((calm - looks)[..., 1:], axis=2) < 16) & (calm[..., 0] < looks[0] + 32)
+        alike = people.head & (norm((calm - looks)[..., 1:]) < 16) & (calm[..., 0] < looks[0] + 32)
         where = _touching(closed(opened(people.hair.where | alike, ppm), 2 * ppm), people.hair.where)
         result.append(Tone(people.hair.color, looks, where & ~np.any([tone.where for tone in result], axis=0) if result else where))
     return result

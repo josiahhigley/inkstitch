@@ -79,7 +79,8 @@ def drives() -> List[Drive]:
     """USB sticks which are plugged in, no hard disks and no network drives."""
     try:
         volumes = list(_mac_volumes() if MAC else _linux_volumes())
-    except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+    except Exception:
+        # Whatever a new version of the system answers: designs can always be saved on the computer
         logger.exception("Can't list the USB sticks")
         return []
     return [_check(volume) for volume in volumes if _is_stick(volume)]
@@ -176,11 +177,14 @@ def _mac_volumes() -> Iterator[Volume]:
     for device in mac_partitions(_diskutil("list", *([] if image else ["external", "physical"]))):
         try:
             info = _diskutil("info", device)
-        except (plistlib.InvalidFileException, ValueError, subprocess.SubprocessError):
-            # It has just been unplugged
+            if info.get("Error") or image not in (None, info.get("MountPoint")):
+                continue
+            volume = mac_volume(info)
+        except Exception as error:
+            # It has just been unplugged, or it is something strange.  The others still work.
+            logger.warning("Can't look at %s: %r", device, error)
             continue
-        if not info.get("Error") and image in (None, info.get("MountPoint")):
-            yield mac_volume(info)
+        yield volume
 
 
 def mac_partitions(listing: Dict[str, Any]) -> List[str]:
@@ -284,7 +288,8 @@ def share(path: str) -> bool:
     if not MAC or not os.path.isfile(path):
         return False
     try:
-        return on_main_thread(lambda: _show_share_menu(path)) or False
+        # None: some versions of macOS only go on when the menu is closed, so it is open now
+        return on_main_thread(lambda: _show_share_menu(path), timeout=2) is not False
     except Exception:
         logger.exception("Can't share %s", path)
         return False

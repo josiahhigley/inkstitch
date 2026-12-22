@@ -6,12 +6,14 @@
 // The way through the app: opening files, projects, setting up a picture, going back
 
 import {api} from './api.js';
+import {isReadable, NOT_READABLE} from './drop.js';
 import {fileOf, motifOf, rememberFiles} from './pictures.js';
+import {bestArea, factorFor, freeAreas, overlap, placeIn, placesFor, split} from './place.js';
 import {copyName, Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
 import {app, said, say, setSetting} from './state.js';
 import {StylePictures} from './styles.js';
-import {ask, closeDialog, closePopover, dismissProblems, toast} from './ui.js';
-import {clamp, copy, newId, plural, round} from './util.js';
+import {ask, closeDialog, closePopover, dismissProblems, openMessages, toast} from './ui.js';
+import {copy, newId, plural, round} from './util.js';
 
 // ------------------------------------------------------------------------------------------------------- projects
 
@@ -56,8 +58,7 @@ export async function openProject(id) {
     if (app.screen !== 'start') goHome();
     else loadProjects();
   }
-  app.opening = null;
-  app.update();
+  opened();
 }
 
 export function startProject(name = 'Untitled') {
@@ -153,10 +154,25 @@ export async function renameProject(entry, name) {
 
 // ---------------------------------------------------------------------------------------------------------- files
 
+// What was dropped while something else is still being opened
+let waiting = null;
+
+function opened() {
+  app.opening = null;
+  app.update();
+  const next = waiting;
+  waiting = null;
+  if (next) openFiles(...next);
+}
+
 // at: where they have been dropped, in mm
 export async function openFiles(files, at = null) {
   files = [...files];
-  if (!files.length || app.opening) return;
+  if (!files.length) return;
+  if (app.opening) {
+    waiting = waiting ? [[...waiting[0], ...files]] : [files, at];
+    return;
+  }
   const unfinished = app.setup ? 'Finish this picture first, then add the next one.' : app.dialog?.stays ? 'Finish the name first, then add the file.' : '';
   if (unfinished) {
     toast(unfinished);
@@ -167,15 +183,26 @@ export async function openFiles(files, at = null) {
   dismissProblems();
   app.update();
   try {
-    const result = await api.upload(files);
-    for (const {name, error} of result.errors || []) toast(`${name}: ${error}`, {kind: 'problem', seconds: 10});
+    const readable = await Promise.all(files.map(isReadable));
+    const errors = files.filter((_, index) => !readable[index]).map(({name}) => ({name, error: NOT_READABLE}));
+    const good = files.filter((_, index) => readable[index]);
+    const result = good.length ? await api.upload(good) : {files: []};
+    errors.push(...(result.errors || []));
     for (const {note} of result.files) if (note) toast(said(note), {seconds: 10});
     useFiles(result.files, at);
+    showErrors(errors, files.length);
   } catch (error) {
     toast(error.message, {kind: 'problem', seconds: 10});
   }
-  app.opening = null;
-  app.update();
+  opened();
+}
+
+// Many short messages would hide each other and the hoop
+function showErrors(errors, count) {
+  if (errors.length < 3) for (const {name, error} of errors) toast(`${name}: ${error}`, {kind: 'problem', seconds: 10});
+  // somebody is asked something about the good ones
+  else if (app.dialog) toast(`These files can’t be used: ${errors.map(({name}) => name).join(', ')}`, {kind: 'problem', seconds: 15});
+  else openMessages(errors.length === count ? 'These files can’t be used' : `${errors.length} of ${count} files can’t be used`, errors.map(({name, error}) => [name, error]));
 }
 
 // Files the server knows already.  The Mac app calls this for files which were opened in the Finder.
@@ -197,10 +224,26 @@ function addDesigns(files, at) {
     app.editor.scene.hints.set(item.id, {width: file.width, height: file.height});
     return item;
   });
-  if (at && items.length === 1) [items[0].x, items[0].y] = at;
-  else if (items.length > 1) arrange(items, files, hoop);
+  if (items.length > 1) arrange(items, files, hoop);
+  else if (at) [items[0].x, items[0].y] = at;
+  moveBeside(items, app.editor);
   app.editor.addItems(items, items.length > 1 ? 'Add designs' : `Add “${items[0].name}”`);
   if (app.screen !== 'hoop') showHoop();
+}
+
+// What can be seen in the hoop, without some items
+const others = (editor, ids = []) => editor.project.items.filter((item) => !item.hidden && !ids.includes(item.id));
+
+// To the next place where the hoop is empty, if there is enough room for them
+function moveBeside(items, editor) {
+  const there = others(editor);
+  const around = editor.scene.around(items);
+  if (!there.some((other) => overlap(around, editor.scene.around([other])))) return;
+  const places = freeAreas(editor.project.hoop, editor.scene.around(there)).filter((room) => factorFor(around, room) === 1).map((room) => placeIn(room, around, around.center));
+  if (!places.length) return;
+  const away = (place) => Math.hypot(place.x - around.center[0], place.y - around.center[1]);
+  const {x, y} = places.reduce((best, next) => (away(next) < away(best) ? next : best));
+  for (const item of items) [item.x, item.y] = [round(item.x + x - around.center[0], 1), round(item.y + y - around.center[1], 1)];
 }
 
 // Side by side in rows, so that nothing is hidden below something else
@@ -260,34 +303,123 @@ function closeSetup(options) {
 }
 
 // About 4 inches wide, and not higher than what looks good in the hoop
-const roomFor = ({width, height}, hoop) => round(Math.min(100, hoop.width * 0.85, hoop.height * 0.8 * width / height), 1);
+const BEST_WIDTH = 100;
+const comfortable = ({width, height}) => ({width: Math.min(BEST_WIDTH, width * 0.85), height: height * 0.8});
+const widthIn = ({width, height}, room) => round(Math.min(room.width, room.height * width / height), 1);
+// Pictures get asked about if there is only room for something smaller than about 2 inches
+const ENOUGH = 50;
+const NO_SIZE = {width: 0, height: 0};
+const NO_LIMIT = {width: Infinity, height: Infinity};
 
-// Something which was dropped near the edge must not stick out of the hoop
-function inside({x, y}, {width, height}, hoop) {
-  const [across, down] = [hoop.width - width, hoop.height - height].map((room) => Math.max(0, room / 2 - 1));
-  return {x: round(clamp(x, -across, across), 1), y: round(clamp(y, -down, down), 1)};
+const newPictureSettings = (file) => ({style: file.kind === 'photo' ? 'sketch' : 'filled'});
+const middleOf = ({left, right, top, bottom}) => [(left + right) / 2, (top + bottom) / 2];
+const longest = ({width, height}, room) => Math.max(width, height) * factorFor({width, height}, room);
+
+// The size of a new picture in an empty hoop
+function firstSize(file, hoop) {
+  const motif = motifOf(file, newPictureSettings(file));
+  const width = widthIn(motif, comfortable(hoop));
+  return {width, height: width * motif.height / motif.width};
 }
 
-// New pictures are in the project and saved before their settings are chosen, so none is lost when the app is closed
 function setUpPictures(files, at) {
-  const isFirst = !app.editor;
-  if (isFirst) startProject();
-  const {editor} = app;
-  const items = files.map((file) => {
-    const settings = {style: file.kind === 'photo' ? 'sketch' : 'filled'};
-    return newItem('picture', {name: file.name, file: file.id, settings, width: roomFor(motifOf(file, settings), editor.project.hoop)});
-  });
-  if (at) {
-    const [{width}, size] = [items[0], motifOf(files[0], items[0].settings)];
-    Object.assign(items[0], inside({x: at[0], y: at[1]}, {width, height: width * size.height / size.width}, editor.project.hoop));
+  if (!app.editor) {
+    startProject();
+    addPictures(files, {at, isFirst: true});
+    return;
   }
-  editor.addItems(items, items.length > 1 ? 'Add pictures' : `Add “${itemName(items[0])}”`, {when: 'no'});
+  const {editor} = app;
+  const there = others(editor);
+  const sizes = files.map((file) => firstSize(file, editor.project.hoop));
+  if (!there.length || placesBeside(editor, sizes)?.smallest >= ENOUGH) {
+    addPictures(files, {at});
+    return;
+  }
+  const together = placesTogether(editor, sizes);
+  const thing = files.length === 1 ? 'it' : 'them';
+  ask({
+    title: `Stitch ${thing} together with ${there.length === 1 ? `“${itemName(there[0])}”` : 'what is in the hoop'}?`,
+    text: together ? 'There is not enough room left in this hoop. Everything fits if it gets smaller, or you start a new project.' :
+      `There is not enough room left in this hoop. If you add ${thing} anyway, one thing lies on top of the other until you move it.`,
+    confirm: together ? 'Make everything fit' : 'Add anyway', other: {label: 'New project', action: () => inNewProject(files)},
+    action: () => addPictures(files, together ? {places: together.slice(1), prepare: makeRoom(editor, together[0])} : {}),
+  });
+}
+
+// The free area where the smallest one gets largest.  at: where they were dropped, that side is taken if there is enough room
+function placesBeside(editor, sizes, at = null) {
+  const areas = freeAreas(editor.project.hoop, editor.scene.around(others(editor)));
+  const all = areas.map((room) => ({room, places: placesFor(sizes, room)})).filter(({places}) => places)
+    .map(({room, places}) => ({room, places, smallest: Math.min(...sizes.map((size, index) => longest(size, places[index])))}));
+  const away = ({x, y}) => Math.hypot(x - at[0], y - at[1]);
+  const near = at && all.filter(({smallest}) => smallest >= ENOUGH).sort((one, two) => away(placeIn(one.room, NO_SIZE, at)) - away(placeIn(two.room, NO_SIZE, at)))[0];
+  return near || all.reduce((best, next) => (!best || next.smallest > best.smallest + 0.001 ? next : best), null);
+}
+
+// The first place is for everything which is in the hoop already.  null if a design would get too small for its stitches
+function placesTogether(editor, sizes) {
+  const there = others(editor);
+  const around = editor.scene.around(there);
+  const largest = Math.max(...there.map((item) => longest(editor.scene.size([item]), NO_LIMIT)));
+  const [room] = freeAreas(editor.project.hoop, null);
+  let best = null;
+  for (const [first, second] of split(room, there.length / (there.length + sizes.length))) {
+    const places = placesFor(sizes, second);
+    const factor = factorFor(around, first);
+    const smallest = places && Math.min(largest * factor, ...sizes.map((size, index) => longest(size, places[index])));
+    if (places && factor >= app.stage.resizeLimits(there).low && (!best || smallest > best.smallest)) best = {places: [first, ...places], smallest};
+  }
+  return best?.places;
+}
+
+// Moves everything there is to this place
+function makeRoom(editor, place) {
+  const ids = others(editor).map(({id}) => id);
+  const around = editor.scene.around(others(editor));
+  const [[x, y], [left, top]] = [around.center, middleOf(place)];
+  return (project) => {
+    for (const item of project.items.filter(({id}) => ids.includes(id))) {
+      editor.scale(item, factorFor(around, place), x, y);
+      item.x = round(item.x + left - x);
+      item.y = round(item.y + top - y);
+    }
+  };
+}
+
+async function inNewProject(files) {
+  const {editor} = app;
+  if (!await editor.flush()) {
+    toast(editor.saveProblem, {kind: 'problem'});
+    return;
+  }
+  if (app.editor !== editor || app.setup) return;
+  startProject();
+  addPictures(files, {isFirst: true});
+}
+
+// New pictures are in the project and saved before their settings are chosen, so none is lost when the app is closed.
+// isFirst: the project was only started for these pictures.  prepare: changes the project before
+function addPictures(files, {at = null, isFirst = false, places = null, prepare = null}) {
+  const {editor} = app;
+  const {hoop} = editor.project;
+  const sizes = files.map((file) => firstSize(file, hoop));
+  if (files.length > 1 || others(editor).length) places ??= placesBeside(editor, sizes, at)?.places;
+  const items = files.map((file, index) => {
+    const place = places?.[index];
+    const factor = place ? factorFor(sizes[index], place) : 1;
+    const size = {width: round(sizes[index].width * factor, 1), height: sizes[index].height * factor};
+    const point = files.length === 1 && at ? at : place ? middleOf(place) : [0, 0];
+    const item = newItem('picture', {name: file.name, file: file.id, settings: newPictureSettings(file), width: size.width, ...placeIn(place || freeAreas(hoop, null)[0], size, point)});
+    editor.scene.hints.set(item.id, size);
+    editor.rooms.set(item.id, place ? {width: Math.min(BEST_WIDTH, place.width), height: place.height} : comfortable(hoop));
+    return item;
+  });
+  editor.addItems(items, items.length > 1 ? 'Add pictures' : `Add “${itemName(items[0])}”`, {when: 'no', prepare});
   setUpNew(items.map((item) => item.id), isFirst);
 }
 
-// isFirst: the project was only started for these pictures
 function setUpNew([id, ...queue], isFirst) {
-  setUp(app.editor.item(id), {isNew: true, isFirst, queue});
+  setUp(app.editor.item(id), {isNew: true, isFirst, queue, room: app.editor.rooms.get(id)});
 }
 
 // Nobody knows how much of a photo is left when its background is removed, so only the first stitches tell whether there is room for them
@@ -297,13 +429,59 @@ function fitNewPicture() {
   setup.fitted = true;
   const [item] = setup.session.project.items;
   const size = setup.session.preview.items[item.id];
-  const width = size?.height && round(item.width * roomFor(size, setup.session.project.hoop) / size.width, 1);
+  const width = size?.height && round(item.width * widthIn(size, setup.room) / size.width, 1);
   if (width && width < 0.95 * item.width) changePicture((picture) => { picture.width = width; });
 }
 
-export function adjustPicture(item) {
-  setUp(item, {isNew: false});
+// The part which is used gets as much room as the whole picture had, so what is in it gets larger
+export function cropPicture(crop) {
+  const {setup} = app;
+  setup.fitted = false;
+  changePicture((picture, settings) => {
+    picture.settings = {...settings, crop};
+    picture.width = widthIn(motifOf(fileOf(picture.file) || {width: 1, height: 1}, picture.settings), setup.room);
+  });
 }
+
+// In its final size it may have no room any more where it is
+function settle(editor, id) {
+  const item = editor.item(id);
+  const {hoop} = editor.project;
+  const box = editor.scene.around([item]);
+  const rest = others(editor, [id]);
+  const isFree = !rest.some((other) => overlap(box, editor.scene.around([other])));
+  const beside = !isFree && bestArea(freeAreas(hoop, editor.scene.around(rest)), box);
+  const room = beside && factorFor(box, beside) === 1 ? beside : freeAreas(hoop, null)[0];
+  const {x, y} = placeIn(room, box, box.center);
+  return {x: round(item.x + x - box.center[0], 1), y: round(item.y + y - box.center[1], 1)};
+}
+
+// To where nothing else is, for something which lies on top of other things
+export function placeFreely(item) {
+  const {editor} = app;
+  const box = editor.scene.around([item]);
+  const room = bestArea(freeAreas(editor.project.hoop, editor.scene.around(others(editor, [item.id]))), box);
+  const factor = room ? factorFor(box, room) : 0;
+  if (factor < Math.max(0.5, app.stage.resizeLimits([item]).low)) {
+    toast('There is not enough room beside it. Make something smaller first, or use a new project.');
+    return;
+  }
+  const [from, {x, y}] = [box.center, placeIn(room, {width: box.width * factor, height: box.height * factor}, box.center)];
+  editor.edit('Move to a free place', [item], (target) => {
+    if (factor < 1) editor.scale(target, factor, ...from);
+    target.x = round(target.x + x - from[0]);
+    target.y = round(target.y + y - from[1]);
+  });
+}
+
+export function adjustPicture(item) {
+  const {width, height} = motifOf(fileOf(item.file) || {width: 1, height: 1}, pictureSettings(item));
+  setUp(item, {isNew: false, before: item, room: {width: item.width, height: item.width * height / width}});
+}
+
+// Whether the picture is different from the one in the hoop
+export const isAdjusted = ({before, session: {project: {items: [item]}}}) => Boolean(before) && (
+  item.width !== before.width || JSON.stringify(pictureSettings(item)) !== JSON.stringify(pictureSettings(before)));
 
 export function changePicture(change, options = {}) {
   const {session, isNew, id} = app.setup;
@@ -314,8 +492,19 @@ export function changePicture(change, options = {}) {
   if (isNew) app.editor.keep(id, {settings: picture.settings, width: picture.width});
 }
 
+// Pictures she only tried out: she has not deleted anything, so they are not shown as deleted projects
+const MOST_NOT_USED = 500;
+export const isNotUsed = ({id}) => Boolean(app.settings.not_used?.includes(id));
+
+async function useAgain(id) {
+  setSetting('not_used', app.settings.not_used.filter((other) => other !== id));
+  await restoreProject({id});
+  await openProject(id);
+}
+
 export async function cancelSetup() {
   const {editor, setup} = app;
+  if (!setup) return;
   const {id, isNew, isFirst, queue} = setup;
   if (isNew && isFirst && editor.project.items.length === 1) {
     if (setup.leaving) return;
@@ -323,8 +512,11 @@ export async function cancelSetup() {
     // The project was only made for this picture.  It goes to the trash with it, because she may have pressed the wrong button.
     editor.close({giveUp: true});
     await editor.saving;
-    await api.deleteProject(editor.project.id).catch(() => {});
+    const {id: project, name} = editor.project;
+    setSetting('not_used', [...(app.settings.not_used || []), project].slice(-MOST_NOT_USED));
+    await api.deleteProject(project).catch(() => {});
     showStart();
+    toast(`“${name}” was not kept`, {seconds: 10, action: {label: 'Undo', run: () => useAgain(project)}});
     return;
   }
   closeSetup();
@@ -340,6 +532,7 @@ function showHoopAgain() {
 
 export function finishSetup() {
   const {editor, setup} = app;
+  if (!setup) return;
   const {session, id, isNew, isFirst, queue} = setup;
   const [picture] = session.project.items;
   const known = session.scene.known.get(id);
@@ -354,8 +547,7 @@ export function finishSetup() {
   const {settings, width} = picture;
   if (isNew) {
     editor.keep(id, {settings, width});
-    const item = editor.item(id);
-    if (item.x || item.y) editor.keep(id, inside(item, editor.scene.size([item]), editor.project.hoop));
+    if (others(editor, [id]).length || editor.item(id).x || editor.item(id).y) editor.keep(id, settle(editor, id));
   } else editor.edit('Adjust picture', [picture], (item) => Object.assign(item, {settings, width}));
   if (queue.length) setUpNew(queue, isFirst);
   else {

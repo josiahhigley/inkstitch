@@ -240,12 +240,39 @@ export class Scene {
     return items[0].rotation % 180 === 90 ? {width: height, height: width} : {width, height};
   }
 
+  // The upright rectangle around the stitches of an item.  The corners of its box stick out of it when it is turned.
+  extent(item) {
+    const known = this.known.get(item.id);
+    if (!known || (item.rotation || 0) % 90 === 0) {
+      const [xs, ys] = [0, 1].map((axis) => this.box(item).corners.map((corner) => corner[axis]));
+      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    }
+    const {x, y, rotation, mirrored} = item;
+    const key = [rotation, mirrored, sizeOf(item, known.info)].join();
+    known.extents ??= new Map();
+    if (!known.extents.has(key)) {
+      const matrix = this.matrix({...item, x: 0, y: 0});
+      let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const {points} of known.runs) {
+        for (let index = 0; index < points.length; index += 2) {
+          const [px, py] = apply(matrix, points[index], points[index + 1]);
+          [left, top, right, bottom] = [Math.min(left, px), Math.min(top, py), Math.max(right, px), Math.max(bottom, py)];
+        }
+      }
+      // copies share the stitches, but not the angle, and there are many angles while something is turned
+      if (known.extents.size > 20) known.extents.clear();
+      known.extents.set(key, [left, top, right, bottom]);
+    }
+    const [left, top, right, bottom] = known.extents.get(key);
+    return [left + x, top + y, right + x, bottom + y];
+  }
+
   // The upright rectangle around several items
   around(items) {
-    const corners = items.flatMap((item) => this.box(item).corners);
-    if (!corners.length) return null;
-    const [xs, ys] = [corners.map(([x]) => x), corners.map(([, y]) => y)];
-    const [left, top, right, bottom] = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    if (!items.length) return null;
+    const extents = items.map((item) => this.extent(item));
+    const [left, top] = [0, 1].map((side) => Math.min(...extents.map((extent) => extent[side])));
+    const [right, bottom] = [2, 3].map((side) => Math.max(...extents.map((extent) => extent[side])));
     return {left, top, right, bottom, width: right - left, height: bottom - top, center: [(left + right) / 2, (top + bottom) / 2]};
   }
 

@@ -270,6 +270,18 @@ def test_diskutil_does_not_work(mac: FakeMac, monkeypatch: pytest.MonkeyPatch) -
     assert native.drives() == []
 
 
+@pytest.mark.parametrize("answer", [b"<plist><dict><key>AllDisks", plistlib.dumps({"AllDisksAndPartitions": [{"Size": 5}]}), plistlib.dumps([1, 2])])
+def test_diskutil_answers_something_else(mac: FakeMac, monkeypatch: pytest.MonkeyPatch, answer: bytes) -> None:
+    monkeypatch.setattr(native.subprocess, "run", lambda command, **_: subprocess.CompletedProcess(command, 0, answer, b""))
+    assert native.drives() == []
+
+
+def test_a_strange_stick_does_not_hide_the_others(mac: FakeMac) -> None:
+    mac.plug_in("STRANGE", "disk5s1", TotalSize="big")
+    mac.plug_in("BROTHER")
+    assert only_drive().name == "BROTHER"
+
+
 def test_clean_and_eject(mac: FakeMac) -> None:
     folder = Path(mac.plug_in())
     for name in ("Emma.pes", "._Emma.pes", "._old.pes", "bPocket"):
@@ -351,6 +363,16 @@ def test_not_a_mac(tmp_path: Path) -> None:
     assert native.subject_mask(str(picture)) is None
     assert native.share(str(picture)) is False
     assert native.trash(str(tmp_path / "missing.png")) is False
+
+
+@pytest.mark.parametrize("answer, shared", [(True, True), (False, False), (None, True)])
+def test_share_menu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: Optional[bool], shared: bool) -> None:
+    """None: macOS has not come back from the menu, so it is still open.  An error message on top of it would be wrong."""
+    path = tmp_path / "Emma.pes"
+    path.touch()
+    monkeypatch.setattr(native, "MAC", True)
+    monkeypatch.setattr(native, "on_main_thread", lambda _function, timeout: answer)
+    assert native.share(str(path)) == shared
 
 
 def test_everything_is_in_the_app() -> None:

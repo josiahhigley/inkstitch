@@ -6,7 +6,7 @@
 import {api} from './api.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
-import {confirmDelete, duplicateProject, openFiles, openProject, renameProject, restoreProject} from './flow.js';
+import {confirmDelete, duplicateProject, isNotUsed, openFiles, openProject, renameProject, restoreProject} from './flow.js';
 import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {branch} from './motif.js';
@@ -73,8 +73,9 @@ export function StartScreen() {
 }
 
 function Recents() {
-  const {projects, deleted} = app;
+  const {projects} = app;
   if (projects === null) return null;
+  const deleted = deletedProjects();
   const trash = deleted.length > 0 && h('button', {type: 'button', class: 'link deleted-projects', key: 'deleted', onClick: openTrash}, plural(deleted.length, 'deleted project'));
   if (!projects.length) {
     return [h('section', {class: 'how', 'aria-label': 'How it works'}, [
@@ -87,14 +88,16 @@ function Recents() {
     h('ul', null, projects.map((project) => ProjectCard(project)))), trash];
 }
 
+const deletedProjects = () => app.deleted.filter((project) => !isNotUsed(project));
+
 function openTrash() {
   const putBack = async (project) => {
     await restoreProject(project);
-    if (!app.deleted.length) closeDialog();
+    if (!deletedProjects().length) closeDialog();
   };
   openDialog({label: 'Deleted projects', class: 'trash', content: () => [
     h('h2', null, 'Deleted projects'),
-    h('ul', null, app.deleted.map((project) => h('li', {key: project.id}, ProjectPicture(project),
+    h('ul', null, deletedProjects().map((project) => h('li', {key: project.id}, ProjectPicture(project),
       h('div', null, h('b', null, project.name), h('span', null, ago(project.changed))), Button({label: 'Put back', onClick: () => putBack(project)})))),
     h('div', {class: 'dialog-buttons'}, h('span', {class: 'spacer'}), Button({label: 'Close', 'data-first': true, onClick: closeDialog})),
   ]});

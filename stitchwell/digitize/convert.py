@@ -13,11 +13,12 @@ import numpy as np
 
 from ..artwork import Artwork
 from ..fabrics import Fabric
+from ..machine import HOOP_MM
 from ..model import PictureSettings
-from . import areas, background, drawing, flat, grade, lines, outline, photo, remarks, sketch, words
+from . import areas, background, drawing, flat, grade, lines, outline, photo, remarks, sketch, subject, words
 from .color import to_hex
 from .masks import NOTHING, opened, parts_of
-from .picture import Picture, read_picture
+from .picture import HIGHEST, Picture, read_picture
 from .shapes import NEARLY_RIGHT, Maker, box_around, place
 from .words import SmallWords, Words
 
@@ -26,6 +27,10 @@ logger = logging.getLogger("stitchwell")
 
 # A small part of a picture isn't looked at together with all of the rest.  That would need minutes and a lot of memory.
 LARGEST_PASS = 2.2
+# see shapes.NEARLY_RIGHT
+LINES_NEARLY_RIGHT = 0.8, 1.25
+# A photo which is as wide as this (mm) shows what is in it
+CLEAR_WIDTH = 100.0
 
 
 # Inkscape's library lets numpy raise errors for things which are harmless here
@@ -62,14 +67,21 @@ def _digitize(path: str, width: float, edge: float, settings: PictureSettings, f
         logger.warning("can't read %s: %s", path, error)
         return Artwork(width, width, [], [remarks.UNREADABLE], [remarks.UNREADABLE], "poor", remarks.UNREADABLE)
     wanted = width or picture.width_mm
+    if picture.height_mm > HIGHEST:
+        wanted *= HIGHEST / picture.height_mm
+        picture = read_picture(path, picture.width_mm * HIGHEST / picture.height_mm, settings.crop, picture)
     result = _convert(picture, path, settings, fabric)
+    if picture.kind == "photo" and wanted < CLEAR_WIDTH and _is_mostly_lost(result, wanted):
+        picture, settings, result = _seen_larger(picture, result, path, settings, fabric)
     if result.shapes:
+        wanted = min(wanted, HIGHEST / _steepness(result))
         picture, result = _with_full_width(picture, result, path, settings, fabric, wanted - 2 * edge)
+        wanted = min(wanted, HIGHEST / _steepness(result))
     # the border is not a part of the picture
     grade.judge(picture, result, settings, fabric)
     if settings.border and result.shapes:
         result.shapes += outline.border_of(result.shapes, Maker(picture, fabric), fabric)
-    place(result, picture, wanted)
+    place(result, picture, wanted, _nearly_right(picture, settings))
     return result
 
 
@@ -90,35 +102,82 @@ def _convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fab
     return result
 
 
+def _is_mostly_lost(result: Artwork, width: float) -> bool:
+    return not result.shapes or _width_of(result) < 0.5 * width
+
+
+def _seen_larger(picture: Picture, result: Artwork, path: str, settings: PictureSettings,
+                 fabric: Fabric) -> Tuple[Picture, PictureSettings, Artwork]:
+    """A tall subject is only a few mm wide in a small photo, and nothing is left of it.  In a large one it can be found."""
+    larger = read_picture(path, CLEAR_WIDTH, settings.crop, picture)
+    found = _convert(larger, path, settings, fabric)
+    if not found.shapes or not _is_mostly_lost(found, CLEAR_WIDTH):
+        return picture, settings, result
+    closer = replace(settings, crop=_inside(settings.crop, _box_of(found, larger)))
+    part = read_picture(path, picture.width_mm, closer.crop, picture)
+    converted = _convert(part, path, closer, fabric)
+    return (part, closer, converted) if converted.shapes else (picture, settings, result)
+
+
+def _box_of(artwork: Artwork, picture: Picture) -> Tuple[float, float, float, float]:
+    """The part of the picture (0...1) which has stitches."""
+    left, top, right, bottom = box_around(artwork.shapes)
+    width, height = picture.width_mm, picture.height_mm
+    return left / width + 0.5, top / height + 0.5, right / width + 0.5, bottom / height + 0.5
+
+
 def _with_full_width(picture: Picture, result: Artwork, path: str, settings: PictureSettings, fabric: Fabric,
                      width: float) -> Tuple[Picture, Artwork]:
     """Once more, if the stitches are much narrower than the picture because the background or words were left out."""
     nearly = 1 - 1 / NEARLY_RIGHT[1]
     if _off(result, width) < nearly or _width_of(result) > width:
         return picture, result
-    left, top, right, bottom = box_around(result.shapes)
-    box = (left / picture.width_mm + 0.5, top / picture.height_mm + 0.5, right / picture.width_mm + 0.5, bottom / picture.height_mm + 0.5)
-    larger = (width * width / (right - left), settings.crop)
+    box = _box_of(result, picture)
+    larger = (width * width / _width_of(result), settings.crop)
     closer = (width, _inside(settings.crop, box))
     # What the subject is depends on what is around it, paper is only known where it is empty, and nothing should be cut into halves
     whole = picture.kind != "flat" or settings.style == "sketch" or background.cuts_through(picture, box)
     ways: List[Tuple[float, Optional[List[float]]]] = [larger, closer] if whole and larger[0] < LARGEST_PASS * width else [closer]
+    if picture.kind == "photo":
+        # an own outline is much better than a frame
+        ways = [closer] if photo.ROUND_FRAME in result.notes and _stands_out(picture, path, *closer, settings) else ways[:1]
     best, best_crop = (picture, result), settings.crop
-    for attempt in range(3):
+    enough = 1 - 1 / _nearly_right(picture, settings)[1]
+    for attempt in range(len(ways) + 1):
         # a sketch has other lines in every size
         picture_width, crop = ways[attempt] if attempt < len(ways) else (best[0].width_mm * width / _width_of(best[1]), best_crop)
         if picture_width > LARGEST_PASS * width:
             break
-        again = read_picture(path, picture_width, crop)
-        again.kind, again.plain = picture.kind, picture.plain
+        again = read_picture(path, picture_width, crop, picture)
         converted = _convert(again, path, replace(settings, crop=crop), fabric)
         if converted.shapes and _off(converted, width) < _off(best[1], width):
             best, best_crop = (again, converted), crop
-        if _off(best[1], width) < nearly:
+        if _off(best[1], width) < enough or _is_far_too_high(best[1], width):
             break
     if best[1] is not result:
         remarks.keep_words(result, best[1])
     return best
+
+
+def _nearly_right(picture: Picture, settings: PictureSettings) -> Tuple[float, float]:
+    """The distance of single lines matters less than the width of areas."""
+    return LINES_NEARLY_RIGHT if picture.kind == "photo" and settings.style != "filled" else NEARLY_RIGHT
+
+
+def _stands_out(whole: Picture, path: str, width: float, crop: Optional[List[float]], settings: PictureSettings) -> bool:
+    """Whether this part of the photo has a clear subject."""
+    return subject.find(read_picture(path, width, crop, whole), path, replace(settings, crop=crop)).kind == "cut"
+
+
+def _is_far_too_high(artwork: Artwork, width: float) -> bool:
+    """Nobody can stitch this in any hoop.  Only its size is interesting, and that is known already."""
+    return _steepness(artwork) * width > 2 * max(HOOP_MM)
+
+
+def _steepness(artwork: Artwork) -> float:
+    """How often the width fits into the height."""
+    left, top, right, bottom = box_around(artwork.shapes)
+    return max(bottom - top, 1e-6) / max(right - left, 1e-6)
 
 
 def _width_of(artwork: Artwork) -> float:
@@ -156,8 +215,7 @@ def _without_margin(picture: Picture, path: str, settings: PictureSettings) -> T
     if box is None:
         return picture, settings
     crop = _inside(settings.crop, box)
-    closer = read_picture(path, picture.width_mm, crop)
-    closer.kind, closer.plain = picture.kind, picture.plain
+    closer = read_picture(path, picture.width_mm, crop, picture)
     return closer, replace(settings, crop=crop)
 
 
@@ -248,6 +306,9 @@ def _find_colors(picture: Picture, count: int, plain: Optional[np.ndarray], on_p
     else:
         visible = np.ones(picture.size, dtype=bool) if picture.opaque is None else picture.opaque
         colors, labels = flat.find_colors(picture, visible, count, plain)
+        if picture.paper is not None and plain is not None:
+            drawing.one_color_for_each_pen(colors, labels, ppm)
+            labels = drawing.fill_between_strokes(labels, len(colors) - 1, ppm)
     letters = words.find_words(labels, len(colors), ppm)
     words.add_hairlines(letters, labels, colors, picture.lab, ppm)
     small_words = words.take_out(labels, letters, fabric, ppm, NOTHING if plain is None else len(colors) - 1)
@@ -256,7 +317,8 @@ def _find_colors(picture: Picture, count: int, plain: Optional[np.ndarray], on_p
         white = labels == len(colors) - 1
         # With few colors a part of the subject can become white too, and that is stitched
         subject = opened(white & ~background.is_like(picture, plain), picture.pixels(max(0.4, 3 * picture.grain)))
-        labels[background.outside_of(white & ~subject, ppm, labels)] = NOTHING
+        # paper is only paper, also in the middle of a drawing
+        labels[white if picture.paper is not None else background.outside_of(white & ~subject, ppm, labels)] = NOTHING
         labels, _lost = areas.absorb_specks(labels, colors, limits, ppm, whiskers=False)
     elif picture.opaque is not None:
         areas.close_gaps(labels, colors, ppm)

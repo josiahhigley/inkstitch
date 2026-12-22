@@ -16,11 +16,14 @@ from stitchwell.digitize import digitize
 from stitchwell.digitize import background
 from stitchwell.digitize import picture as picture_module
 from stitchwell.digitize import remarks
+from stitchwell.digitize.color import difference, to_lab
+from stitchwell.digitize.lines import find_line_art
 from stitchwell.digitize.masks import components
 from stitchwell.digitize.picture import read_picture
 from stitchwell.digitize.shapes import Maker
 from stitchwell.digitize.words import Words
 from stitchwell.fabrics import get_fabric
+from stitchwell.machine import HOOP_MM
 from stitchwell.model import PictureSettings
 from stitchwell.tests.helpers import FolderTest
 
@@ -339,6 +342,17 @@ class LineTest(DigitizeTest):
             self.assertGreaterEqual(bottom - top_edge, get_fabric(fabric).min_satin_width - 0.05)
             self.assertAlmostEqual(right - left, 56, delta=1.5)
 
+    def test_stripe_which_is_cut_off_at_an_angle(self) -> None:
+        """Its last stitches turned into a corner, and there was a knob."""
+        for slope in (0.4, 0.7):
+            def stripe(draw: ImageDraw.ImageDraw) -> None:
+                draw.polygon([(300, 900), (1700, 900), (1700 - 100 * slope, 1000), (300 + 100 * slope, 1000)], fill="black")
+
+            picture = read_picture(self.picture(stripe), 80, None)
+            [art] = find_line_art(picture.lab[..., 0] < 50, Maker(picture, get_fabric("cotton")))
+            [strand] = art.strands
+            self.assertLess(np.ptp(strand.points[:, 1]) / picture.pixels_per_mm, 0.6, slope)
+
     def test_no_line_is_wider_than_satin_can_be(self) -> None:
         artwork = self.convert(self.line(260))
         self.assertEqual([shape.role for shape in artwork.shapes], ["fill"])
@@ -572,6 +586,37 @@ class SvgTest(DigitizeTest):
             self.assertEqual(self.convert(self.svg(content, 'width="10" height="10"')).notes, [remarks.EMPTY])
 
 
+class SoftPictureTest(DigitizeTest):
+    """Clip art from a program for three dimensions: every color fades into the next one."""
+
+    def ball(self, outline: int = 0, noise: float = 0) -> str:
+        y, x = np.mgrid[0:500, 0:500].astype(np.float32)
+        light = np.clip(1.15 - np.hypot(x - 190, y - 180) / 330, 0.2, 1)[..., None]
+        ball = np.where((y > 280)[..., None], (40, 90, 230), (240, 70, 50)) * light
+        distance = np.hypot(x - 250, y - 250)[..., None]
+        image = np.where(distance < 190, ball, 255)
+        if outline:
+            image = np.where(np.abs(distance - 190) < outline, 15, image)
+        image = image + np.random.default_rng(2).normal(0, noise, image.shape) * (distance < 190)
+        path = str(self.folder / "ball.png")
+        Image.fromarray(np.clip(image, 0, 255).astype(np.uint8)).resize((1000, 1000), Image.Resampling.BICUBIC).save(path)
+        return path
+
+    def test_it_is_no_photo(self) -> None:
+        for outline in (0, 5):
+            picture = picture_module.read_picture(self.ball(outline), 80, None)
+            self.assertEqual("flat", picture.kind)
+        self.assertEqual("photo", picture_module.read_picture(self.ball(noise=14), 80, None).kind)
+
+    def test_borders_between_shades_are_calm(self) -> None:
+        artwork = self.convert(self.ball(), width=76)
+        self.assertEqual("good", artwork.grade)
+        self.assertLess(len(artwork.shapes), 15)
+        for part in artwork.shapes:
+            # a border with teeth is much longer than the one of its hull
+            self.assertLess(Polygon(part.geometry.exterior).length, 1.6 * part.geometry.convex_hull.length)  # type: ignore[attr-defined]
+
+
 class StrangePictureTest(DigitizeTest):
     def saved(self, image: Image.Image, name: str = "picture.png", **options: object) -> str:
         path = str(self.folder / name)
@@ -623,6 +668,17 @@ class StrangePictureTest(DigitizeTest):
             for settings in ({}, {"style": "outline"}, {"border": True}):
                 artwork = self.convert(self.saved(image), width=100 if size[0] > size[1] else 10, **settings)
                 self.assertTrue(artwork.shapes or artwork.notes)
+
+    def test_nothing_gets_as_high_as_a_door(self) -> None:
+        """A narrow picture of 100 mm would be meters high, and its stitches would never be ready."""
+        image = Image.new("RGB", (60, 3000), "white")
+        ImageDraw.Draw(image).ellipse((10, 100, 50, 2900), fill=RED)
+        artwork = self.convert(self.saved(image), width=100)
+        self.assertTrue(artwork.shapes)
+        self.assertLess(artwork.height, picture_module.HIGHEST + 1)
+        self.assertGreater(artwork.height, 2 * max(HOOP_MM))
+        # a size which fits is exactly what somebody asked for
+        self.assertAlmostEqual(self.convert(self.saved(image), width=2.5).width, 2.5, delta=0.1)
 
     def test_big_picture(self) -> None:
         image = self.square(Image.new("RGB", (300, 300), "white"), RED).resize((4000, 3000), Image.Resampling.NEAREST)
@@ -692,6 +748,45 @@ class DrawingTest(DigitizeTest):
             self.assertEqual((picture.kind, picture.crayons), (kind, filled))
         # thin lines, and not a bold one around every stroke of the crayon
         self.assertEqual({shape.role for shape in self.convert(path, width=90, style="outline").shapes}, {"run"})
+
+    def test_crayons_on_paper_in_the_shade(self) -> None:
+        """The paper between the strokes was stitched in gray, and the yellow became olive."""
+        random = np.random.default_rng(4)
+        crayons = (("#f4d02a", 120, -26), ("#f08a2c", 440, 26))
+        image = Image.new("RGB", (800, 800), "#f2f0ea")
+        draw = ImageDraw.Draw(image)
+        for color, left, _x in crayons:
+            draw.rectangle((left, 205, left + 240, 605), fill=color)
+            for y in range(230, 600, 32):
+                draw.line((left + 20, y + 12, left + 220, y - 12), fill="#f2f0ea", width=6)
+            draw.rectangle((left, 205, left + 240, 605), outline="#55565a", width=7)
+        drawn = np.array(image, dtype=float)
+        wax = random.normal(0, 9, (200, 200, 1)).repeat(4, axis=0).repeat(4, axis=1) * (np.ptp(drawn, axis=2, keepdims=True) > 60)
+        shade = np.linspace(0.78, 0.7, 800)[:, None, None] * (1.0, 0.98, 0.93)
+        path = str(self.folder / "crayon.jpg")
+        Image.fromarray(((drawn + wax + random.normal(0, 2, (800, 800, 1))) * shade).clip(0, 255).astype(np.uint8)).save(path, quality=90)
+        artwork = self.convert(path, width=90)
+        self.assertEqual(len(colors(artwork)), 3)
+        for color, _left, x in crayons:
+            [found] = [shape for shape in artwork.shapes if shape.role == "fill" and covers([shape], x, 0)]
+            self.assertLess(float(difference(to_lab(rgb(color)[None])[0], to_lab(rgb(found.color)[None])[0])), 10, found.color)
+            # without a gap for each stripe of white paper
+            self.assertGreater(found.geometry.area, 0.97 * found.geometry.convex_hull.area)
+
+    def test_clip_art_with_outlines_as_jpeg(self) -> None:
+        """Its faces were made pretty like the ones in a photo."""
+        image = Image.new("RGB", (900, 700), "white")
+        draw = ImageDraw.Draw(image)
+        for x, skin, shirt in ((230, "#f0c090", "#d02030"), (620, "#8a5a3a", "#f0b020")):
+            draw.ellipse((x - 170, 330, x + 170, 900), fill=shirt, outline="#201010", width=9)
+            draw.ellipse((x - 130, 70, x + 130, 390), fill=skin, outline="#201010", width=9)
+            draw.ellipse((x - 70, 190, x - 40, 230), fill="#201010")
+            draw.ellipse((x + 40, 190, x + 70, 230), fill="#201010")
+            draw.chord((x - 50, 260, x + 50, 340), 0, 180, fill="#a02030", outline="#201010", width=6)
+        for quality in (60, 90):
+            path = self.folder / f"choir{quality}.jpg"
+            image.save(path, quality=quality)
+            self.assertEqual(read_picture(str(path), 90, None).kind, "flat")
 
     def test_sky_is_not_paper(self) -> None:
         random = np.random.default_rng(2)

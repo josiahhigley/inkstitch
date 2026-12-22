@@ -3,6 +3,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/josiahhigley/inkstitch/main/stitchwell/mac/install.sh | bash
 #
+# If Terminal says "Possible malware, Paste blocked": this is what macOS 26.4 and newer say to everybody who pastes a line and rarely
+# uses Terminal.  Click Paste Anyway.
+#
 # It needs no password, no Homebrew, no Xcode and no git, and changes nothing but these places:
 #   /Applications/Stitchwell.app          (or ~/Applications, if you may not write there)
 #   ~/Library/Caches/Stitchwell-install   downloads, kept so that an update only loads what is new
@@ -134,7 +137,14 @@ finish() {
         fi
         rm -rf "$WORK/new" "$WORK/lock" || true
     fi
-    [ "$status" -eq 0 ] || [ -n "${told:-}" ] || explain_failure "$status" >&2
+    if [ "$status" -ne 0 ] && [ -z "${told:-}" ]; then
+        if [ -n "${installed:-}" ]; then
+            status=3
+            printf '\nINSTALLED: %s\nIt was stopped before the window was open.\nWhat to do next: open Stitchwell there.\n\n' "$installed" >&2
+        else
+            explain_failure "$status" >&2
+        fi
+    fi
     exit "$status"
 }
 
@@ -162,12 +172,9 @@ explain_failure() {
 
 # ---- downloads ----
 
+# shasum is a Perl script, and Apple wants to leave out Perl some day
 sha256() {
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | cut -d' ' -f1
-    else
-        openssl dgst -sha256 "$1" | sed 's/.*= *//'
-    fi
+    { shasum -a 256 "$1" 2>/dev/null || openssl dgst -sha256 -r "$1" 2>/dev/null; } | cut -d' ' -f1
 }
 
 curl_problem() {
@@ -296,8 +303,9 @@ newest_commit() {
 
 # ---- the Mac ----
 
+# Nothing if df says something else than usual.  The number before the percentage, because names of disks can have spaces
 free_megabytes() {
-    df -Pk "$WORK" 2>/dev/null | awk 'NR == 2 {print int($4 / 1000)}'
+    { df -Pk "$WORK" 2>/dev/null || true; } | awk 'NR == 2 {for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) {print int($(i - 1) / 1000); exit}}'
 }
 
 check_mac() {
@@ -320,8 +328,8 @@ check_mac() {
 
     local free
     free="$(free_megabytes)"
-    log "$free MB free"
-    [ "$free" -ge "$SPACE_MB" ] || die "There are only $free MB free on this Mac, and $SPACE_MB MB are needed for a moment. Please empty the Trash or delete something big, then run this again."
+    log "${free:-Nobody knows how many} MB free"
+    [ "${free:-$SPACE_MB}" -ge "$SPACE_MB" ] || die "There are only $free MB free on this Mac, and $SPACE_MB MB are needed for a moment. Please empty the Trash or delete something big, then run this again."
 }
 
 is_stitchwell() {
@@ -471,6 +479,7 @@ start_app() {
 # The last lines of an installation which worked
 conclude() {
     local app="$1" words="$2" check="$1/Contents/Resources/check/check_on_mac.sh"
+    installed="$app"
     if [ -n "$3" ] && ! start_app "$app"; then
         told=yes
         printf '\nINSTALLED, BUT ITS WINDOW DOES NOT OPEN: %s\n' "$app"
@@ -506,7 +515,8 @@ put_in_place() {
         die "The app could not be copied to $(dirname "$target")."
     fi
     changed=yes
-    rm -rf "$old"
+    # The new one is there, so the next installation can try this again
+    rm -rf "$old" 2>>"$LOG" || true
     stop_on_signals
     local register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
     [ ! -x "$register" ] || quietly "$register" -f "$target" || true

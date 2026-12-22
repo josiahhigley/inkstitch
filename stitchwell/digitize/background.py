@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from .color import to_rgb
+from .color import norm, to_rgb
 from .masks import NOTHING, Slices, components, convex_hull, distance_inside, grow, opened, parts_of, shrink
 from .picture import Picture
 
@@ -41,7 +41,7 @@ def plain_color(picture: Picture, wanted: bool = False) -> Optional[np.ndarray]:
 
 def is_like(picture: Picture, plain: np.ndarray) -> np.ndarray:
     """Which pixels have the color of the background."""
-    off = np.linalg.norm(picture.lab - plain.astype(np.float32), axis=2)
+    off = norm(picture.lab - plain.astype(np.float32))
     like = off < (EMPTY_TOLERANCE if picture.exact else EMPTY_TOLERANCE_JPEG)
     shadow = ~like & (off < 2 * picture.noise)
     like |= shadow & ~opened(shadow, picture.pixels(picture.shadow_width))
@@ -55,7 +55,7 @@ def _pale_subject(picture: Picture, plain: np.ndarray, like: np.ndarray) -> np.n
     window = 2 * round(2.5 * grain) + 1
     offsets = cv2.split(np.clip(4 * (picture.lab - plain) + 128, 0, 255).round().astype(np.uint8))
     calm = np.dstack([cv2.medianBlur(channel, window) for channel in offsets]).astype(np.float32)
-    off = np.linalg.norm(calm - 128, axis=2) / 4
+    off = norm(calm - 128) / 4
     # not through the smallest gaps
     first, second = (grow(_reachable(np.pad(opened(off < limit, 1.2 * grain), window, constant_values=True)), 1.2 * grain + 1)
                      for limit in (EMPTY_TOLERANCE_JPEG, picture.noise))

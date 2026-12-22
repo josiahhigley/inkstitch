@@ -5,8 +5,9 @@
 
 import {api} from './api.js';
 import {h, render} from './dom.js';
+import {dropped} from './drop.js';
 import {goHome, loadProjects, openFiles, openProject, showHoop} from './flow.js';
-import {editItem, HoopScreen, itemMenu, resizeHint, selectAll} from './hoop.js';
+import {copyItems, editItem, HoopScreen, itemMenu, pasteItems, resizeHint, selectAll} from './hoop.js';
 import {loadFonts, onLetteringDone, openLettering} from './lettering.js';
 import {Player} from './player.js';
 import {openSend, printSheet} from './send.js';
@@ -16,7 +17,7 @@ import {refreshCanvases} from './snapshot.js';
 import {Stage} from './stage.js';
 import {chooseFiles, StartScreen} from './start.js';
 import {app, setSetting, unit} from './state.js';
-import {Button, closeDialog, closePopover, DialogHost, openDialog, openMenu, placePopover, PopoverHost, SewingLine, ToastHost} from './ui.js';
+import {Button, closeDialog, closePopover, DialogHost, isSecondClick, openDialog, openMenu, PAIR, placePopover, PopoverHost, SewingLine, toast, ToastHost} from './ui.js';
 import {isMac, MM_PER_INCH} from './util.js';
 
 const root = document.getElementById('app');
@@ -75,6 +76,11 @@ const COMMANDS = {
   'zoom-out': () => app.stage.zoomStep(-1),
   'zoom-fit': () => app.stage.fit(),
   'zoom-real': () => app.stage.zoomTo(1),
+  forward: () => app.editor.restack(app.editor.selected, 1),
+  backward: () => app.editor.restack(app.editor.selected, -1),
+  'to-top': () => app.editor.restack(app.editor.selected, Infinity),
+  'to-bottom': () => app.editor.restack(app.editor.selected, -Infinity),
+  save: () => saveNow(),
   shortcuts: () => shortcuts(),
   copy: () => copyItems(),
   cut: () => {
@@ -84,7 +90,7 @@ const COMMANDS = {
   paste: () => pasteItems(),
 };
 const ANYWHERE = new Set(['new', 'open']);
-const ALSO_IN_SETUP = new Set(['zoom-in', 'zoom-out', 'zoom-fit', 'zoom-real']);
+const ALSO_IN_SETUP = new Set(['zoom-in', 'zoom-out', 'zoom-fit', 'zoom-real', 'save']);
 
 function run(name) {
   if (!COMMANDS[name] || app.dialog || app.opening) return false;
@@ -97,16 +103,11 @@ function run(name) {
   return true;
 }
 
-let clipboard = [];
-function copyItems() {
-  if (app.editor.selected.length) clipboard = app.editor.selected;
-}
-
-function pasteItems() {
-  if (!clipboard.length) return;
-  const items = app.editor.copies(clipboard, 6);
-  clipboard = items;
-  app.editor.addItems(items, 'Paste');
+// Nobody has to save, but many people are used to it and want to be sure
+async function saveNow() {
+  const {editor} = app;
+  if (await editor.flush()) toast('Saved. Stitchwell saves by itself.', {id: 'save', seconds: 4});
+  else toast(`Not saved yet. ${editor.saveProblem}`, {id: 'save', kind: 'problem'});
 }
 
 window.addEventListener('stitchwell-command', (event) => {
@@ -126,8 +127,8 @@ function shortcuts() {
   const command = isMac ? '⌘' : 'Ctrl';
   const groups = [
     ['Tools', [['Select and move', 'V'], ['Move around', 'H'], ['Move around for a moment', 'Space'], ['Add a name', 'T'], ['Show this list', '?']]],
-    ['Items', [[unit() === 'mm' ? 'Move by 1 mm, 10 mm' : 'Move by 0.05 in, 0.5 in', '← ↑ ↓ →, with Shift'], ['Duplicate', `${command} D`], ['Duplicate while dragging', isMac ? 'Option' : 'Alt'], ['Delete', 'Delete'], ['Select everything', `${command} A`], ['Undo, redo', `${command} Z, Shift ${command} Z`]]],
-    ['View', [['Pan in every direction', 'Two fingers'], ['Zoom at the pointer', `Pinch, or ${command} and scroll`], ['Whole hoop', `${command} 0`], ['Real size', `${command} 1`], ['Zoom in, out', `${command} +, ${command} −`]]],
+    ['Items', [[unit() === 'mm' ? 'Move by 1 mm, 10 mm' : 'Move by 0.05 in, 0.5 in', '← ↑ ↓ →, with Shift'], ['Duplicate', `${command} D`], ['Duplicate while dragging', isMac ? 'Option' : 'Alt'], ['Delete', 'Delete'], ['Copy, paste', `${command} C, ${command} V`], ['Up, down in the list', `${command} ], ${command} [`], ['Select everything', `${command} A`], ['Undo, redo', `${command} Z, Shift ${command} Z`]]],
+    ['View', [['Pan in every direction', 'Two fingers'], ['Zoom at the pointer', `Pinch, or ${command} and scroll`], ['Whole hoop', `${command} 0`], ['100%', `${command} 1`], ['Zoom in, out', `${command} +, ${command} −`]]],
   ];
   openDialog({label: 'Keyboard and trackpad', class: 'shortcuts', content: () => [
     h('h2', null, 'Keyboard and trackpad'),
@@ -159,12 +160,14 @@ window.addEventListener('keydown', (event) => {
   const text = isText(event.target);
   if (command) {
     const lower = key.toLowerCase();
-    const name = {z: event.shiftKey ? 'redo' : 'undo', y: 'redo', d: 'duplicate', a: 'select-all', 0: 'zoom-fit', 1: 'zoom-real', '+': 'zoom-in', '=': 'zoom-in', '-': 'zoom-out', o: 'open', p: 'print', e: 'send', n: 'new'}[lower];
+    // with Shift the key has another sign
+    const [up, down] = event.shiftKey ? ['to-top', 'to-bottom'] : ['forward', 'backward'];
+    const name = {']': up, '}': up, '[': down, '{': down, s: 'save', z: event.shiftKey ? 'redo' : 'undo', y: 'redo', d: 'duplicate', a: 'select-all', 0: 'zoom-fit', 1: 'zoom-real', '+': 'zoom-in', '=': 'zoom-in', '-': 'zoom-out', o: 'open', p: 'print', e: 'send', n: 'new'}[lower];
     // while something is typed these keys are about the text
-    if (!name || (text && ['z', 'y', 'a', 'd'].includes(lower) && (lower !== 'z' || event.target.dataset.typing))) return;
+    if (!name || (text && ['z', 'y', 'a', 'd', ']', '[', '}', '{'].includes(lower) && (lower !== 'z' || event.target.dataset.typing))) return;
     if (text && lower === 'z') event.target.blur();
     if (run(name)) event.preventDefault();
-    else if (['+', '=', '-', '0', 'p', 'd'].includes(lower)) event.preventDefault();
+    else if (['+', '=', '-', '0', 'p', 'd', 's', '[', ']'].includes(lower)) event.preventDefault();
     return;
   }
   if (text || event.metaKey || event.ctrlKey) return;
@@ -226,14 +229,22 @@ document.addEventListener('contextmenu', (event) => !isText(event.target) && eve
 document.addEventListener('pointerdown', (event) => {
   if (app.popover && !event.target.closest('.popover')) {
     // a second click on the button which has opened it closes it
-    const {anchor} = app.popover;
+    const {anchor, opened} = app.popover;
     if (anchor instanceof Element && anchor.contains(event.target)) {
       const stop = (click) => click.stopPropagation();
       anchor.addEventListener('click', stop, {capture: true, once: true});
       setTimeout(() => anchor.removeEventListener('click', stop, {capture: true}), 600);
+      // but not if both are one double click
+      if (performance.now() - opened < PAIR) return;
     }
     closePopover(false);
   }
+}, {capture: true});
+
+document.addEventListener('click', (event) => {
+  if (!isSecondClick(event)) return;
+  event.stopPropagation();
+  event.preventDefault();
 }, {capture: true});
 
 // ---------------------------------------------------------------------------------------------- dropping and pasting
@@ -273,7 +284,7 @@ window.addEventListener('drop', (event) => {
   if (app.screen === 'hoop' && app.editor.project.items.length && app.stage.root.contains(document.elementFromPoint(event.clientX, event.clientY))) {
     place = app.stage.toWorld(...app.stage.place(event)).map(Math.round);
   }
-  openFiles(event.dataTransfer.files, place);
+  dropped(event.dataTransfer).then((files) => openFiles(files, place)).catch((error) => toast(error.message, {kind: 'problem', seconds: 10}));
 });
 window.addEventListener('paste', (event) => {
   if (isText(document.activeElement) || app.dialog) return;

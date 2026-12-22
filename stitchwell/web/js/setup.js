@@ -6,13 +6,13 @@
 import {api} from './api.js';
 import {BusyNote, StageBox, ZoomControls} from './canvas.js';
 import {classes, h} from './dom.js';
-import {cancelSetup, changePicture, finishSetup} from './flow.js';
+import {cancelSetup, changePicture, cropPicture, finishSetup, isAdjusted} from './flow.js';
 import {icon} from './icons.js';
-import {fileOf, motifOf, WHOLE} from './pictures.js';
+import {WHOLE} from './pictures.js';
 import {pictureSettings} from './session.js';
-import {app, said} from './state.js';
-import {Button, Segmented, Slider, Swatch, Switch} from './ui.js';
-import {clamp, copy, duration, longDuration, plural, round} from './util.js';
+import {app, said, unit} from './state.js';
+import {Button, Field, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
+import {clamp, copy, duration, inUnit, longDuration, MM_PER_INCH, parseLength, plural, round} from './util.js';
 
 const STYLES = [
   ['filled', 'Filled', 'Areas of thread, best for clip art'],
@@ -26,6 +26,8 @@ const GRADES = {
 };
 // With more threads a sketch looks like a colored drawing which isn't finished
 const MOST_COLORS = {sketch: 4};
+// Nobody can see what it is if a picture is narrower than this, in mm
+const NARROWEST = 10;
 // while a slider moves
 const pending = {};
 
@@ -63,9 +65,41 @@ function Bird(style) {
 function Grade({preview, info}) {
   const {grade, advice} = preview.verdict || info;
   if (!grade) return null;
+  const width = advice.match(/(\d+(?:\.\d+)?) mm wide/)?.[1];
   const {quicker} = app.setup.styles;
   const text = [said(advice), quicker && `The style “${STYLES.find(([id]) => id === quicker.style)[1]}” takes about ${longDuration(quicker.minutes)}.`].filter(Boolean).join(' ');
-  return h('div', {class: classes('grade', grade)}, icon(GRADES[grade][0], 20), h('div', null, h('b', null, GRADES[grade][1]), text && h('p', null, text)));
+  return h('div', {class: classes('grade', grade)}, icon(GRADES[grade][0], 20), h('div', null, h('b', null, GRADES[grade][1]), text && h('p', null, text),
+    width && Button({label: said(`Make it ${width} mm wide`), small: true, onClick: () => makeWide(Number(width))})));
+}
+
+// What was typed, although the stitches are up to half a millimeter wider or narrower
+let typed = null;
+
+// wanted: mm between the outermost stitches
+function makeWide(wanted) {
+  const {session} = app.setup;
+  const [item] = session.project.items;
+  const {hoop} = session.project;
+  if (wanted < NARROWEST || wanted > 2 * Math.max(hoop.width, hoop.height)) {
+    toast(`${inUnit(wanted, unit())} ${unit()} is ${wanted < NARROWEST ? 'too small to stitch' : 'far too big for the hoop'}.`, {id: 'size'});
+    return;
+  }
+  const width = round(clamp(item.width * wanted / session.scene.size([item]).width, app.info.min_size, app.info.max_size), 1);
+  typed = {wanted, id: item.id, width};
+  changePicture((picture) => { picture.width = width; });
+}
+
+function Size({session}) {
+  const [item] = session.project.items;
+  const size = session.scene.size([item]);
+  const isTyped = typed?.id === item.id && typed.width === item.width && Math.abs(typed.wanted - size.width) < 0.5;
+  const width = isTyped ? typed.wanted : size.width;
+  return h('div', {class: 'row setup-size'}, h('span', null, 'Width'),
+    Field({
+      value: inUnit(width, unit()), suffix: unit(), inputmode: 'decimal', 'aria-label': `Width in ${unit() === 'mm' ? 'millimeters' : 'inches'}`,
+      onCommit: (text) => { const wanted = parseLength(text, unit()); if (wanted) makeWide(wanted); },
+      onStep: (step) => makeWide(width + step * (unit() === 'mm' ? 1 : MM_PER_INCH / 20)),
+    }), h('span', {class: 'hint'}, `${inUnit(size.height, unit())} ${unit()} high`));
 }
 
 export function SetupScreen() {
@@ -87,13 +121,17 @@ export function SetupScreen() {
   const {advice} = session.preview?.verdict || info || {};
   const notes = (info?.notes || []).filter((note) => note !== advice);
   const errors = info?.errors || [];
+  // the stitches which are shown may still be those for other settings
+  const {current} = session;
   // nobody has to wait for the stitches
-  const early = !session.preview && session.busy && Date.now() - session.busy.since > 3000;
-  const nothing = session.preview && !session.preview.blocks.length && !session.busy && !errors.length;
+  const early = !current && session.busy && Date.now() - session.busy.since > 3000;
+  const nothing = current && !session.preview.blocks.length && !errors.length;
+  const failed = current && (errors.length > 0 || nothing);
 
   return h('main', {class: 'work setup', key: 'setup'},
     h('header', {class: 'toolbar'},
-      Button({label: setup.isNew ? 'Cancel' : 'Back', icon: 'chevronLeft', kind: 'plain', onClick: cancelSetup}),
+      // “Back” would sound as if the changes were kept
+      Button({label: setup.isNew || isAdjusted(setup) ? 'Cancel' : 'Back', icon: 'chevronLeft', kind: 'plain', onClick: cancelSetup}),
       h('h1', null, setup.isNew ? 'How should it look in thread?' : `Adjust “${item.name}”`),
       setup.queue.length > 0 && h('span', {class: 'toolbar-note'}, `${setup.queue.length} more after this one`)),
     h('div', {class: 'columns'},
@@ -118,10 +156,11 @@ export function SetupScreen() {
             }, StylePicture(id), h('span', null, name)))),
             h('p', {class: 'hint'}, STYLES.find(([id]) => id === settings.style)?.[2])),
           h('section', {class: 'panel-section'},
-            Slider({label: 'Thread colors', value: count, min: 2, max: mostColors, text: String(count), ...slide('color_count')}),
+            Slider({label: 'Thread colors', value: count, min: 1, max: mostColors, text: count > 1 ? `up to ${count}` : colors.length > 1 ? 'as few as possible' : 'only 1', ...slide('color_count')}),
             h('div', {class: 'color-row', 'aria-label': `${colors.length} threads`}, colors.map((color) => Swatch({color, size: 20})),
-              colors.length > 0 && h('span', null, colors.length === 1 ? 'No thread changes' : `${plural(session.preview.stats.thread_changes, 'thread change')}`, `, ${duration(session.preview.stats.minutes)}`)),
-            Slider({label: 'Detail', value: settings.detail, min: 0, max: 1, step: 0.1, ends: ['Simple', 'Detailed'], ...slide('detail')})),
+              colors.length > 0 && h('span', null, plural(colors.length, 'thread'), session.preview.stats.thread_changes >= colors.length ? `, ${session.preview.stats.thread_changes} changes` : '', `, ${duration(session.preview.stats.minutes)}`)),
+            Slider({label: 'Detail', value: settings.detail, min: 0, max: 1, step: 0.1, ends: ['Simple', 'Detailed'], ...slide('detail')}),
+            Size({session})),
           h('section', {class: 'panel-section'},
             Switch({label: 'Leave out the background', checked: removed, onChange: (checked) => set({background: checked ? 'remove' : 'keep'})}),
             Switch({label: 'Stitched border around it', checked: settings.border, onChange: (border) => set({border})}),
@@ -130,11 +169,12 @@ export function SetupScreen() {
             }))),
           notes.length > 0 && h('ul', {class: 'notes'}, notes.map((note) => h('li', null, said(note))))),
         h('div', {class: 'panel-foot'},
-          errors.length || nothing ? h('div', {class: 'grade poor'}, icon('warning', 20), h('div', null, h('b', null, errors[0] || 'There is nothing to stitch'),
+          !current ? h('div', {class: 'grade waiting', role: 'status'}, icon('tip', 20), h('b', null, session.problem ? 'Not checked yet' : session.preview ? 'Looking at it again…' : 'Looking at it…')) :
+            failed ? h('div', {class: 'grade poor'}, icon('warning', 20), h('div', null, h('b', null, errors[0] || 'There is nothing to stitch'),
             h('p', null, 'Try to keep the background, more colors or another style.'))) :
-            info && Grade({preview: session.preview, info}),
+              info && Grade({preview: session.preview, info}),
           early && h('p', {class: 'hint'}, 'You can go on already. The stitches appear in the hoop when they are ready.'),
-          Button({label: early ? 'Go on' : 'Looks good', kind: 'primary large wide', disabled: !session.preview && !early || setup.cropping || errors.length > 0 || nothing, onClick: finishSetup})))));
+          Button({label: early ? 'Go on' : 'Looks good', kind: 'primary large wide', disabled: (!current && !early) || setup.cropping || failed, onClick: finishSetup})))));
 }
 
 // ------------------------------------------------------------------------------------------------------------ crop
@@ -152,14 +192,7 @@ function Cropper({item, crop}) {
   };
   const use = () => {
     const next = draft.box.map((value) => round(value, 4));
-    const file = fileOf(item.file) || {width: 1, height: 1};
-    changePicture((target, settings) => {
-      const [before, after] = [settings.crop, next].map((part) => motifOf(file, {...settings, crop: part}));
-      target.settings = {...settings, crop: next.join() === WHOLE.join() ? null : next};
-      // things in the picture keep their size, as long as it doesn't get tiny
-      const {hoop} = setup.session.project;
-      target.width = round(Math.min(clamp(target.width * after.width / before.width, 50, hoop.width), 0.95 * hoop.height * after.width / after.height), 1);
-    });
+    cropPicture(next.join() === WHOLE.join() ? null : next);
     close();
   };
   const point = (event) => {

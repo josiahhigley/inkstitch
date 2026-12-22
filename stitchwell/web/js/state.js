@@ -48,6 +48,12 @@ export function stabilizerOf({project, preview, scene}) {
   return (preview && scene.project.fabric === project.fabric && preview.stats.stabilizer) || fabricOf(project).stabilizer;
 }
 
+// What has to be on top of the fabric, "" if nothing.  Only the stitches tell whether there are small letters.
+export function toppingOf({project, preview, scene}) {
+  const known = preview && scene.project.fabric === project.fabric ? preview.stats.topping : null;
+  return known ?? fabricOf(project).topping;
+}
+
 export const threadOf = (color) => app.info.threads.find((thread) => thread.color.toLowerCase() === color.toLowerCase());
 
 export function say(text) {

@@ -379,6 +379,9 @@ def _blend(image: np.ndarray, mask: np.ndarray, color: Color, opacity: float) ->
     # a hint of a shadow can't be stitched
     if opacity < 0.05 or not mask.any():
         return
+    if opacity == 1:
+        image[mask] = (*color, 255)
+        return
     below = image[mask]
     alpha = opacity + below[:, 3] / 255 * (1 - opacity)
     rgb = (np.array(color) * opacity + below[:, :3] * (below[:, 3:] / 255) * (1 - opacity)) / alpha[:, None]

@@ -36,7 +36,14 @@ def shrink(mask: np.ndarray, radius: float) -> np.ndarray:
 
 def opened(mask: np.ndarray, radius: float) -> np.ndarray:
     """Without everything which is narrower than twice the radius."""
-    return grow(shrink(mask, radius), radius) & mask
+    rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    if not len(rows):
+        return mask.copy()
+    # one of many colors is only somewhere in the picture
+    box = slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1)
+    part, result = mask[box], np.zeros(mask.shape, dtype=bool)
+    result[box] = grow(shrink(part, radius), radius) & part
+    return result
 
 
 def closed(mask: np.ndarray, radius: float) -> np.ndarray:

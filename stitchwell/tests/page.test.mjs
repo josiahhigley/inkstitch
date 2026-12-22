@@ -14,7 +14,7 @@ const nothing = () => {};
 const element = () => ({focus: nothing, setAttribute: nothing, classList: {contains: () => false}});
 // The page paints the fabrics itself
 const pen = {createImageData: (width, height) => ({data: new Uint8ClampedArray(4 * width * height)}), putImageData: nothing};
-const canvas = () => ({getContext: () => pen, toDataURL: () => ''});
+const canvas = () => ({getContext: () => pen, toDataURL: () => '', setAttribute: nothing});
 
 globalThis.document = {
   querySelector: () => null, querySelectorAll: () => [], documentElement: element(), activeElement: element(), addEventListener: nothing, createElement: canvas,
@@ -30,10 +30,10 @@ if (!globalThis.navigator) globalThis.navigator = {platform: 'MacIntel', userAge
 const load = (name) => import(`${PAGE}/${name}.js`);
 const {app} = await load('state');
 const {Editor, Session, newItem, newProject} = await load('session');
-const {Panel} = await load('panel');
+const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, duplicateProject, finishSetup, goHome, openFiles} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, openFiles} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -42,8 +42,11 @@ const {api} = await load('api');
 const {StartScreen} = await load('start');
 const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
-const {closeDialog, openDialog} = await load('ui');
+const {closeDialog, isSecondClick, openDialog} = await load('ui');
 const {inUnits} = await load('util');
+const {copyItems, HoopScreen, itemMenu, pasteItems} = await load('hoop');
+const drops = await load('drop');
+const {Scene} = await load('scene');
 
 // ------------------------------------------------------------------------------------------------------------ helpers
 
@@ -752,4 +755,438 @@ test('a size stays as it was typed, although the stitches differ a little', asyn
     editor.scene.load(preview, editor.project);
     assert.equal(widthField().props.value, value);
   }
+});
+
+// ------------------------------------------------------------------------------------------- several things in the hoop
+
+const across = ({x, y, width}, height = width) => ({left: x - width / 2, right: x + width / 2, top: y - height / 2, bottom: y + height / 2});
+const touch = (one, two) => Math.min(one.right, two.right) > Math.max(one.left, two.left) && Math.min(one.bottom, two.bottom) > Math.max(one.top, two.top);
+const isInHoop = ({left, right, top, bottom}, {width, height}) => left >= -width / 2 && right <= width / 2 && top >= -height / 2 && bottom <= height / 2;
+
+function assertSideBySide(items, hoop) {
+  const boxes = items.map((item) => across(item));
+  for (const [index, box] of boxes.entries()) {
+    assert.ok(isInHoop(box, hoop), `not in the hoop: ${JSON.stringify(box)}`);
+    for (const other of boxes.slice(index + 1)) assert.ok(!touch(box, other), `on top of each other: ${JSON.stringify([box, other])}`);
+  }
+}
+
+// a project with a picture of this size in the middle, everything is square
+function openWithPicture(width) {
+  answers['POST /api/stitch'] = (project) => {
+    const preview = stitchesFor(project);
+    for (const item of project.items) preview.items[item.id] = info(item, item.width, item.width);
+    return preview;
+  };
+  const item = newItem('picture', {name: 'cat', file: 'cat.jpg', width});
+  return open({name: 'cat', items: [item]}, {bounds: [-width / 2, -width / 2, width / 2, width / 2]});
+}
+
+test('several new pictures lie side by side', async () => {
+  for (const count of [2, 3, 5]) {
+    openEmpty();
+    await add(...Array.from({length: count}, (_entry, index) => picture({id: `${index}.jpg`, name: `${index}`})));
+    assertSideBySide(app.editor.project.items, app.editor.project.hoop);
+    while (app.setup) await cancelSetup();
+  }
+});
+
+test('a new picture goes to where the hoop is empty', async () => {
+  const editor = openWithPicture(50);
+  await add(picture());
+  assertSideBySide(editor.project.items, editor.project.hoop);
+  finishSetup();
+  assertSideBySide(editor.project.items, editor.project.hoop);
+  assert.equal(editor.past.length, 1);
+});
+
+test('without enough room everything gets smaller, but only if that is wanted', async () => {
+  const editor = openWithPicture(100);
+  answers['POST /api/files'] = () => ({files: [picture()], errors: []});
+  await openFiles([{name: 'dog'}]);
+  assert.match(textOf(dialog()), /together with “cat”\?/);
+  assert.equal(editor.project.items.length, 1);
+  click(dialog(), 'Make everything fit');
+  await until(() => app.setup);
+  assert.equal(editor.project.items.length, 2);
+  assertSideBySide(editor.project.items, editor.project.hoop);
+  finishSetup();
+  const asBefore = () => assert.deepEqual(editor.project.items.map(({width, x, y}) => [width, x, y]), [[100, 0, 0]]);
+  editor.undo();
+  asBefore();
+
+  await openFiles([{name: 'dog'}]);
+  click(dialog(), 'Make everything fit');
+  await until(() => app.setup);
+  await cancelSetup();
+  asBefore();
+});
+
+test('without enough room a new project is one click away', async () => {
+  const editor = openWithPicture(100);
+  answers['POST /api/files'] = () => ({files: [picture()], errors: []});
+  await openFiles([{name: 'dog'}]);
+  click(dialog(), 'New project');
+  await until(() => app.setup);
+  assert.notEqual(app.editor, editor);
+  assert.deepEqual([editor.project.items.length, app.editor.project.items.map(({name}) => name)], [1, ['dog']]);
+});
+
+test('what lies on top of something else can be moved to a free place', () => {
+  const editor = openWithPicture(60);
+  const [first] = editor.project.items;
+  const second = {...first, id: 'second'};
+  const check = {id: 'covered', level: 'warning', title: '“cat” lies on top of “cat”', detail: '', item: 'second', fix: null};
+  open({items: [first, second]}, {bounds: [-30, -30, 30, 30], checks: [check]});
+  click(Panel(), 'Find a free place');
+  assertSideBySide(app.editor.project.items, app.editor.project.hoop);
+  app.editor.undo();
+  assert.deepEqual(app.editor.project.items.map(({x, y}) => [x, y]), [[0, 0], [0, 0]]);
+});
+
+test('a name is never put on top of a picture, and gets smaller if there is only a little room', async () => {
+  for (const [side, height] of [[100, 20], [128, 20]]) {
+    const editor = openWithPicture(side);
+    openLettering();
+    const box = [-30, -14, 30, 14];
+    answers['POST /api/stitch'] = (project) => stitchesFor(project, {bounds: box, blocks: [thread(project.items.at(-1), '#000000', 'Black', {runs: [{item: project.items.at(-1).id, points: box}]})]});
+    all(dialog(), ({type}) => type === 'textarea')[0].props.onInput({target: {value: 'Emma', dataset: {}}});
+    await until(() => !button(dialog(), 'Add to the hoop').props.disabled);
+    click(dialog(), 'Add to the hoop');
+    await until(() => editor.project.items.length === 2);
+    const {settings, y} = editor.project.items[1];
+    const half = 14 * settings.height / 20;
+    assert.ok(settings.height <= height && y - half > side / 2 && y + half <= 90, `${side}: ${settings.height} ${y}`);
+    editor.close({giveUp: true});
+  }
+});
+
+test('letters which no font has are not added', async () => {
+  const editor = openWithPicture(50);
+  openLettering();
+  answers['POST /api/stitch'] = (project) => ({...stitchesFor(project), blocks: []});
+  all(dialog(), ({type}) => type === 'textarea')[0].props.onInput({target: {value: 'Ж', dataset: {}}});
+  await until(() => sent('POST /api/stitch').some(({body}) => body.items[0].settings.text === 'Ж'));
+  await wait();
+  assert.ok(button(dialog(), 'Add to the hoop').props.disabled);
+  assert.equal(editor.project.items.length, 1);
+});
+
+// ------------------------------------------------------------------------------------------------- choosing the settings
+
+test('a cropped picture gets as much room as the whole picture had', async () => {
+  openEmpty();
+  answers['POST /api/stitch'] = (project) => {
+    const [item] = project.items;
+    const [left, top, right, bottom] = item.settings.crop || [0, 0, 1, 1];
+    const height = item.width * (bottom - top) / (right - left);
+    return stitchesFor(project, {bounds: [-item.width / 2, -height / 2, item.width / 2, height / 2]});
+  };
+  await add(picture());
+  await until(() => app.setup.session.current);
+  assert.equal(inSetup().width, 100);
+  // a tenth of the picture, and later all of it again
+  for (const [crop, width] of [[[0.4, 0.4, 0.5, 0.5], 100], [[0.4, 0, 0.5, 1], 14.4], [null, 100]]) {
+    cropPicture(crop);
+    await until(() => app.setup.session.current);
+    assert.equal(inSetup().width, width, JSON.stringify(crop));
+  }
+  await cancelSetup();
+
+  open({items: [newItem('picture', {file: 'dog.jpg', width: 120})]});
+  adjustPicture(app.editor.project.items[0]);
+  cropPicture([0.2, 0.2, 0.6, 0.6]);
+  assert.equal(inSetup().width, 120, 'a large picture stays large');
+});
+
+test('the size can be chosen before the picture is in the hoop', async () => {
+  openEmpty();
+  answers['POST /api/stitch'] = (project) => {
+    // the outermost parts are left out
+    const [item] = project.items;
+    const half = 0.4 * item.width;
+    return {...stitchesFor(project, {bounds: [-half, -10, half, 10], blocks: [thread(item, '#000000', 'Black', {runs: [{item: item.id, points: [-half, -10, half, 10]}]})]}), verdict: {grade: 'fair', advice: 'It is small. Make the picture 90 mm wide.', slow: false}};
+  };
+  app.settings.unit = 'mm';
+  await add(picture());
+  await until(() => app.setup.session.current);
+  const field = () => all(SetupScreen(), ({type, props}) => type === 'input' && props['aria-label']?.startsWith('Width'))[0];
+  assert.equal(field().props.value, '80');
+  typeInto(field(), '60');
+  await until(() => app.setup.session.current);
+  assert.deepEqual([inSetup().width, field().props.value], [75, '60']);
+  click(SetupScreen(), 'Make it 90 mm wide');
+  assert.equal(inSetup().width, 112.5);
+  typeInto(field(), '900');
+  assert.equal(inSetup().width, 112.5);
+  assert.match(app.toasts.at(-1).text, /900 mm is far too big/);
+});
+
+test('nothing is said about stitches which are not up to date', async () => {
+  openEmpty();
+  let ready = nothing;
+  const answer = {grade: 'good', advice: '', slow: false};
+  answers['POST /api/stitch'] = (project) => new Promise((resolve) => { ready = () => resolve({...stitchesFor(project), verdict: answer}); });
+  await add(picture());
+  await until(() => ready !== nothing);
+  ready();
+  await until(() => app.setup.session.current);
+  assert.match(textOf(byClass(SetupScreen(), 'grade')), /This will sew well/);
+  assert.ok(!button(SetupScreen(), 'Looks good').props.disabled);
+  changePicture((item, settings) => { item.settings = {...settings, color_count: 3}; });
+  assert.match(textOf(byClass(SetupScreen(), 'grade')), /Looking at it again/);
+  assert.ok(button(SetupScreen(), 'Looks good').props.disabled);
+  // nobody has to wait for a slow picture
+  await until(() => app.setup.session.busy);
+  app.setup.session.busy.since -= 5000;
+  assert.ok(!button(SetupScreen(), 'Go on').props.disabled);
+});
+
+test('Back is called Cancel as soon as something would be lost', () => {
+  open({items: [newItem('picture', {file: 'dog.jpg', width: 80})]});
+  rememberFiles([picture()]);
+  adjustPicture(app.editor.project.items[0]);
+  button(SetupScreen(), 'Back');
+  changePicture((item, settings) => { item.settings = {...settings, detail: 0.9}; });
+  button(SetupScreen(), 'Cancel');
+});
+
+test('a picture which was only tried out is no deleted project, but it can come back', async () => {
+  await add(picture());
+  const {id} = app.editor.project;
+  await until(() => sent(`PUT /api/projects/${id}`).length);
+  await cancelSetup();
+  app.deleted = [{id, name: 'dog', deleted: 1}];
+  assert.doesNotMatch(textOf(StartScreen()), /deleted/i);
+  const {action} = app.toasts.at(-1);
+  assert.equal(action.label, 'Undo');
+  action.run();
+  await until(() => sent(`POST /api/projects/${id}/restore`).length);
+  app.projects = [];
+  assert.match(textOf(StartScreen()), /deleted/i);
+});
+
+// --------------------------------------------------------------------------------------------------------------- files
+
+test('a folder is opened like a zip file', async () => {
+  Object.assign(app.info, {picture_extensions: ['jpg', 'png'], design_extensions: ['dst', 'pes']});
+  const files = (...names) => names.map((name) => ({name}));
+  const chosen = (...names) => drops.choose(files(...names), 'Roses').map(({name}) => name);
+  assert.deepEqual(chosen('rose.dst', 'rose.PES', 'rose.jpg', 'leaf.dst', '.DS_Store', 'license.txt'), ['rose.PES', 'leaf.dst'], 'every design once');
+  assert.deepEqual(chosen('a.jpg', 'b.PNG', 'c.txt'), ['a.jpg', 'b.PNG']);
+  assert.throws(() => chosen('c.txt', '._a.jpg'), /no pictures or designs in the folder “Roses”/);
+  assert.throws(() => chosen(...Array.from({length: 21}, (_entry, index) => `${index}.pes`)), /21 designs in the folder “Roses”/);
+
+  // as the browser gives it: the folder itself is a file, too, and its content comes in parts
+  const file = (name) => ({isFile: true, isDirectory: false, name, file: (done) => done({name})});
+  const folder = (name, ...entries) => ({isFile: false, isDirectory: true, name, createReader: () => {
+    const parts = [entries.slice(0, 1), entries.slice(1), []];
+    return {readEntries: (done) => done(parts.shift())};
+  }});
+  const roses = folder('Roses', file('rose.dst'), folder('PES', file('rose.pes'), file('leaf.pes')));
+  const transfer = (...entries) => ({files: entries.map(({name}) => ({name})), items: entries.map((entry) => ({kind: 'file', webkitGetAsEntry: () => entry}))});
+  assert.deepEqual((await drops.dropped(transfer(roses, file('dog.jpg')))).map(({name}) => name), ['dog.jpg', 'rose.pes', 'leaf.pes']);
+  assert.deepEqual((await drops.dropped(transfer(file('dog.jpg')))).map(({name}) => name), ['dog.jpg']);
+});
+
+test('what can not be read is not sent', async () => {
+  const folder = {name: 'Roses', slice: () => ({arrayBuffer: async () => { throw new Error('NotFoundError'); }})};
+  await openFiles([folder]);
+  assert.equal(sent('POST /api/files').length, 0);
+  assert.match(app.toasts.at(-1).text, /Roses.*open it and drop/);
+  assert.equal(app.opening, null);
+});
+
+test('many files which can not be used are one message', async () => {
+  const errors = ['a.txt', 'b.txt', 'c.txt', 'd.txt'].map((name) => ({name, error: 'This is no picture.'}));
+  const design = {id: 'rose.pes', name: 'rose', type: 'design', width: 40, height: 40, note: ''};
+  answers['POST /api/files'] = () => ({files: [design], errors});
+  await openFiles([...errors, {name: 'rose.pes'}]);
+  assert.equal(app.toasts.length, 0);
+  const text = textOf(dialog());
+  for (const {name} of errors) assert.ok(text.includes(name), text);
+  assert.match(text, /4 of 5 files/);
+  assert.equal(app.editor.project.items.length, 1);
+});
+
+test('files which are dropped while others are opened are opened, too', async () => {
+  let finish = nothing;
+  answers['POST /api/stitch'] = (project) => stitchesFor(project, {bounds: [-15, -15, 15, 15]});
+  const design = (name) => ({id: `${name}.pes`, name, type: 'design', width: 30, height: 30, note: ''});
+  answers['POST /api/files'] = () => new Promise((resolve) => { finish = () => resolve({files: [design('rose')], errors: []}); });
+  const first = openFiles([{name: 'rose.pes'}]);
+  await until(() => finish !== nothing);
+  await openFiles([{name: 'leaf.pes'}]);
+  answers['POST /api/files'] = () => ({files: [design('leaf')], errors: []});
+  finish();
+  await first;
+  await until(() => app.editor?.project.items.length === 2);
+  assertSideBySide(app.editor.project.items.map((item) => ({...item, width: 30})), app.editor.project.hoop);
+});
+
+// --------------------------------------------------------------------------------------------------- threads and numbers
+
+const thread = (item, color, name, values = {}) => ({color, machine_name: name, stitches: 100, minutes: 1, hint: '', runs: [{item: item.id, points: [0, 0, 5, 5]}], ...values});
+
+function openWithThreads(...blocks) {
+  const item = newItem('design', {name: 'rose', file: 'rose.pes'});
+  const editor = open({items: [item]}, {blocks: blocks.map((values) => thread(item, ...values)), thread_changes: blocks.length - 1});
+  editor.preview.items[item.id].colors = blocks.map(([color]) => color);
+  editor.scene.load(editor.preview, editor.project);
+  editor.scene.sync(editor.project);
+  return editor;
+}
+
+test('a thread can be left out while the stitches are made', () => {
+  const editor = openWithThreads(['#ed171f', 'Red'], ['#000000', 'Black']);
+  recolor([{item: editor.project.items[0].id, source: '#ed171f'}], null);
+  const text = textOf(Panel());
+  assert.match(text, /Not stitched/);
+  assert.equal(byClass(Panel(), 'thread').length, 1);
+});
+
+test('a thread is called what it looks like, not what the machine calls it', () => {
+  openWithThreads(['#84583a', 'Amber Red', {looks: 'brown'}], ['#4a4a4a', 'Dark Gray', {looks: ''}], ['#6a6a6a', 'Dark Gray', {shade: 'lighter'}]);
+  const rows = byClass(Panel(), 'thread').map((row) => textOf(row));
+  assert.match(rows[0], /Brown “Amber Red” on the machine/);
+  assert.match(rows[1], /Dark Gray 100 stitches/);
+  assert.match(rows[2], /Dark Gray The lighter one of two/);
+});
+
+test('the steps at the machine have the same words', async () => {
+  const editor = openWithThreads(['#84583a', 'Amber Red', {looks: 'brown'}], ['#000000', 'Black']);
+  editor.preview.stats.topping = 'Water-soluble film';
+  answers['POST /api/export'] = () => ({file: 'rose.pes', place: 'Downloads', safe_to_unplug: false, note: ''});
+  openSend();
+  await click(dialog(), 'Save');
+  await until(() => /At the machine/.test(textOf(dialog())));
+  const text = textOf(dialog());
+  assert.match(text, /Start with the brown thread, the machine calls it “Amber Red”/);
+  assert.match(text, /Put water-soluble film on top/);
+  assert.match(textOf(Panel()), /Water-soluble film/);
+});
+
+test('the number of thread changes belongs to exactly this project', async () => {
+  const editor = openWithThreads(['#ed171f', 'Red'], ['#000000', 'Black'], ['#008777', 'Teal Green']);
+  const compared = [];
+  answers['POST /api/stitch'] = (project) => { compared.push(project); return stitchesFor(project, {thread_changes: 5}); };
+  assert.match(textOf(Panel()), /Same colors are stitched together/);
+  await until(() => editor.changes.size === 2);
+  assert.match(textOf(Panel()), /2 changes instead of 5/);
+  editor.change('Move', (project) => { project.items[0].x = 7; });
+  // nobody knows it before the new stitches are there
+  Object.defineProperty(editor, 'current', {value: false, configurable: true});
+  assert.match(textOf(Panel()), /Same colors are stitched together/);
+  assert.doesNotMatch(textOf(Panel()), /instead of/);
+  Object.defineProperty(editor, 'current', {value: true, configurable: true});
+  editor.preview = {...editor.preview, stats: {...editor.preview.stats, thread_changes: 3}};
+  Panel();
+  await until(() => compared.length === 2);
+  await until(() => /3 changes instead of 5/.test(textOf(Panel())));
+});
+
+test('the size of turned things is the one of their stitches', () => {
+  // a diamond: its box is a square which stands on a corner after turning it
+  const item = newItem('design', {name: 'diamond', file: 'diamond.pes', rotation: 45});
+  const project = {...newProject(), items: [item]};
+  const preview = stitchesFor(project, {bounds: [-20, -20, 20, 20], blocks: [thread(item, '#000000', 'Black', {runs: [{item: item.id, points: [-20, 0, 0, -20, 20, 0, 0, 20]}]})]});
+  // the stitches of the server are turned already
+  const cos = Math.SQRT1_2;
+  preview.blocks[0].runs[0].points = [[-20, 0], [0, -20], [20, 0], [0, 20]].flatMap(([x, y]) => [cos * (x - y), cos * (x + y)]);
+  preview.items[item.id] = {...info(item, 40, 40), rotation: 45};
+  const scene = new Scene(project);
+  scene.load(preview, project);
+  scene.sync(project);
+  const {width, height} = scene.around(project.items);
+  assert.deepEqual([width, height].map((value) => Math.round(value)), [28, 28]);
+});
+
+// ----------------------------------------------------------------------------------------------------- working in the hoop
+
+const boxes = (...names) => names.map((name) => newItem('design', {id: name, name, file: `${name}.pes`}));
+const order = (editor) => editor.project.items.map(({name}) => name).join('');
+
+test('a typed size of a text is reached, although its frame does not grow with it', () => {
+  const item = newItem('text', {settings: {text: 'M', font: 'script', height: 20, monogram: 'single', frame: 'circle'}});
+  // 6 mm of it are always the same
+  const widthOf = ({settings}) => 6 + 1.7 * settings.height;
+  const stitched = (project) => {
+    const half = widthOf(project.items[0]) / 2;
+    return [{bounds: [-half, -half, half, half], blocks: [thread(item, '#000000', 'Black', {runs: [{item: item.id, points: [-half, -half, half, half]}]})]}];
+  };
+  const editor = open({items: [item]}, ...stitched({items: [item]}));
+  app.settings.unit = 'mm';
+  typeInto(widthField(), '80');
+  for (let tries = 0; tries < 3; tries++) {
+    editor.scene.load(stitchesFor(editor.project, ...stitched(editor.project)), editor.project);
+    editor.scene.sync(editor.project);
+    Panel();
+  }
+  assert.ok(Math.abs(widthOf(editor.project.items[0]) - 80) < 0.3, `${widthOf(editor.project.items[0])}`);
+  assert.equal(editor.past.length, 1);
+  editor.undo();
+  assert.equal(editor.project.items[0].settings.height, 20);
+});
+
+test('the reason why nothing is saved can be read', async () => {
+  const editor = open();
+  answers['PUT /api/projects'] = () => new Error('Your disk is full. Delete something first.');
+  editor.change('Move', (project) => { project.items[0].x = 7; });
+  await until(() => editor.saved === 'failed');
+  const [state] = byClass(HoopScreen(), 'title-state');
+  assert.match(textOf(state), /Your disk is full\.$/);
+  assert.match(state.props.title, /Delete something first/);
+});
+
+test('several things are put on top together', () => {
+  const editor = open({items: boxes('a', 'b', 'c', 'd')});
+  const pick = (names) => editor.project.items.filter(({name}) => names.includes(name));
+  for (const [names, steps, expected] of [['ac', Infinity, 'bdac'], ['bd', -Infinity, 'bdac'], ['a', -1, 'badc'], ['b', 1, 'abdc'], ['dc', 1, 'abdc'], ['ab', Infinity, 'dcab'], ['dc', 1, 'adcb']]) {
+    editor.restack(pick(names), steps);
+    assert.equal(order(editor), expected, `${names} ${steps}`);
+  }
+});
+
+test('the menu copies and pastes', () => {
+  const editor = open({items: boxes('a', 'b')});
+  const menu = () => itemMenu([editor.project.items[0]]);
+  menu().find(({label}) => label === 'Copy').action();
+  menu().find(({label}) => label === 'Paste').action();
+  assert.equal(editor.project.items.length, 3);
+  copyItems([]);
+  pasteItems();
+  assert.equal(editor.project.items.length, 4, 'nothing to copy leaves what was copied before');
+});
+
+test('a project is called like what is in it', () => {
+  const editor = open({name: 'a', items: boxes('a', 'b')});
+  editor.restack([editor.project.items[0]], Infinity);
+  assert.equal(editor.project.name, 'a', 'another order is no other project');
+  editor.select(['a']);
+  editor.remove();
+  assert.equal(editor.project.name, 'b');
+  editor.select(['b']);
+  editor.remove();
+  assert.equal(editor.project.name, 'Untitled');
+  editor.undo();
+  editor.change('Rename', (project) => { project.name = 'For Mia'; });
+  editor.select(['b']);
+  editor.remove();
+  assert.equal(editor.project.name, 'For Mia');
+});
+
+test('the second click of a double click does not hit what the first one has brought', () => {
+  const target = (text) => { const found = {textContent: text, closest: (names) => (names.includes('button') ? found : null)}; return found; };
+  const at = (element, x = 10, detail = 1) => ({target: element, clientX: x, clientY: 10, detail});
+  const [send, close] = [target('Send to the machine'), target('Close')];
+  assert.equal(isSecondClick(at(send)), false);
+  assert.equal(isSecondClick(at(close)), true, 'another button is there now');
+  const undo = target('');
+  assert.deepEqual([200, 200, 200].map((x) => isSecondClick(at(undo, x))), [false, false, false], 'three steps back');
+  const watch = target('Watch it stitch');
+  assert.equal(isSecondClick(at(watch, 400)), false);
+  watch.textContent = 'Stop watching';
+  assert.equal(isSecondClick(at(watch, 400)), true, 'the same button does something else now');
+  assert.equal(isSecondClick(at(close, 600)), false, 'somewhere else');
+  assert.equal(isSecondClick(at(send, 600, 0)), false, 'with the keyboard');
 });

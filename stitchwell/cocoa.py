@@ -12,12 +12,14 @@ Import this only on a Mac.  It changes classes of pywebview 6.2, so look at webv
 import logging
 import os
 import subprocess
+from contextlib import contextmanager
 from functools import lru_cache
 from threading import Thread
-from typing import TYPE_CHECKING, Any, List
+from typing import TYPE_CHECKING, Any, Iterator, List
 
 import AppKit  # type: ignore[import-not-found]
 import Foundation  # type: ignore[import-not-found]
+import objc  # type: ignore[import-not-found]
 import UniformTypeIdentifiers  # type: ignore[import-not-found]
 from PyObjCTools import AppHelper  # type: ignore[import-not-found]
 from webview.menu import Menu, MenuAction, MenuSeparator
@@ -39,15 +41,36 @@ QUIT_REASON = int.from_bytes(b"why?", "big")
 PRINT_MARGIN = 36
 
 
+@contextmanager
+def careful(what: str) -> Iterator[None]:
+    """For everything macOS calls.  An error there can end the app, but it is not worth more than a line in the log."""
+    try:
+        yield
+    except Exception:
+        logger.exception("Can't %s", what)
+
+
 def prepare(app: "App") -> None:
     """Call this before the window is shown."""
-    _app_delegate(app)
-    _browser_delegate()
+    with careful("prepare the frame of the window"):
+        _allow_color_of_frame()
+    with careful("ask before the app ends"):
+        _app_delegate(app)
+    with careful("prepare the page"):
+        _browser_delegate()
     BrowserView._process_menu_items = _add_menu_items
     app.window.events.before_show += lambda: _place_window(app.window.native)
 
 
 # ---- the window ----
+
+def _allow_color_of_frame() -> None:
+    """pywebview gives a color to a part of the frame before it shows the window.  Apple never said that this part has a color, and
+    without it there would be no window at all."""
+    if not AppKit.NSView.instancesRespondToSelector_("setBackgroundColor:"):
+        nothing = objc.selector(lambda self, color: None, selector=b"setBackgroundColor:", signature=b"v@:@")
+        objc.classAddMethods(AppKit.NSView, [nothing])
+
 
 def _place_window(window: Any) -> None:
     AppKit.NSWindow.setAllowsAutomaticWindowTabbing_(False)
@@ -64,10 +87,11 @@ def save_settings() -> None:
 
 def show(window: Any) -> None:
     def run() -> None:
-        if window.native.isMiniaturized():
-            window.native.deminiaturize_(None)
-        window.native.makeKeyAndOrderFront_(None)
-        AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        with careful("show the window"):
+            if window.native.isMiniaturized():
+                window.native.deminiaturize_(None)
+            window.native.makeKeyAndOrderFront_(None)
+            AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
 
     if window and window.native:
         AppHelper.callAfter(run)
@@ -79,7 +103,8 @@ def _app_delegate(app: "App") -> None:
 
     class StitchwellAppDelegate(BrowserView.AppDelegate):
         def application_openURLs_(self, application: Any, urls: Any) -> None:
-            app.open_files([str(url.path()) for url in urls if url.isFileURL()])
+            with careful("open files"):
+                app.open_files([str(url.path()) for url in urls if url.isFileURL()])
 
         def applicationShouldHandleReopen_hasVisibleWindows_(self, application: Any, visible: bool) -> bool:
             show(app.window)
@@ -87,8 +112,10 @@ def _app_delegate(app: "App") -> None:
 
         def applicationShouldTerminate_(self, application: Any) -> int:
             """Quit, or the Mac shuts down.  The page needs a moment to save the last change."""
-            event = Foundation.NSAppleEventManager.sharedAppleEventManager().currentAppleEvent()
-            is_shutdown = event is not None and event.attributeDescriptorForKeyword_(QUIT_REASON) is not None
+            is_shutdown = False
+            with careful("see why the app has to quit"):
+                event = Foundation.NSAppleEventManager.sharedAppleEventManager().currentAppleEvent()
+                is_shutdown = event is not None and event.attributeDescriptorForKeyword_(QUIT_REASON) is not None
 
             def save() -> None:
                 can_end = app.save() or is_shutdown
@@ -115,23 +142,33 @@ def _browser_delegate() -> None:
         def webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler_(self, webview: Any, parameters: Any, frame: Any,
                                                                                    handler: Any) -> None:
             # pywebview looks for MIME types, but embroidery files have none
-            paths = _choose_files(bool(parameters.allowsMultipleSelection()))
+            paths: List[str] = []
+            with careful("choose files"):
+                paths = _choose_files(bool(parameters.allowsMultipleSelection()))
+            # WebKit ends the app if it gets no answer
             handler([Foundation.NSURL.fileURLWithPath_(path) for path in paths] or None)
 
         def _webView_printFrame_(self, webview: Any, frame: Any) -> None:
             # print() in a frame of the page
-            _print(webview, webview._printOperationWithPrintInfo_forFrame_(_print_info(), frame))
+            with careful("print"):
+                _print(webview, webview._printOperationWithPrintInfo_forFrame_(_print_info(), frame))
 
         def webViewWebContentProcessDidTerminate_(self, webview: Any) -> None:
             # macOS stops pages which need too much memory.  All work is saved, so it can go on.
             logger.warning("The page has crashed")
-            webview.reload()
+            with careful("load the page again"):
+                webview.reload()
 
     BrowserView.BrowserDelegate = StitchwellBrowserDelegate
-    BrowserView.print_webview = staticmethod(lambda webview: _print(webview, webview._printOperationWithPrintInfo_(_print_info())))
+    BrowserView.print_webview = staticmethod(_print_page)
 
 
 # ---- printing ----
+
+def _print_page(webview: Any) -> None:
+    with careful("print"):
+        _print(webview, webview._printOperationWithPrintInfo_(_print_info()))
+
 
 def _print_info() -> Any:
     """pywebview makes pages smaller until they fit, but a template must have the size of the embroidery."""
@@ -173,9 +210,8 @@ def _choose_files(several: bool) -> List[str]:
     panel.setCanChooseDirectories_(False)
     panel.setAllowsMultipleSelection_(several)
     panel.setMessage_("Choose a photo, a drawing or an embroidery design")
-    types = file_types()
-    if types:
-        panel.setAllowedContentTypes_(types)
+    with careful("find the types of files"):
+        panel.setAllowedContentTypes_(file_types())
     if panel.runModal() != AppKit.NSModalResponseOK:
         return []
     return [str(url.path()) for url in panel.URLs()]
@@ -216,22 +252,28 @@ def _show_log_files() -> None:
 
 def _add_menu_items(self: Any, entries: List[Any], menu: Any) -> None:
     """Like the function in pywebview, but with keys and with what macOS does itself."""
-    application = AppKit.NSApplication.sharedApplication()
-    if menu.title() == "Window":
-        application.setWindowsMenu_(menu)
-    elif menu.title() == "Help":
-        application.setHelpMenu_(menu)
+    with careful("make this one of the menus which macOS knows"):
+        application = AppKit.NSApplication.sharedApplication()
+        if menu.title() == "Window":
+            application.setWindowsMenu_(menu)
+        elif menu.title() == "Help":
+            application.setHelpMenu_(menu)
     for number, entry in enumerate(entries):
-        if isinstance(entry, MenuSeparator):
-            menu.addItem_(AppKit.NSMenuItem.separatorItem())
-            continue
-        menu.addItem_(_menu_item(entry, f"{menu.title()}.{number}", entry.key))
-        if entry.key == "+":
-            # The plus is on the key with "=", and nobody wants to press Shift for it
-            other = _menu_item(entry, f"{menu.title()}.{number}", "=")
-            other.setHidden_(True)
-            other.setAllowsKeyEquivalentWhenHidden_(True)
-            menu.addItem_(other)
+        with careful("add an entry to a menu"):
+            _add_menu_item(menu, entry, f"{menu.title()}.{number}")
+
+
+def _add_menu_item(menu: Any, entry: Any, action: str) -> None:
+    if isinstance(entry, MenuSeparator):
+        menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        return
+    menu.addItem_(_menu_item(entry, action, entry.key))
+    if entry.key == "+":
+        # The plus is on the key with "=", and nobody wants to press Shift for it
+        other = _menu_item(entry, action, "=")
+        other.setHidden_(True)
+        other.setAllowsKeyEquivalentWhenHidden_(True)
+        menu.addItem_(other)
 
 
 def _menu_item(entry: Any, action: str, key: str) -> Any:
@@ -251,4 +293,8 @@ def _menu_item(entry: Any, action: str, key: str) -> Any:
 
 def send_to_text(selector: str) -> None:
     """Let macOS do it in the text field which is edited."""
-    AppHelper.callAfter(AppKit.NSApplication.sharedApplication().sendAction_to_from_, selector, None, None)
+    def run() -> None:
+        with careful(f"send {selector}"):
+            AppKit.NSApplication.sharedApplication().sendAction_to_from_(selector, None, None)
+
+    AppHelper.callAfter(run)

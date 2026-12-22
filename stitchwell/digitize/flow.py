@@ -12,7 +12,18 @@ import numpy as np
 
 
 def _sample(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    return cv2.remap(image, x.astype(np.float32), y.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.remap(image, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _blurred(image: np.ndarray, sigma: float) -> np.ndarray:
+    """A strong blur needs a lot of time, and nobody sees whether it was made from a smaller copy."""
+    smaller = int(min(sigma / 4, 8))
+    if smaller < 2:
+        return cv2.GaussianBlur(image, (0, 0), sigma)
+    height, width = image.shape[:2]
+    size = max(1, round(width / smaller)), max(1, round(height / smaller))
+    small = cv2.GaussianBlur(cv2.resize(image, size, interpolation=cv2.INTER_AREA), (0, 0), sigma / smaller)
+    return cv2.resize(small, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
 def _grid(size: Tuple[int, ...]) -> Tuple[np.ndarray, np.ndarray]:
@@ -35,7 +46,7 @@ def directions(lab: np.ndarray, sigma: float, wide: float = 0.0, slant: Union[fl
     total = cv2.GaussianBlur(tensor, (0, 0), sigma)
     if wide:
         for factor, weight in ((0.35, 0.3), (1.0, 0.1)):
-            total += weight * cv2.GaussianBlur(tensor, (0, 0), wide * factor)
+            total += weight * _blurred(tensor, wide * factor)
     if np.any(slant):
         # from the lower left to the upper right
         total += np.asarray(slant, dtype=np.float32)[..., None] * np.array([0.8, 0.2, 0.4], dtype=np.float32)
@@ -46,17 +57,21 @@ def directions(lab: np.ndarray, sigma: float, wide: float = 0.0, slant: Union[fl
 def along(image: np.ndarray, flow: np.ndarray, sigma: float) -> np.ndarray:
     """The average along the lines of the flow."""
     x, y = _grid(image.shape)
-    total, weights = image.copy(), 1.0
+    total, weights = image.astype(np.float32), 1.0
     for side in (1, -1):
-        px, py, step = x, y, flow * side
+        px, py = x.copy(), y.copy()
+        dx, dy = flow[..., 0] * np.float32(side), flow[..., 1] * np.float32(side)
         for number in range(1, round(2.2 * sigma) + 1):
-            px, py = px + step[..., 0], py + step[..., 1]
+            px += dx
+            py += dy
             weight = float(np.exp(-0.5 * (number / sigma) ** 2))
-            total += weight * _sample(image, px, py)
+            cv2.scaleAdd(_sample(image, px, py), weight, total, total)
             weights += weight
-            following = _sample(flow, px, py)
-            step = following * np.where((following * step).sum(axis=2) < 0, -1, 1)[..., None]
-    return total / weights
+            next_x, next_y = cv2.split(_sample(flow, px, py))
+            # the direction of a line has no sign
+            sign = np.copysign(np.float32(1), next_x * dx + next_y * dy)
+            dx, dy = next_x * sign, next_y * sign
+    return total / np.float32(weights)
 
 
 def across(image: np.ndarray, flow: np.ndarray, sigmas: Tuple[float, ...]) -> Tuple[np.ndarray, ...]:
@@ -86,8 +101,10 @@ def calm(lab: np.ndarray, sigma: float, rounds: int = 3, sharp: float = 9.0) -> 
         reach = int(np.ceil(2.0 * sigma))
         for offset in [*range(-reach, 0), *range(1, reach + 1)]:
             sample = _sample(result, x - flow[..., 1] * offset, y + flow[..., 0] * offset)
-            weight = np.exp(-0.5 * (offset / sigma) ** 2 - ((sample - result) ** 2).sum(axis=2) / (2 * sharp ** 2))
-            total += weight[..., None] * sample
+            step = sample - result
+            distance = np.einsum("ijk,ijk->ij", step, step)
+            weight = cv2.exp(distance / (-2 * sharp ** 2) + float(-0.5 * (offset / sigma) ** 2))
+            total += cv2.multiply(sample, cv2.merge([weight] * 3))
             weights += weight
         result = total / weights[..., None]
     return result
@@ -111,7 +128,7 @@ def guided(values: np.ndarray, guide: np.ndarray, radius: float, noise: float = 
     result = np.empty_like(values)
     for number in range(values.shape[2]):
         shared = mean(guide * values[..., number:number + 1]) - middle * average[..., number:number + 1]
-        slope = np.einsum("...ij,...j->...i", inverse, shared)
-        offset = average[..., number] - (slope * middle).sum(axis=2)
-        result[..., number] = (mean(slope) * guide).sum(axis=2) + cv2.blur(offset, size)
+        slope = np.einsum("yxij,yxj->yxi", inverse, shared)
+        offset = average[..., number] - np.einsum("yxi,yxi->yx", slope, middle)
+        result[..., number] = np.einsum("yxi,yxi->yx", mean(slope), guide) + cv2.blur(offset, size)
     return result

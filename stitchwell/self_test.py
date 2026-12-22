@@ -159,7 +159,16 @@ class _Test:
 
     def mac(self) -> str:
         """The parts of macOS.  Only what can be used without a window."""
-        from . import cocoa, native
+        # Without this there is no window
+        importlib.import_module("webview.platforms.cocoa")
+        from . import native
+        try:
+            from . import cocoa
+            types = f"{len(cocoa.file_types())} types of files"
+        except Exception:
+            # No reason not to install it: the app starts without it, too.  check_on_mac.sh looks for these words
+            traceback.print_exc()
+            types = "NOTHING of cocoa.py works"
         mask = native.subject_mask(str(self.service.files_dir / "photo.jpg"))
         found = "not found" if mask is None else "found"
-        return f"{len(cocoa.file_types())} types of files, {len(native.drives())} USB sticks, subject of the photo {found}"
+        return f"{types}, {len(native.drives())} USB sticks, subject of the photo {found}"

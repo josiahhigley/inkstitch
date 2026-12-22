@@ -61,7 +61,9 @@ function Toolbar() {
     delete input.dataset.typing;
     input.value = editor.project.name;
   };
-  const saved = {saved: 'Saved', saving: 'Saving…', failed: 'Not saved, trying again…'}[editor.saved];
+  // the first sentence is the reason, the rest is what she can do
+  const reason = editor.saved === 'failed' && editor.saveProblem?.match(/^.*?[.!?](?=\s|$)/)?.[0];
+  const saved = {saved: 'Saved', saving: 'Saving…', failed: `Not saved, trying again… ${reason || ''}`.trim()}[editor.saved];
   return h('header', {class: 'toolbar'},
     Button({label: 'Projects', icon: 'chevronLeft', kind: 'plain', onClick: goHome}),
     h('span', {class: 'divider'}),
@@ -80,7 +82,7 @@ function Toolbar() {
           }
         },
       }),
-      h('span', {class: classes('title-state', editor.saved), role: editor.saved === 'failed' ? 'alert' : undefined}, saved)),
+      h('span', {class: classes('title-state', editor.saved), role: editor.saved === 'failed' ? 'alert' : undefined, title: editor.saved === 'failed' ? editor.saveProblem : undefined}, saved)),
     Button({
       label: player.active ? 'Stop watching' : 'Watch it stitch', icon: player.active ? 'close' : 'play', kind: 'plain', disabled: !editor.preview?.blocks.length,
       onClick: () => (player.active ? player.close() : player.open(editor)),
@@ -247,17 +249,20 @@ export function itemMenu(items) {
       {label: 'Add photo or design…', action: () => chooseFiles()},
       {label: 'Add name or monogram…', action: () => openLettering()},
       '-',
+      ...(clipboard.length ? [{label: 'Paste', shortcut: `${keys.command}V`, action: () => pasteItems()}] : []),
       {label: 'Select all', shortcut: `${keys.command}A`, disabled: !editor.project.items.length, action: () => selectAll()},
       {label: 'Fit the hoop on the screen', shortcut: `${keys.command}0`, action: () => stage.fit()},
     ];
   }
   const [item] = items;
   const single = items.length === 1;
-  const last = editor.project.items.length - 1;
-  const position = editor.project.items.indexOf(item);
+  const count = editor.project.items.length;
+  const isAt = (start) => editor.project.items.slice(start, start + items.length).every((entry) => items.includes(entry));
   return [
     ...(single && item.type === 'text' ? [{label: 'Edit text…', action: () => openLettering({item})}, '-'] : []),
     ...(single && item.type === 'picture' ? [{label: 'Adjust picture…', action: () => adjustPicture(item)}, '-'] : []),
+    {label: 'Copy', shortcut: `${keys.command}C`, action: () => copyItems(items)},
+    ...(clipboard.length ? [{label: 'Paste', shortcut: `${keys.command}V`, action: () => pasteItems()}] : []),
     {label: 'Duplicate', shortcut: `${keys.command}D`, action: () => editor.duplicate(items)},
     ...(single ? [{label: 'Rename', action: () => renameItem(item)}] : []),
     {label: items.every((entry) => entry.hidden) ? 'Show' : 'Hide', action: () => editor.hide(items, !items.every((entry) => entry.hidden))},
@@ -267,11 +272,23 @@ export function itemMenu(items) {
     {label: 'Turn right', action: () => editor.turn(items, 90)},
     {label: 'Turn left', action: () => editor.turn(items, -90)},
     {label: 'Flip', action: () => editor.flip(items)},
-    ...(single && last > 0 ? ['-', {label: 'Put on top', disabled: position === last, action: () => editor.move(item.id, last)},
-      {label: 'Put below everything', disabled: position === 0, action: () => editor.move(item.id, 0)}] : []),
+    ...(count > items.length ? ['-', {label: 'Put on top', shortcut: `${keys.shift}${keys.command}]`, disabled: isAt(count - items.length), action: () => editor.restack(items, Infinity)},
+      {label: 'Put below everything', shortcut: `${keys.shift}${keys.command}[`, disabled: isAt(0), action: () => editor.restack(items, -Infinity)}] : []),
     '-',
     {label: 'Delete', shortcut: '⌫', danger: true, action: () => editor.remove(items)},
   ];
+}
+
+let clipboard = [];
+
+export function copyItems(items = app.editor.selected) {
+  if (items.length) clipboard = items;
+}
+
+export function pasteItems() {
+  if (!clipboard.length) return;
+  clipboard = app.editor.copies(clipboard, 6);
+  app.editor.addItems(clipboard, 'Paste');
 }
 
 export function selectAll() {

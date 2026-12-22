@@ -5,17 +5,17 @@
 
 // The quick review beside the hoop: fabric, size, threads, checks and the summary
 
-import {api} from './api.js';
+import {api, isOutdated} from './api.js';
 import {openDetails} from './details.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
-import {adjustPicture} from './flow.js';
+import {adjustPicture, placeFreely} from './flow.js';
 import {resizeHint} from './hoop.js';
 import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
 import {openSend} from './send.js';
 import {itemName, pictureSettings} from './session.js';
-import {app, fabricOf, said, setSetting, stabilizerOf, unit} from './state.js';
+import {app, fabricOf, said, setSetting, stabilizerOf, toppingOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, isThread, stiffness, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
@@ -34,6 +34,7 @@ export function Panel() {
   const steps = threadSteps(editor);
   const empty = !editor.project.items.length;
   compareChanges(editor);
+  keepTypedSize(editor);
   return h('aside', {class: 'panel', 'aria-label': 'Quick review', inert: app.player.active},
     h('div', {class: classes('panel-scroll', editor.busy && 'waiting')},
       FabricSection(),
@@ -49,7 +50,7 @@ export function Panel() {
 function FabricSection() {
   const {project} = app.editor;
   const fabric = fabricOf(project);
-  const facts = [['layers', 'Stabilizer', stabilizerOf(app.editor)], ['film', 'On top', fabric.topping], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', said(fabric.tip || fabric.hooping)]];
+  const facts = [['layers', 'Stabilizer', stabilizerOf(app.editor)], ['film', 'On top', toppingOf(app.editor)], ['needle', 'Needle', fabric.needle], ['hoop', 'Hooping', said(fabric.tip || fabric.hooping)]];
   return h('section', {class: 'panel-section', 'aria-label': 'Fabric'},
     h('h2', null, 'Fabric'),
     h('button', {type: 'button', class: 'fabric-now', 'aria-haspopup': 'dialog', onClick: (event) => openPopover({
@@ -117,15 +118,29 @@ let typed = null;
 const typedKey = () => JSON.stringify(app.editor.targets.map(({id, width, rotation, settings}) => [id, width, rotation, settings]));
 const shownSize = (size, side) => (typed?.side === side && Math.abs(typed.wanted - size[side]) < 0.5 && typed.key === typedKey() ? typed.wanted : size[side]);
 
+// What the fields show: everything together, or the width and height of the items themselves
+const sizeNow = (editor) => (editor.selected.length ? editor.scene.size(editor.targets) : editor.scene.around(editor.targets));
+
+// The frame of a monogram has lines and gaps which don't get larger with the letters, so the first try isn't exactly as wide as asked for
+function keepTypedSize(editor) {
+  if (!typed?.tries || !editor.current || typed.key !== typedKey()) return;
+  const items = editor.targets;
+  const size = sizeNow(editor);
+  typed.tries--;
+  if (items.some(({type}) => type !== 'text') || !size || Math.abs(size[typed.side] - typed.wanted) < 0.2) return;
+  editor.correct(items, typed.wanted / size[typed.side]);
+  typed.key = typedKey();
+}
+
 // side: 'width' or 'height', wanted: what was typed, in mm
 function resizeTo(side, wanted) {
   const {editor} = app;
   const items = editor.targets;
-  const size = editor.scene.size(items);
+  const size = sizeNow(editor);
   if (isSensible(size, wanted / size[side])) {
     dismiss('size');
     resizeBy(wanted / size[side]);
-    typed = {side, wanted, key: typedKey()};
+    typed = {side, wanted, key: typedKey(), tries: 2};
     return;
   }
   // it is easy to forget which unit is chosen
@@ -147,7 +162,7 @@ function SizeSection() {
   const items = editor.targets;
   const shown = unit();
   const heading = editor.selected.length === 1 ? `Size of “${itemName(editor.selected[0])}”` : editor.selected.length ? `Size of ${editor.selected.length} items` : 'Size';
-  const size = editor.scene.size(items);
+  const size = sizeNow(editor);
   const single = items.length === 1 ? items[0] : null;
   const field = (label, side, value = shownSize(size, side)) => Field({
     label, value: inUnit(value, shown), suffix: shown, 'aria-label': `${label} in ${shown === 'mm' ? 'millimeters' : 'inches'}`, inputmode: 'decimal',
@@ -184,28 +199,35 @@ function SizeSection() {
 
 let threadDrag = null;
 
-// How many thread changes there are with the other setting of the switch
+// How many thread changes a project has.  sort: another setting of the switch
+const comparisonKey = ({items, share_threads: share, fabric, sort_colors: now}, sort = now) => JSON.stringify([items.filter((item) => !item.hidden), sort, share, fabric]);
+
 const askForComparison = debounce(async (editor, key) => {
-  if (editor.closed || editor.busy || editor.compared?.key === key) return;
   const {project} = editor;
-  editor.compared = {key, changes: null};
+  const stop = () => { if (editor.comparing === key) editor.comparing = null; };
+  if (editor.closed || !editor.current || comparisonKey(project, !project.sort_colors) !== key) {
+    // it is asked again as soon as the stitches are there
+    stop();
+    return;
+  }
   try {
     const {stats} = await api.stitch({...project, id: `${project.id}-compare`, sort_colors: !project.sort_colors});
-    if (editor.compared.key === key) editor.compared.changes = stats.thread_changes;
+    editor.changes.set(key, stats.thread_changes);
     app.update();
-  } catch {
-    // only a nice detail
+  } catch (error) {
+    // only a nice detail, but sometimes the server just needs more time
+    if (isOutdated(error)) stop();
   }
 }, 900);
 
 function compareChanges(editor) {
   const {preview, project} = editor;
-  if (!preview || preview.blocks.length < 2 || editor.busy) return;
-  const key = JSON.stringify([project.items.filter((item) => !item.hidden), project.sort_colors, project.share_threads, project.fabric]);
-  if (editor.compared?.key !== key && editor.comparing !== key) {
-    editor.comparing = key;
-    askForComparison(editor, key);
-  }
+  if (!preview || !editor.current) return;
+  editor.changes.set(comparisonKey(project), preview.stats.thread_changes);
+  const key = comparisonKey(project, !project.sort_colors);
+  if (preview.blocks.length < 2 || editor.changes.has(key) || editor.comparing === key) return;
+  editor.comparing = key;
+  askForComparison(editor, key);
 }
 
 function ThreadSection(steps) {
@@ -233,11 +255,9 @@ function ThreadSection(steps) {
 
 function FewerChanges() {
   const {editor} = app;
-  const {project, preview, compared} = editor;
-  const now = preview?.stats.thread_changes;
-  const other = compared?.changes ?? null;
-  const [few, many] = project.sort_colors ? [now, other] : [other, now];
-  const detail = other === null ? 'Same colors are stitched together' : few < many ? `${plural(few, 'change')} instead of ${many}` : 'There are as few as possible already';
+  const {project} = editor;
+  const [few, many] = [true, false].map((sort) => editor.changes.get(comparisonKey(project, sort)));
+  const detail = few === undefined || many === undefined ? 'Same colors are stitched together' : few < many ? `${plural(few, 'change')} instead of ${many}` : 'There are as few as possible already';
   return Switch({label: 'Fewer thread changes', detail, checked: project.sort_colors, onChange: (value) => editor.change('Sort the threads', (next) => { next.sort_colors = value; })});
 }
 
@@ -260,7 +280,7 @@ export function recolor(uses, color) {
 
 function ThreadRow(steps, step, position, selected) {
   const {editor} = app;
-  const {name} = step;
+  const name = step.looks || step.name;
   const others = steps.filter((other) => other.color !== step.color && other.sameAs === undefined && isThread(other.name));
   const again = step.sameAs !== undefined && steps.findIndex((other) => other.index === step.sameAs) + 1;
   const dim = selected && !step.uses.some((use) => selected.has(use.item));
@@ -273,7 +293,7 @@ function ThreadRow(steps, step, position, selected) {
     {label: 'Change thread…', action: () => pick(anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`))},
     {label: 'Don’t stitch this color', action: () => recolor(usesOf(steps, step), null)},
     ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
-      label: other.name, color: other.color, action: () => recolor(usesOf(steps, step), other.color),
+      label: other.looks || other.name, color: other.color, action: () => recolor(usesOf(steps, step), other.color),
     }))] : []),
   ], name);
   return h('li', {
@@ -290,7 +310,7 @@ function ThreadRow(steps, step, position, selected) {
     type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
     onFocus: () => light(step.index), onBlur: () => light(-1),
   }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
-  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : `${number(step.stitches)} stitches`))),
+  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : step.looks ? `“${step.name}” on the machine` : step.shade ? `The ${step.shade} one of two` : `${number(step.stitches)} stitches`))),
   h('span', {class: 'thread-time'}, duration(step.minutes))),
   IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
 }
@@ -364,10 +384,12 @@ function Direction(uses) {
 
 export function CheckList(checks, onFix = null) {
   const {editor} = app;
+  const covering = ({id, item}) => id === 'covered' && editor.item(item);
   return h('ul', {class: 'checks'}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
     h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, said(check.title)), check.detail && h('p', null, said(check.detail)),
-      check.fix && Button({label: said(check.fix.label), small: true, onClick: () => { editor.fix(check); onFix?.(); }})))));
+      check.fix ? Button({label: said(check.fix.label), small: true, onClick: () => { editor.fix(check); onFix?.(); }}) :
+        covering(check) && Button({label: 'Find a free place', small: true, onClick: () => { placeFreely(covering(check)); onFix?.(); }})))));
 }
 
 function CheckSection() {

@@ -233,11 +233,12 @@ class ContractTest(ServerTest):
         preview = self.ok("POST", "/api/stitch", self.design())
         self.assertEqual(set(preview), {"blocks", "stats", "checks", "verdict", "items"})
         self.assertEqual(set(preview["blocks"][0]), {
-            "color", "machine_name", "machine_color", "stop", "trims", "stitches", "minutes", "thread_length", "hint", "runs"})
+            "color", "machine_name", "machine_color", "looks", "shade", "number", "stop", "trims", "stitches", "minutes", "thread_length", "hint",
+            "runs"})
         self.assertEqual(set(preview["blocks"][0]["runs"][0]), {"item", "points"})
         self.assertEqual(set(preview["stats"]), {
             "stitches", "width", "height", "thread_changes", "trims", "bounds", "stiffness", "minutes", "stitching_minutes", "changing_minutes",
-            "longest_minutes", "thread_length", "bobbin_length", "bobbins", "stabilizer", "offset"})
+            "longest_minutes", "thread_length", "bobbin_length", "bobbins", "stabilizer", "topping", "offset"})
         self.assertEqual(set(preview["items"]["item0"]), {"width", "height", "natural_width", "natural_height", "colors", "notes", "errors", "grade",
                                                           "advice", "background_removed", "part"})
         self.assertEqual((preview["stats"]["width"], preview["stats"]["height"], preview["stats"]["thread_changes"]), (60, 80, 1))
@@ -260,7 +261,7 @@ class ContractTest(ServerTest):
         saved = self.ok("PUT", "/api/projects/contract", project)
         self.assertEqual(set(saved), {"id", "changed"})
         listed = {"id": "contract", "name": "Emma's bib", "changed": saved["changed"], "width": 60, "height": 80}
-        self.assertEqual(self.ok("GET", "/api/projects"), {"projects": [listed]})
+        self.assertEqual(self.ok("GET", "/api/projects"), {"projects": [listed], "problem": ""})
         self.assertEqual(self.ok("GET", "/api/projects/contract"), project)
 
         picture = self.call("GET", "/api/projects/contract/thumbnail")
@@ -268,7 +269,11 @@ class ContractTest(ServerTest):
         self.assertEqual(self.call("GET", "/api/projects/contract/thumbnail", headers={"If-None-Match": picture.headers["ETag"]}).status, 304)
 
         self.ok("DELETE", "/api/projects/contract")
-        self.assertEqual(self.ok("GET", "/api/projects"), {"projects": []})
+        damaged = next(self.folder.rglob("contract.png")).parent / "damaged.json"
+        damaged.write_bytes(b"{")
+        self.assertEqual(set(self.ok("GET", "/api/projects?trash=1")), {"projects"})
+        self.assertIn("One project could not be read any more.", self.ok("GET", "/api/projects")["problem"])
+        self.assertEqual(self.ok("GET", "/api/projects"), {"projects": [], "problem": ""})
         self.assertEqual(self.ok("GET", "/api/projects?trash=1")["projects"], [listed])
         self.assert_error(self.call("GET", "/api/projects/contract"), 404)
         self.assert_error(self.call("PUT", "/api/projects/contract", project), 409, "trash")

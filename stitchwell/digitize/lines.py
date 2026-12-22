@@ -25,6 +25,8 @@ from .skeleton import Graph, center_lines, direction_from, radius_at
 STEP_MM = 0.2
 # Nobody sees that one line is this much wider than another one
 ALIKE, ALIKE_BY_HAND = 1.15, 1.6
+# The end of a line which turns more than this into a corner is wrong
+CORNER_TURN = np.radians(12)
 
 
 @dataclass
@@ -449,6 +451,8 @@ def _extend_to_tips(strand: Strand, art: LineArt, mask: np.ndarray, ppm: float) 
         return
     for _turn in range(2):
         node = strand.stops[-1][1]
+        if art.free.get(node):
+            _leave_corner(strand)
         radius = strand.widths[-1] / 2
         if art.free.get(node) or _only_ends(art, node):
             is_corner = sum(node in (other.stops[0][1], other.stops[-1][1]) for other in art.strands) < 3
@@ -462,6 +466,28 @@ def _extend_to_tips(strand: Strand, art: LineArt, mask: np.ndarray, ppm: float) 
         flipped = strand.turned()
         strand.points, strand.widths, strand.stops, strand.ends, strand.shifts = (
             flipped.points, flipped.widths, flipped.stops, flipped.ends, flipped.shifts)
+
+
+def _leave_corner(strand: Strand) -> None:
+    """The center line of a stripe which is cut off at an angle turns into one of its corners, and the last stitches would turn with it."""
+    to_end = lengths(strand.points)[-1] - lengths(strand.points)
+    # it starts to turn earlier if the corner is sharper
+    for size in (0.75, 1.2):
+        parts = [np.flatnonzero(to_end >= part * size * strand.widths) for part in (1, 2, 3)]
+        if not all(len(part) for part in parts):
+            return
+        last, middle, first = (int(part[-1]) for part in parts)
+        if not strand.stops[-2][0] < last or not first < middle < last:
+            return
+        points = strand.points[[first, middle, last, -1]]
+        directions = np.arctan2(*np.diff(points, axis=0).T[::-1])
+        before, turn = np.abs((np.diff(directions) + np.pi) % (2 * np.pi) - np.pi)
+        # a line which was bent before is meant to be round, and the end of a hook reaches farther to the side than the stripe
+        aside = np.sin(turn) * np.hypot(*(points[3] - points[2]))
+        if turn > max(CORNER_TURN, 3 * before) and aside < 0.5 * strand.widths[last]:
+            strand.points, strand.widths, strand.shifts = (values[:last + 1] for values in (strand.points, strand.widths, strand.shifts))
+            strand.stops[-1] = (last, strand.stops[-1][1])
+            return
 
 
 def _is_ring(strand: Strand) -> bool:

@@ -216,6 +216,37 @@ class SketchTest(TestCase):
             self.assertEqual(expected, len(dark), colors)
             self.assertTrue(all(tone is tones[-1] for tone in dark), colors)
 
+    def test_neck_in_the_shade_is_skin(self) -> None:
+        """It was hatched with orange zigzags like clothes."""
+        ppm, size = 2.0, (400, 300)
+        lab = np.zeros((*size, 3), dtype=np.float32)
+        lab[...] = (80, -5, -20)
+        cv2.rectangle(lab, (0, 280), (300, 400), (40.0, 10.0, -35.0), -1)
+        cv2.rectangle(lab, (110, 180), (190, 300), (46.0, 21.0, 27.0), -1)
+        cv2.ellipse(lab, (150, 130), (70, 90), 0, 0, 360, (72.0, 14.0, 18.0), -1)
+        face = cv2.ellipse(np.zeros(size, dtype=np.uint8), (150, 130), (70, 90), 0, 0, 360, 1, -1) > 0
+        everywhere, nowhere = np.ones(size, dtype=bool), np.zeros(size, dtype=bool)
+        study = Study(ppm, everywhere, lab, np.ones(size), lab[..., 0], directions(lab, ppm), np.zeros(size), False)
+        color = np.array((72.0, 14.0, 18.0))
+        people = People([Tone(color, color, face)], None, face, nowhere, nowhere)
+        plan = sketch.Plan(study, np.ones(size), np.ones(size), people, nowhere, nowhere, ppm)
+        skin = sketch._skin_of(plan)
+        self.assertGreater(skin[225:295, 115:185].mean(), 0.95)
+        self.assertLess(skin[310:].mean(), 0.01)
+        self.assertLess(skin[:200, :60].mean(), 0.01)
+
+    def test_no_thread_for_a_handful_of_stitches(self) -> None:
+        def layer(color: Tuple[float, float, float], length: float) -> Tuple[sketch.Layer, List[List[chains.Step]]]:
+            return sketch.Layer(np.array(color)), [[(chains.Line(np.array([[0.0, 0.0], [length, 0.0]])), True)]]
+
+        brown, light_brown, green, dark = (55.0, 20.0, 30.0), (62.0, 18.0, 32.0), (60.0, -40.0, 30.0), (20.0, 5.0, 5.0)
+        kept = sketch._without_rare_threads([layer(light_brown, 40), layer(green, 60), layer(brown, 900), layer(dark, 3000)])
+        self.assertEqual([tuple(found.color) for found, _chains in kept], [brown, dark])
+        # what looks nearly the same is stitched with the other thread, and a green line would be wrong in brown
+        self.assertEqual([len(parts) for _found, parts in kept], [2, 1])
+        # the lines themselves stay, however few they are
+        self.assertEqual(len(sketch._without_rare_threads([layer(green, 60), layer(dark, 50)])), 1)
+
     def test_no_stray_marks_in_a_face(self) -> None:
         """A short crease beside an eye looks like a mistake, the rim of glasses doesn't."""
         ppm, size = 4.0, (480, 400)

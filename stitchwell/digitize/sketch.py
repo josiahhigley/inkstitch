@@ -19,11 +19,11 @@ from ..fabrics import Fabric
 from ..model import PictureSettings
 from . import features, flow, strokes, subject
 from .chains import Line, Step, bent, connected, to_shape, value_of
-from .color import difference, to_hex
+from .color import difference, norm, to_hex
 from .curves import lengths, resample, smooth_open_line
 from .faces import Face, important, maybe_animals
 from .features import Features
-from .masks import closed, components, distance_inside, grow, opened
+from .masks import closed, components, distance_inside, grow, opened, parts_of
 from .photo import PREFERRED, People, Study, Tone, chosen_tones, find_colors, find_palette, ink_color, look_at, near_subject, people_of, study
 from .picture import Picture
 from .shapes import Maker
@@ -51,6 +51,8 @@ CONNECT_MM = 2.2
 MOST_PIECES = 24
 # but there is room for so many which are not a part of a face or the outline
 FEWEST_OTHERS = 16
+# A thread for less than this (mm, share of all lines) isn't worth the change, another one which differs less than this can do it (CIEDE2000)
+RARE_MM, RARE_SHARE, NEARLY_SAME = 180.0, 0.04, 25.0
 # the tufts of a fur: how far they stand out, and how long they are (mm)
 TUFT, TUFT_LENGTH = 1.2, 8.0
 # distance of the strokes in dark and in light fur (mm)
@@ -133,7 +135,7 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     layers = tones(plan, list(zip(people, portraits)), pen, settings, ink, maker) if hatching else [ink]
     drawn = [(layer, _connected(layer, maker)) for layer in layers]
     _drop_small_pieces([chains for _layer, chains in drawn])
-    for layer, chains in drawn:
+    for layer, chains in _without_rare_threads(drawn):
         shape = to_shape(chains, to_hex(layer.color), fabric)
         if shape is not None:
             # a thread from the nose to the mouth would be seen
@@ -181,6 +183,24 @@ def _drop_small_pieces(drawn: List[List[List[Step]]]) -> None:
     smallest = max(LONG, others[-room] if len(others) > room else 0.0)
     for chains in drawn:
         chains[:] = [chain for chain in chains if value_of(chain) >= smallest]
+
+
+def _without_rare_threads(drawn: List[Tuple[Layer, List[List[Step]]]]) -> List[Tuple[Layer, List[List[Step]]]]:
+    """Nobody wants to change the thread for a handful of stitches: they get the closest color which is there anyway, or are left out."""
+    used = [(layer, chains) for layer, chains in drawn if chains]
+    sizes = [sum(_length_of(chain) for chain in chains) for _layer, chains in used]
+    enough = max(RARE_MM, RARE_SHARE * sum(sizes))
+    result = [(layer, chains) for (layer, chains), size in zip(used, sizes) if size >= enough or layer is drawn[-1][0]]
+    for layer, chains in used:
+        if result and all(layer is not other for other, _chains in result):
+            off = [float(difference(layer.color, other.color)) for other, _chains in result]
+            if min(off) < NEARLY_SAME:
+                result[int(np.argmin(off))][1].extend(chains)
+    return result
+
+
+def _length_of(chain: List[Step]) -> float:
+    return sum(float(lengths(step[0].center)[-1]) for step in chain if isinstance(step, tuple))
 
 
 # ---------------------------------------------------------------------------------------------------------------- plan
@@ -356,7 +376,7 @@ def tones(plan: Plan, faces: List[Tuple[Face, Features]], pen: List[strokes.Stro
     hair: Optional[int] = None
     if people.faces.any():
         for number, tone in enumerate(shown.skins[:len(colors)]):
-            area = opened(closed(tone.where & skin, ppm) & ~people.hairs, 2.5 * ppm) & ~_white_of(plan, faces)
+            area = opened(closed((tone.where | _neck_of(plan, tone)) & skin, ppm) & ~people.hairs, 2.5 * ppm) & ~_white_of(plan, faces)
             # a stripe which is missing looks like a scar
             lines += [(line, number, 4.0) for line in parallel(area, SKIN_GAP * ppm, 2 * ppm)]
         if people.hair is not None:
@@ -423,7 +443,7 @@ def _all_hair(plan: Plan, faces: List[Tuple[Face, Features]]) -> np.ndarray:
         neck = np.s_[max(0, int(top)):max(0, int(top + 0.7 * face.height)), max(0, int(left)):max(0, int(left + 0.6 * face.width))]
         hairs[neck] = False
     near = np.any([face.oval(hairs.shape, 2.8, 2.2, 1.0) for face in small], axis=0)
-    alike = np.linalg.norm((plan.seen.calm - plan.people.hair.seen) * (0.45, 1.0, 1.0), axis=2) < 14
+    alike = norm((plan.seen.calm - plan.people.hair.seen) * (0.45, 1.0, 1.0)) < 14
     more = opened(near & alike & plan.seen.seen & ~_skin_of(plan), ppm)
     _count, parts, _stats = components(hairs | more)
     touching = np.unique(parts[hairs])
@@ -435,9 +455,26 @@ def _skin_of(plan: Plan) -> np.ndarray:
     calm = plan.seen.calm
     result = plan.people.faces.copy()
     for tone in plan.people.skins:
-        near = (np.linalg.norm((calm - tone.seen)[..., 1:], axis=2) < 9) & (np.abs(calm[..., 0] - tone.seen[0]) < 22)
-        result |= tone.where | near
+        near = (norm((calm - tone.seen)[..., 1:]) < 9) & (np.abs(calm[..., 0] - tone.seen[0]) < 22)
+        result |= tone.where | near | _neck_of(plan, tone)
     return opened(closed(result, 0.8 * plan.seen.ppm), 0.8 * plan.seen.ppm) & ~plan.people.hairs
+
+
+def _neck_of(plan: Plan, tone: Tone) -> np.ndarray:
+    """Skin below a face is in the shadow of the chin or in another light, but it has the same kind of color and touches the face."""
+    calm = plan.seen.calm
+    colorful, wanted = np.hypot(calm[..., 1], calm[..., 2]), float(np.hypot(*tone.seen[1:]))
+    turned = norm(calm[..., 1:] / np.maximum(colorful, 1)[..., None] - tone.seen[1:] / max(wanted, 1.0))
+    alike = (turned < 0.4) & (colorful > 0.6 * wanted) & (colorful < max(1.7 * wanted, 38.0)) & (np.abs(calm[..., 0] - tone.seen[0]) < 32)
+    below: np.ndarray = np.zeros(alike.shape, dtype=bool)
+    for box, _part, _area in parts_of(plan.people.faces):
+        rows, columns = box
+        height, width = rows.stop - rows.start, columns.stop - columns.start
+        below[rows.start + height // 2:rows.stop + height, max(0, columns.start - width // 4):columns.stop + width // 4] = True
+    alike &= below & plan.seen.seen & ~plan.people.hairs
+    _count, parts, _stats = components(opened(alike, 0.8 * plan.seen.ppm))
+    touching = np.unique(parts[grow(plan.people.faces & tone.where, 2 * plan.seen.ppm)])
+    return np.isin(parts, touching[touching > 0])
 
 
 def _dark_skins(people: People, size: float) -> List[Tone]:

@@ -128,6 +128,11 @@
 .question p { color: var(--text-2); }
 .question .dialog-buttons { justify-content: flex-end; margin-top: 12px; }
 
+.messages { width: 520px; padding: 22px; gap: 14px; }
+.messages dl { display: grid; gap: 11px; overflow-y: auto; }
+.messages dt { font-weight: 550; overflow-wrap: anywhere; }
+.messages dd { color: var(--text-2); }
+
 .trash { width: 460px; padding: 22px; gap: 14px; }
 .trash ul { display: grid; gap: 10px; overflow-y: auto; }
 .trash li { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; align-items: center; gap: 13px; }
@@ -206,14 +211,17 @@
 
 /* ---- sending ---- */
 
-.send { display: grid; grid-template-columns: 296px minmax(0, 1fr); width: 860px; min-height: 500px; }
+/* without the rows it would grow beyond the window instead of scrolling */
+.send { display: grid; grid-template-columns: 296px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); width: 860px; min-height: min(500px, calc(100vh - 32px)); }
 .send-picture { position: relative; min-height: 0; background: #ccc; }
 .send-picture canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .send-facts { position: absolute; left: 12px; right: 12px; bottom: 12px; display: grid; gap: 1px; padding: 11px 14px; border-radius: 13px; background: var(--glass); box-shadow: var(--shadow-2); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); font-size: 12px; }
 .send-facts b { font-size: 15px; }
 .send-facts span { color: var(--text-2); }
 .send-main { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 20px 24px 18px; overflow-y: auto; }
-.send-main .dialog-buttons { margin-top: auto; padding-top: 6px; }
+.send-main > * { flex: none; }
+/* always visible */
+.send-main .dialog-buttons { position: sticky; bottom: -18px; z-index: 1; flex-wrap: wrap; margin: auto -24px -18px; padding: 10px 24px 16px; border-top: 0.5px solid var(--line); background: var(--paper); }
 .send-checks { display: grid; justify-items: start; gap: 10px; padding: 12px 14px; border-radius: 13px; background: var(--danger-soft); }
 .send-checks.warning { background: var(--warning-soft); }
 .send-checks .check p { color: var(--text); }
@@ -230,7 +238,7 @@
 .stick .problem { color: var(--warning) !important; }
 .ways .way { padding: 10px 16px; border-top: 0.5px solid var(--line); }
 .ways .way:first-child { border-top: 0; }
-.send-problem { display: flex; gap: 8px; color: var(--danger); }
+.send-problem { display: flex; gap: 8px; width: 100%; padding: 4px 0 6px; color: var(--danger); }
 .done { display: flex; align-items: center; gap: 16px; padding: 4px 0 6px; }
 .done h2 { font-size: 19px; overflow-wrap: anywhere; }
 .done p { margin-top: 2px; color: var(--text-2); }

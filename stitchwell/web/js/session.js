@@ -23,7 +23,7 @@ const conversionKey = (item, fabric) => JSON.stringify([item.file, item.rotation
 
 export function newProject(settings = {}) {
   return {
-    name: 'Untitled', id: newId(32), hoop: settings.hoop || {id: '5x7', name: '5 × 7 in', width: 130, height: 180},
+    name: UNTITLED, id: newId(32), hoop: settings.hoop || {id: '5x7', name: '5 × 7 in', width: 130, height: 180},
     fabric: settings.fabric || 'cotton', fabric_color: settings.fabric_color || '#e6e2d9',
     sort_colors: true, share_threads: 'close', items: [], version: 1,
   };
@@ -39,8 +39,18 @@ export const textSettings = (item) => ({text: '', font: '', height: 20, letter_s
 export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
 
 // A project is called like the first thing in it, until somebody gives it another name
-const projectName = (item) => shorten(itemName(item), 60);
+const UNTITLED = 'Untitled';
+const projectName = (item) => (item ? shorten(itemName(item), 60) : UNTITLED);
 export const copyName = (name) => `${name} copy`;
+
+// The name after a change.  Something which only gets another place in the list doesn't change it.
+function nameAfter({name, items}, next) {
+  if (next.name !== name) return next.name;
+  const source = items.find((item) => [projectName(item), copyName(projectName(item))].includes(name));
+  if (!source && (name !== UNTITLED || items.length)) return name;
+  const now = source && next.items.find(({id}) => id === source.id);
+  return now && projectName(now) === projectName(source) ? name : projectName(now || next.items[0]);
+}
 
 export class Session {
   // colors: stitch everything with these threads, what has been chosen is only shown
@@ -158,8 +168,12 @@ export class Editor extends Session {
   constructor(project, onchange) {
     super(project, onchange);
     this.selection = new Set();
+    // how large new pictures may get, see setUpPictures
+    this.rooms = new Map();
     this.past = [];
     this.future = [];
+    // how many thread changes projects have which were stitched already, see panel.js
+    this.changes = new Map();
     this.saved = 'saved';
     this.save = debounce(() => this.saveNow(), 350);
   }
@@ -169,7 +183,9 @@ export class Editor extends Session {
   // change gets a copy of the project.  Changes with the same series, one shortly after another, are one step for undo.
   change(label, change, {series = '', when = 'now', select = null} = {}) {
     const next = copy(this.project);
-    if (change(next) === false || JSON.stringify(next) === JSON.stringify(this.project)) return false;
+    if (change(next) === false) return false;
+    next.name = nameAfter(this.project, next);
+    if (JSON.stringify(next) === JSON.stringify(this.project)) return false;
     this.remember(label, this.project, series);
     if (select) this.selection = new Set(select);
     this.show(next, when);
@@ -315,9 +331,9 @@ export class Editor extends Session {
     return this.change(label, (project) => project.items.filter((item) => ids.has(item.id)).forEach(change), options);
   }
 
-  addItems(items, label, options = {}) {
+  addItems(items, label, {prepare = null, ...options} = {}) {
     return this.change(label, (project) => {
-      if (!project.items.length && project.name === 'Untitled') project.name = projectName(items[0]);
+      prepare?.(project);
       project.items.push(...items);
     }, {...options, select: items.map((item) => item.id)});
   }
@@ -333,19 +349,16 @@ export class Editor extends Session {
   takeBack(id) {
     const {project: before} = this.past[this.past.length - 1];
     const next = copy(this.project);
-    const [gone] = next.items.splice(next.items.findIndex((item) => item.id === id), 1);
+    next.items.splice(next.items.findIndex((item) => item.id === id), 1);
+    next.name = nameAfter(this.project, next);
     const nothingLeft = next.items.length === before.items.length;
     if (nothingLeft) this.past.pop();
-    else if (next.name === projectName(gone)) next.name = projectName(next.items[0]);
     this.show(nothingLeft ? before : next, 'no');
   }
 
   editText(id, values) {
     this.change('Edit text', (project) => {
-      const item = project.items.find((entry) => entry.id === id);
-      const before = projectName(item);
-      Object.assign(item, values);
-      if ([before, copyName(before)].includes(project.name)) project.name = projectName(item);
+      Object.assign(project.items.find((entry) => entry.id === id), values);
     });
   }
 
@@ -390,6 +403,24 @@ export class Editor extends Session {
     });
   }
 
+  // steps: 1 is one place up in the list, -Infinity is below everything.  Several items stay in their order.
+  restack(items, steps) {
+    const ids = new Set(items.map((item) => item.id));
+    if (!ids.size) return;
+    this.change('Reorder', (project) => {
+      const all = steps > 0 ? [...project.items].reverse() : [...project.items];
+      let end = 0;
+      all.slice().forEach((item) => {
+        if (!ids.has(item.id)) return;
+        const from = all.indexOf(item);
+        all.splice(from, 1);
+        all.splice(Math.max(end, from - Math.abs(steps)), 0, item);
+        end++;
+      });
+      project.items = steps > 0 ? all.reverse() : all;
+    });
+  }
+
   resize(items, factor, label = 'Resize', options = {}) {
     if (!items.length || !(factor > 0)) return;
     const [x, y] = this.scene.around(items).center;
@@ -397,6 +428,15 @@ export class Editor extends Session {
     this.change(label, (project) => {
       for (const item of project.items) if (ids.has(item.id)) this.scale(item, factor, x, y);
     }, options);
+  }
+
+  // A resize which was only almost right.  Undo takes both steps back, because this one isn't remembered.
+  correct(items, factor) {
+    const next = copy(this.project);
+    const [x, y] = this.scene.around(items).center;
+    const ids = new Set(items.map((item) => item.id));
+    for (const item of next.items) if (ids.has(item.id)) this.scale(item, factor, x, y);
+    this.show(next, 'now');
   }
 
   // Around the point x, y

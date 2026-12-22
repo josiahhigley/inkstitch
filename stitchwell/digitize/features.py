@@ -17,6 +17,7 @@ import numpy as np
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
+from .color import norm
 from .curves import lengths, smooth_values
 from .faces import Face
 from .masks import distance_inside
@@ -430,7 +431,7 @@ def _chin(picture: Picture, face: Face) -> Optional[Stroke]:
     places = (np.array([x, y]) + reach[:, None] * shares[:, None]).astype(np.float32)
     soft = cv2.GaussianBlur(picture.lab, (0, 0), max(0.6, 0.012 * face.height))
     samples = cv2.remap(soft, places[..., 0], places[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    steps = np.linalg.norm(samples[:, 4:] - samples[:, :-4], axis=2)
+    steps = norm(samples[:, 4:] - samples[:, :-4])
     steps = cv2.blur(np.pad(steps, ((0, 0), (2, 2))), (1, 5))
     expected = 0.6 * ((shares - 1.0) / (0.25 - 0.13 * np.clip(np.sin(angles), 0, 1) ** 4)[:, None]) ** 2
     chosen = _best_path(-np.clip(steps / 25, 0, 1.2) + expected, 0.12)

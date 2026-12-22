@@ -504,9 +504,11 @@ export class Stage {
       return;
     }
     const already = editor.selection.has(item.id);
-    if (event.shiftKey || event.metaKey) editor.toggle(item.id);
+    const adds = event.shiftKey || event.metaKey;
+    if (!already && adds) editor.toggle(item.id);
     else if (!already) editor.select([item.id]);
-    this.action = {type: 'move', start: point, world, moved: false, copy: event.altKey, clicked: already && !event.shiftKey ? item.id : null};
+    // what is selected already may be dragged, so only the end of the click tells whether it is meant to be taken out
+    this.action = {type: 'move', start: point, world, moved: false, copy: event.altKey, clicked: already ? item.id : null, adds};
   }
 
   move(event) {
@@ -661,6 +663,7 @@ export class Stage {
     this.guides = [];
     if (this.root.hasPointerCapture(event.pointerId)) this.root.releasePointerCapture(event.pointerId);
     if (action.moved && action.live) this.finish(action);
+    else if (action.type === 'move' && action.clicked && action.adds) this.editor.toggle(action.clicked);
     else if (action.type === 'move' && action.clicked && this.editor.selection.size > 1) this.editor.select([action.clicked]);
     this.pointAt(this.place(event));
     this.draw();

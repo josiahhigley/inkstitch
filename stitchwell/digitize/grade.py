@@ -21,7 +21,7 @@ from ..machine import HOOP_MM
 from ..model import PictureSettings
 from . import background, features, photo, remarks
 from . import faces as face_finder
-from .color import to_lab
+from .color import norm, to_lab
 from .faces import Face
 from .masks import closed, convex_hull, distance_to, opened
 from .picture import Picture
@@ -29,24 +29,35 @@ from .words import is_rough
 
 PIXELS_PER_MM = 6.0
 
-# There has to be thread this close to everything (mm)
-NEAR = 0.6
+# There has to be thread this close to everything (mm).  Somebody who draws goes over a line twice, and it is still one line.
+NEAR, NEAR_DRAWN = 0.6, 1.2
+# The edge of a thick line can fade as far as that from its thread (mm), and has less than this part of its contrast there
+FADING, FADED = 1.3, 0.4
 # another color, and not only another shade of it (Lab)
 OTHER_COLOR = 40.0
 # how much the color changes where an area ends (Lab on 1 mm)
 EDGE = 15.0
 # More pieces than that on a square centimeter are a mess
 CROWDED = 4.5
+# An outline looks broken if lines which are shorter than this (mm) have more than this share of its length
+DASH, BROKEN = 6.0, 0.2
 # Lines have to be this much darker or brighter than the fabric (lightness)
 VISIBLE_LINES = 25.0
 # Eyes and a mouth need this height of a face (mm).  Below the second one only somebody who fills the picture alone can be recognized.
 CLEAR_FACE, SMALL_FACE = 34.0, 17.0
+# Clip art has many round things.  What gets less than this from the detector isn't a face.
+DRAWN_FACE = 0.88
 # from one eye of an animal to the other one (mm)
 EYES_APART = 10.0
 # Two eyes and a nose which were drawn have much more than that, dark places which only look like a face by chance less
 DRAWN_PET = 135.0
 # Eyes and mouth have to be this much darker than the skin around them, or nobody sees them (lightness)
 VISIBLE = 15.0
+# Dark patches of this size (squares with the distance of the eyes) hide the face of an animal.  In the photo these places are brighter than its
+# eyes and its nose by at least this much (lightness).
+PATCHES, NOT_AS_DARK = 0.08, 12.0
+# The silhouette of an animal is enough if its face is smaller than this share of the design
+ONLY_A_HEAD = 0.2
 # How much skin can differ from the photo (Lab).  Everybody is very exact about faces.
 SKIN = 13.0
 # In a darker photo there is hardly anything to see (lightness of its brightest places)
@@ -57,6 +68,7 @@ CUT = 0.3
 NOTHING_LEFT = "There is nothing to stitch in this picture. Another picture with clear shapes will work better."
 MISSING = "Some parts of the picture get no stitches. Choose more detail or more colors, or make the picture bigger."
 MISSING_LINES = "Some lines of the picture are missing. Allow more colors, or try the style \"Filled\"."
+BROKEN_LINES = "Many of these lines are only short pieces, so the outline looks broken. Make the picture bigger, or try the style \"Filled\"."
 SMALL_PARTS = "Some small parts get lost in thread. Make the picture bigger, or crop it to the part you like best."
 MORE_COLORS = "Some colors look quite different in thread. Allow more colors to get closer to the picture."
 CROWDED_PIECES = "There are many tiny pieces close together, and thread needs some room. Make the picture bigger, or choose less detail."
@@ -75,6 +87,7 @@ USE_SKETCH = "try the style \"Sketch\""
 MORE_LIGHT = "take a photo with more light on the face"
 FACE_HAS_PATCHES = "Light and shadow make patches on this face. The style \"Sketch\" shows it more clearly, or take a photo in softer light."
 FUR_HAS_PATCHES = "Fur gets patches when it is filled with thread. Compare it with the style \"Sketch\", which often looks more alive."
+PET_HAS_PATCHES = "Dark patches hide the face of this animal. Try the style \"Sketch\", or another number of colors."
 NO_FACE = ("Without a clear face a photo is hard to recognize in thread, so look closely before you stitch. "
            "People and pets who look at the camera, drawings and clip art work best.")
 FILLED_THING = ("A photo without a clear face loses a lot when it is filled with thread. "
@@ -96,6 +109,8 @@ class View:
     # where there is thread, and what belongs to the picture and not to its background
     thread: np.ndarray
     content: np.ndarray
+    # the color of the fabric
+    ground: np.ndarray
 
     @property
     def size(self) -> Tuple[int, int]:
@@ -121,7 +136,10 @@ def judge(picture: Picture, result: Artwork, settings: PictureSettings, fabric: 
     if not view.thread.any():
         result.grade, result.advice = "poor", result.notes[-1] if result.notes else NOTHING_LEFT
         return
-    if picture.kind == "photo":
+    if picture.crayons and settings.style != "filled":
+        # every stroke of a crayon has edges, and nobody misses them
+        problems = _of_pale_lines(view)
+    elif picture.kind == "photo":
         problems = _of_photo(picture, view, result, settings, fabric)
     else:
         problems = _of_words(result) + _of_flat(picture, view, result, settings)
@@ -130,7 +148,7 @@ def judge(picture: Picture, result: Artwork, settings: PictureSettings, fabric: 
 
 
 def measure(picture: Picture, result: Artwork, fabric: Fabric) -> Losses:
-    return _losses(_view(picture, result, fabric))
+    return _losses(_view(picture, result, fabric), NEAR_DRAWN if picture.kind == "drawing" else NEAR)
 
 
 def _level(value: float, fair: float, poor: float) -> int:
@@ -159,7 +177,7 @@ def _view(picture: Picture, result: Artwork, fabric: Fabric) -> View:
     content = _content(picture, seen)
     if picture.kind != "photo":
         seen[~content & (thread == 0)] = ground
-    return View(seen, to_lab(drawn), thread > 0, content)
+    return View(seen, to_lab(drawn), thread > 0, content, ground)
 
 
 def _rgb(color: str) -> List[int]:
@@ -177,19 +195,25 @@ def _content(picture: Picture, seen: np.ndarray) -> np.ndarray:
         window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(size) // 25 * 2 + 1,) * 2)
         paper = cv2.morphologyEx(cv2.medianBlur(seen[..., 0], 5), cv2.MORPH_CLOSE, window)
         usual = np.median(seen[..., 1:].reshape(-1, 2), axis=0)
-        content = (paper - seen[..., 0] > 10) | (np.linalg.norm(seen[..., 1:] - usual, axis=2) > 14)
+        content = (paper - seen[..., 0] > 10) | (norm(seen[..., 1:] - usual) > 14)
     else:
         return np.ones(seen.shape[:2], dtype=bool)
     return opened(content, 0.2 * PIXELS_PER_MM)
 
 
-def _losses(view: View) -> Losses:
+def _losses(view: View, near: float = NEAR) -> Losses:
+    """near: how far away from thread (mm) nothing is missing yet"""
     content = max(int(view.content.sum()), 1)
-    missing = view.content & (distance_to(view.thread) > NEAR * PIXELS_PER_MM)
+    away = distance_to(view.thread)
+    # there is only the fabric where something is missing
+    contrast = np.where(view.content, norm(view.seen - view.ground), 0).astype(np.float32)
+    window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * round(FADING * PIXELS_PER_MM) + 1,) * 2)
+    fading = (away < FADING * PIXELS_PER_MM) & (contrast < FADED * cv2.dilate(contrast, window))
+    missing = view.content & (away > near * PIXELS_PER_MM) & ~fading
     # nobody sees thinner things from an arm's length away
     seen, drawn = (cv2.GaussianBlur(image, (0, 0), 0.8 * PIXELS_PER_MM) for image in (view.seen, view.drawn))
     covered = view.thread & view.content
-    recolored = covered & (np.linalg.norm(seen - drawn, axis=2) > OTHER_COLOR)
+    recolored = covered & (norm(seen - drawn) > OTHER_COLOR)
     # with a little of the fabric around it, because the outline is what somebody recognizes first
     where = distance_to(closed(view.thread | view.content, 2 * PIXELS_PER_MM)) < 2 * PIXELS_PER_MM
     return Losses(float(missing.sum() / content), float(recolored.sum() / max(int(covered.sum()), 1)),
@@ -222,19 +246,39 @@ def _of_words(result: Artwork) -> List[Problem]:
 
 def _of_flat(picture: Picture, view: View, result: Artwork, settings: PictureSettings) -> List[Problem]:
     if settings.style != "filled":
-        return _of_lines(view, settings)
-    lost = _losses(view)
+        return [*_of_lines(view, result, settings), *_of_drawn_faces(picture, view)]
+    lost = _losses(view, NEAR_DRAWN if picture.kind == "drawing" else NEAR)
     problems = [(_level(lost.missing, 0.05, 0.15), MISSING), (_level(-lost.details, -0.75, -0.55), SMALL_PARTS),
-                (int(_pieces_on_a_centimeter(view, result) > CROWDED), CROWDED_PIECES)]
+                (int(_pieces_on_a_centimeter(view, result) > CROWDED), CROWDED_PIECES), *_of_drawn_faces(picture, view)]
     # paper has another color than the fabric, and that is as it should be
     return problems if picture.kind == "drawing" else [(_level(lost.recolored, 0.04, 0.4), MORE_COLORS), *problems]
 
 
-def _of_lines(view: View, settings: PictureSettings) -> List[Problem]:
+def _of_drawn_faces(picture: Picture, view: View) -> List[Problem]:
+    faces = [face for face in face_finder.find(picture.rgb) if face.person and face.score > DRAWN_FACE]
+    height = max((face.height / picture.pixels_per_mm for face in faces), default=CLEAR_FACE)
+    if height >= SMALL_FACE:
+        return []
+    text, closer = (FACE_IS_SMALL, CROP_CLOSER) if len(faces) == 1 else (FACES_ARE_SMALL, CROP_CLOSER_TO_SOME)
+    return [(1, text.format(height=height, advice=_either(closer, _bigger(view, CLEAR_FACE / height))))]
+
+
+def _of_lines(view: View, result: Artwork, settings: PictureSettings) -> List[Problem]:
+    return [(_level(_lost_edges(view), 0.2, 0.4), MISSING_LINES), (int(settings.style == "sketch"), USE_FILLED), *_of_pale_lines(view),
+            (int(_share_of_dashes(result) > BROKEN), BROKEN_LINES)]
+
+
+def _share_of_dashes(result: Artwork) -> float:
+    boxes = np.array([part.bounds for shape in result.shapes for part in getattr(shape.geometry, "geoms", [shape.geometry]) if not part.is_empty])
+    lengths = (boxes[:, 2:] - boxes[:, :2]).max(axis=1)
+    return float(lengths[lengths < DASH].sum() / max(lengths.sum(), 1e-6))
+
+
+def _of_pale_lines(view: View) -> List[Problem]:
     light = view.drawn[..., 0]
     around, lines = light[~view.thread], light[view.thread]
     pale = len(around) > 0 and len(lines) > 0 and float(np.abs(lines - np.median(around)).mean()) < VISIBLE_LINES
-    return [(_level(_lost_edges(view), 0.2, 0.4), MISSING_LINES), (int(settings.style == "sketch"), USE_FILLED), (int(pale), PALE_LINES)]
+    return [(int(pale), PALE_LINES)]
 
 
 def _lost_edges(view: View) -> float:
@@ -313,7 +357,7 @@ def _darker(light: np.ndarray, place: np.ndarray, near: float, far: float) -> fl
 def _difference_of(view: View, face: Face) -> float:
     inside = face.oval(view.size)
     seen, drawn = (cv2.GaussianBlur(image, (0, 0), 0.08 * face.height) for image in (view.seen, view.drawn))
-    return float(np.linalg.norm(seen - drawn, axis=2)[inside].mean()) if inside.any() else 0.0
+    return float(norm(seen - drawn)[inside].mean()) if inside.any() else 0.0
 
 
 def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool) -> List[Problem]:
@@ -321,6 +365,8 @@ def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool
     clear = [pet for pet in pets if len(pet.eyes) == 2 and pet.nose is not None and pet.score > DRAWN_PET]
     unclear = [face for face in seen if all(np.hypot(*(pet.middle - face.center)) > 0.8 * face.height for pet in clear)]
     problems: List[Problem] = [(1, FUR_HAS_PATCHES)] if filled else []
+    if filled and any(_dark_patches(view, pet) > PATCHES for pet in clear):
+        problems.append((2, PET_HAS_PATCHES))
     if clear:
         apart = min(pet.size for pet in clear) / PIXELS_PER_MM
         if unclear:
@@ -330,12 +376,28 @@ def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool
             problems.append((1, PET_IS_SMALL.format(advice=_either(None if fills_it else CROP_CLOSER, _bigger(view, EYES_APART / apart)))))
         return problems
     if unclear and (pets or not filled and not _is_cut_off(picture, view)):
-        return [*problems, (1, PET_LOOKS_AWAY)]
+        # nobody recognizes a pet by a tangle of lines where its face should be
+        height = max(face.height for face in unclear)
+        return [*problems, (1 if pets or height < ONLY_A_HEAD * max(view.size) else 2, PET_LOOKS_AWAY)]
     if photo.ROUND_FRAME in result.notes:
         return [(2, NO_SUBJECT)]
     if _is_cut_off(picture, view):
         return [(2, CUT_OFF)]
     return [(2, FILLED_THING) if filled else (1, NO_FACE)]
+
+
+def _dark_patches(view: View, pet: features.PetFace) -> float:
+    """How much of the face has the thread of the eyes and the nose, although it is brighter in the photo."""
+    spots = [*pet.eyes, *([pet.nose] if pet.nose else [])]
+    rows, columns = np.mgrid[0:view.size[0], 0:view.size[1]].astype(np.float32)
+    near = [np.hypot(columns - spot.middle[0], rows - spot.middle[1]) for spot in spots]
+    seen, drawn = view.seen[..., 0], view.drawn[..., 0]
+    middles = np.any([distance < 0.3 * PIXELS_PER_MM for distance in near], axis=0)
+    face = np.hypot(columns - pet.middle[0], rows - pet.middle[1]) < 1.6 * pet.size
+    dark = face & view.thread & (drawn < np.percentile(drawn[middles], 20) + 8) & (seen > np.percentile(seen[middles], 20) + NOT_AS_DARK)
+    dark &= np.all([distance > 0.3 * pet.size for distance in near], axis=0)
+    # the lines of a mouth are thinner
+    return float(opened(dark, 0.8 * PIXELS_PER_MM).sum()) / pet.size ** 2
 
 
 def _faces_of_pets(picture: Picture, view: View) -> Tuple[List[features.PetFace], List[Face]]:

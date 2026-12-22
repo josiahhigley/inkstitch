@@ -11,11 +11,13 @@ import {classes, h} from './dom.js';
 import {icon} from './icons.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
-import {app, fabricOf, stabilizerOf, unit} from './state.js';
+import {app, fabricOf, stabilizerOf, toppingOf, unit} from './state.js';
 import {isThread} from './threads.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
 import {duration, MM_PER_INCH, plural, sizeText} from './util.js';
 
+// The button which was pressed before is gone
+const getFocus = (button) => button?.focus({preventScroll: true});
 const COMPUTER = () => (app.info.platform === 'darwin' ? 'Mac' : 'computer');
 let send = null;
 
@@ -205,28 +207,33 @@ function ChooseView() {
       h('li', {class: 'way', key: 'phone'}, icon('phone', 24), h('div', null, h('b', null, 'Send to your phone'), h('span', null, 'Then with Artspira to the machine, without a cable')),
         Button({label: 'Show how', disabled: blocked || Boolean(busy), onClick: () => { send.view = 'phone'; app.update(); }})),
       row('print', 'printer', 'Print the color sheet', 'All threads in order, with stabilizer and needle', 'Print', printSheet)),
-    send.problem && h('p', {class: 'send-problem', role: 'alert'}, icon('warning', 18), send.problem),
-    h('footer', {class: 'dialog-buttons'}, (editor.busy || (busy && busy !== 'print')) && SewingLine(), editor.busy && h('span', {class: 'hint'}, 'The stitches are being updated'),
+    h('footer', {class: 'dialog-buttons'}, SendProblem(), (editor.busy || (busy && busy !== 'print')) && SewingLine(), editor.busy && h('span', {class: 'hint'}, 'The stitches are being updated'),
       h('span', {class: 'spacer'}), Button({label: 'Close', onClick: closeDialog})),
   ];
 }
 
+// In the footer, because that is always visible
+const SendProblem = () => send.problem && h('p', {class: 'send-problem', role: 'alert'}, icon('warning', 18), send.problem);
+
 const freeText = (megabytes) => (megabytes >= 1000 ? `${(megabytes / 1000).toFixed(megabytes < 10000 ? 1 : 0)} GB` : `${megabytes} MB`);
 
-function AtTheMachine(first) {
+function AtTheMachine(where) {
   const {editor} = app;
   const fabric = fabricOf(editor.project);
   const {blocks} = editor.preview;
   const {thread_changes: changes, bobbins} = editor.preview.stats;
   const words = (text) => text[0].toLowerCase() + text.slice(1);
   const position = positionText();
-  const {machine_name: start} = blocks[0];
+  const topping = toppingOf(editor);
+  const {machine_name: start, looks} = blocks[0];
+  const first = looks ? `Start with the ${looks} thread, the machine calls it “${start}”. ` : isThread(start) ? `Start with ${start}. ` : `The machine calls the first step “${start}”. `;
+  const others = !looks && blocks.some((block) => block.looks) && 'Some colors have other names on the machine: choose the thread by its color. ';
   const next = blocks.some((block) => block.hint) ? 'step' : 'thread';
   return h('ol', {class: 'steps'},
-    h('li', null, h('p', null, h('b', null, `Hoop it with ${words(stabilizerOf(editor))}. `), fabric.topping ? `Put ${words(fabric.topping).replace(' for small letters', '')} on top. ` : '', `Needle: ${fabric.needle}.`)),
-    h('li', null, h('p', null, first)),
+    h('li', null, h('p', null, h('b', null, `Hoop it with ${words(stabilizerOf(editor))}. `), topping ? `Put ${words(topping)} on top. ` : '', `Needle: ${fabric.needle}.`)),
+    h('li', null, h('p', null, where)),
     position && h('li', null, h('p', null, h('b', null, `${IN_THE_MIDDLE}. `), position)),
-    h('li', null, h('p', null, h('b', null, isThread(start) ? `Start with ${start}. ` : `The machine calls the first step “${start}”. `), changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${next}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),
+    h('li', null, h('p', null, h('b', null, first), others, changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${next}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),
     blocks.some((block) => block.hint) && h('li', null, h('div', null, h('p', null, h('b', null, 'Watch out for these stops:')), StopHints(blocks))));
 }
 
@@ -249,7 +256,7 @@ function DoneView() {
     AtTheMachine([h('b', null, 'Plug in the stick, touch the USB sign '), `and choose ${name}.`]),
     h('footer', {class: 'dialog-buttons'}, Button({label: 'Print the color sheet', icon: 'printer', disabled: send.busy === 'print', onClick: printSheet}),
       to === 'mac' && Button({label: app.info.platform === 'darwin' ? 'Show in Finder' : 'Show the file', icon: 'folder', onClick: () => api.reveal().catch((error) => toast(error.message, {kind: 'problem'}))}),
-      h('span', {class: 'spacer'}), Button({label: 'Done', kind: 'primary', 'data-first': true, onClick: closeDialog})),
+      h('span', {class: 'spacer'}), Button({label: 'Done', kind: 'primary', ref: getFocus, onClick: closeDialog})),
   ];
 }
 
@@ -260,14 +267,13 @@ function PhoneView() {
     h('header', null, h('h2', null, 'Send with your phone')),
     h('ol', {class: 'steps'},
       h('li', null, h('p', null, h('b', null, `Send “${file}” to your phone `), 'with AirDrop or as a mail. Keep it in Files there.'),
-        Button({label: busy ? 'One moment…' : send.shared ? 'Send it again…' : 'Send…', icon: 'share', kind: send.shared ? '' : 'primary', disabled: Boolean(send.busy), onClick: shareWithPhone})),
+        Button({label: busy ? 'One moment…' : send.shared ? 'Send it again…' : 'Send…', icon: 'share', kind: send.shared ? '' : 'primary', disabled: Boolean(send.busy), ref: getFocus, onClick: shareWithPhone})),
       h('li', null, h('p', null, h('b', null, 'Open it in Artspira: '), 'My Creations, then +, then Import external files.')),
       h('li', null, h('p', null, h('b', null, 'Tap Transfer. '), 'On the machine, touch the wireless pocket and choose the design.'))),
     h('p', {class: 'hint'}, 'Artspira is the free app from Brother. The machine and the phone have to be in the same Wi-Fi.'),
     h('h3', null, 'At the machine'),
     AtTheMachine([h('b', null, 'Touch the wireless pocket '), `and choose ${file}.`]),
-    send.problem && h('p', {class: 'send-problem', role: 'alert'}, icon('warning', 18), send.problem),
-    h('footer', {class: 'dialog-buttons'}, Button({label: 'Back', icon: 'chevronLeft', onClick: () => { send.view = 'choose'; send.problem = ''; app.update(); }}), h('span', {class: 'spacer'}),
+    h('footer', {class: 'dialog-buttons'}, SendProblem(), Button({label: 'Back', icon: 'chevronLeft', onClick: () => { send.view = 'choose'; send.problem = ''; app.update(); }}), h('span', {class: 'spacer'}),
       Button({label: 'Done', onClick: closeDialog})),
   ];
 }

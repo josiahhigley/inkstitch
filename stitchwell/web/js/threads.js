@@ -18,7 +18,7 @@ export function threadSteps(session) {
   const {preview, scene, project} = session;
   if (!preview) return [];
   const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
-  const steps = preview.blocks.map((block, index) => {
+  const steps = preview.blocks.flatMap((block, index) => {
     const uses = [];
     for (const id of new Set(block.runs.map((run) => run.item))) {
       if (!present.has(id)) continue;
@@ -26,14 +26,19 @@ export function threadSteps(session) {
     }
     const changed = uses.map(({item}) => scene.changes?.get(item)?.get(block.color));
     const color = changed.length && changed.every((entry) => entry !== undefined && entry === changed[0]) ? changed[0] : block.color;
+    // null: it isn't stitched any more
+    if (!uses.length || color === null) return [];
     const first = preview.blocks.findIndex((other) => sameThread(other, block));
     return {
       index, block, uses, color, hint: block.hint, sameAs: first < index ? first : undefined,
       name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
+      // the machine has no name for every color: skin can be “Amber Red” for it, but nobody should look for a red thread
+      shade: color === block.color ? block.shade || '' : '',
+      looks: color === block.color && block.looks ? block.looks[0].toUpperCase() + block.looks.slice(1) : '',
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
   });
-  return steps.filter((step) => step.uses.length && step.color !== null);
+  return steps;
 }
 
 export function hiddenColors(project) {

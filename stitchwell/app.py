@@ -134,6 +134,19 @@ def tell(title: str, text: str) -> None:
         print(f"{title}\n{text}", file=sys.stderr)
 
 
+def on_mac(function: str, *arguments: Any) -> Any:
+    """Call a function of cocoa.py.  None if that is not possible: what a new macOS does in another way may cost something nice, but never
+    the start of the app or her work."""
+    if not MAC:
+        return None
+    try:
+        from . import cocoa
+        return getattr(cocoa, function)(*arguments)
+    except Exception:
+        logger.exception("Only without %s", function)
+        return None
+
+
 # ---- the server ----
 
 class Server:
@@ -317,6 +330,7 @@ MENUS: List[Tuple[str, List[Command]]] = [
         ("New Project", "new", "n", False, ""),
         ("Open…", "open", "o", False, ""),
         SEPARATOR,
+        ("Save", "save", "s", False, ""),
         ("Send to Machine…", "send", "e", False, ""),
         ("Print…", "print", "p", False, ""),
         SEPARATOR,
@@ -337,7 +351,7 @@ MENUS: List[Tuple[str, List[Command]]] = [
         ("Zoom In", "zoom-in", "+", False, ""),
         ("Zoom Out", "zoom-out", "-", False, ""),
         ("Whole Hoop", "zoom-fit", "0", False, ""),
-        ("Real Size", "zoom-real", "1", False, ""),
+        ("100%", "zoom-real", "1", False, ""),
         SEPARATOR,
     ]),
     ("Help", [
@@ -472,9 +486,7 @@ class App:
             NAME, html=WAITING, width=1280, height=840, min_size=(1000, 680), background_color="#faf6f1", text_select=True, easy_drag=False)
         self.window.events.closing += self._closing
         self._quit_on_signals()
-        if MAC:
-            from . import cocoa
-            cocoa.prepare(self)
+        on_mac("prepare", self)
         webview.start(self._begin, menu=self._menus())
         self.finish()
         # There may still be work in other threads which nobody waits for
@@ -539,8 +551,7 @@ class App:
 
     def show(self) -> None:
         if MAC:
-            from . import cocoa
-            cocoa.show(self.window)
+            on_mac("show", self.window)
         elif self.window:
             self.window.restore()
 
@@ -550,10 +561,7 @@ class App:
         from webview.menu import Menu, MenuSeparator
         menus = [Menu(title, [MenuSeparator() if command is SEPARATOR else self._entry(command) for command in commands])
                  for title, commands in MENUS]
-        if MAC:
-            from . import cocoa
-            menus = cocoa.complete_menus(menus)
-        return menus
+        return on_mac("complete_menus", menus) or menus
 
     def _entry(self, command: Command) -> Any:
         from webview.menu import MenuAction
@@ -571,14 +579,13 @@ class App:
             return
         arguments = ", ".join(json.dumps(argument) for argument in (name, key, shift, meta, bool(selector)))
         is_text = self._run_script(f"window.stitchwellApp.command({arguments})")
-        if is_text and MAC:
-            from . import cocoa
-            cocoa.send_to_text(selector)
+        if is_text:
+            on_mac("send_to_text", selector)
 
     def _choose_files(self) -> List[str]:
-        if MAC:
-            from . import cocoa
-            return cocoa.choose_files(True)
+        chosen: Optional[List[str]] = on_mac("choose_files", True)
+        if chosen is not None:
+            return chosen
         import webview
         return list(self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True) or [])
 
@@ -667,9 +674,7 @@ class App:
     def finish(self) -> None:
         logger.info("Stitchwell ends")
         self.only_one.leave()
-        if MAC:
-            from . import cocoa
-            cocoa.save_settings()
+        on_mac("save_settings")
         logging.shutdown()
 
     def _quit_on_signals(self) -> None:

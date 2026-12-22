@@ -51,19 +51,20 @@ class Fabric:
 CUT_AWAY = "Cut-away, medium"
 TEAR_AWAY = "Tear-away, medium"
 FILM = "Water-soluble film"
+FOR_SMALL_LETTERS = " for small letters"
 
 FABRICS: List[Fabric] = [
     Fabric("cotton", "Cotton (woven)", 0.20, 0.40, 0.20, (90,), 0.6, "center", 1.0, 7, 6, TEAR_AWAY, "", "75/11 embroidery",
            "Hoop fabric and stabilizer together, taut and flat.", 650, 16000),
     Fabric("tshirt", "T-shirt / jersey", 0.22, 0.42, 0.35, (45, -45), 1.5, "contour+zigzag", 1.2, 7, 7, CUT_AWAY,
-           FILM + " for small letters", "75/11 ballpoint", "Hoop flat without stretching the shirt.", 600, 10000, "#dfe5ea"),
+           FILM + FOR_SMALL_LETTERS, "75/11 ballpoint", "Hoop flat without stretching the shirt.", 600, 10000, "#dfe5ea"),
     Fabric("sweatshirt", "Sweatshirt / fleece", 0.20, 0.40, 0.40, (45, -45), 1.5, "contour+zigzag", 1.5, 7, 8, CUT_AWAY, FILM,
            "75/11 or 80/12 ballpoint", "Hoop only the stabilizer and stick the fabric on top.", 500, 12000, "#c9ccd1"),
     Fabric("towel", "Towel / terry", 0.19, 0.38, 0.40, (45, -45), 1.2, "contour+zigzag", 2.0, 7, 10, TEAR_AWAY + ", 2 layers", FILM,
            "75/11 embroidery", "Hoop only the stabilizer and lay the towel on top. Bold shapes work best.", 500, 16000, "#eef0ee"),
     Fabric("denim", "Denim / canvas / tote", 0.21, 0.42, 0.20, (90,), 0.6, "center", 1.0, 7, 6, TEAR_AWAY, "", "90/14 denim",
            "Keep the hoop away from thick seams.", 550, 16000, "#5b708d"),
-    Fabric("baby", "Baby onesie", 0.23, 0.42, 0.35, (45, -45), 1.5, "contour", 1.2, 5, 7, "Iron-on mesh cut-away", FILM + " for small letters",
+    Fabric("baby", "Baby onesie", 0.23, 0.42, 0.35, (45, -45), 1.5, "contour", 1.2, 5, 7, "Iron-on mesh cut-away", FILM + FOR_SMALL_LETTERS,
            "75/11 ballpoint", "Hoop only the stabilizer and keep the back of the onesie out of the way.", 500, 5000, "#f3ead9"),
     Fabric("performance", "Sports / stretchy", 0.23, 0.44, 0.40, (45, -45), 1.5, "contour+zigzag", 1.3, 6, 7, "Mesh cut-away, 2 layers", "",
            "70/10 ballpoint", "Do not stretch it at all. Small, open designs work best.", 550, 8000, "#8fa3b8"),

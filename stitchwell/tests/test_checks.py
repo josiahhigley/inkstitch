@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 from shapely.geometry import box
 
+from stitchwell import machine
 from stitchwell import service as service_module
 from stitchwell.artwork import ArtShape, Artwork
 from stitchwell.checks import NO_COLORS, TINY_MOVE_MM, Check, Verdict, stiffness, verdict
@@ -88,10 +89,63 @@ class ChecksTest(FolderTest):
 
     def test_too_large(self) -> None:
         self.assertEqual(self.fixed("too-large", self.design(150, 200, item={"x": 20})), ["resized"])
-        # not for several things: they would change without being asked for
-        check = self.checks(self.design(150, 200), self.design(20, 20, name="b"))[0]
-        self.assertEqual((check["id"], check["fix"]), ("too-large", None))
         self.assertEqual(self.checks(self.design(110, 90), hoop=HOOPS[1])[0]["id"], "too-large")
+
+    def test_only_what_is_too_big_gets_smaller(self) -> None:
+        big, small = self.design(150, 210), self.design(20, 20, name="Bee", item={"x": 40})
+        check = self.check("too-large", big, small)
+        self.assertEqual(check["fix"]["label"], "Make “Rose” fit")
+        self.assertEqual({change["item"] for change in check["fix"]["changes"]}, {big.id})
+        self.assertNotIn("too-large", self.fixed("too-large", big, small))
+        # both have room, but not where they are
+        left, right = self.design(40, 40, item={"x": -90}), self.design(40, 40, name="Bee", item={"x": 90})
+        self.assertEqual(self.check("too-large", left, right)["fix"]["label"], "Move everything into the hoop")
+        self.assertFalse({"too-large", "outside"} & set(self.fixed("too-large", left, right)))
+        self.assertEqual((left.width, right.width), (0, 0))
+
+    def test_what_helps_against_too_many_stitches(self) -> None:
+        # a bought design has as many stitches in every size, so smaller and less detail would be bad advice
+        rose, bee = self.design(40, 40, spacing=0.5), self.design(20, 20, name="Bee", item={"x": 40})
+        with patch.object(machine, "MAX_STITCHES", 500):
+            for items, words in (((rose,), "Look for a smaller version of it, or stitch it in two parts."), ((rose, bee), "Stitch it in two parts.")):
+                detail = self.check("too-many-stitches", *items)["detail"]
+                self.assertTrue(detail.endswith(f"may refuse the file. {words}"), detail)
+
+    def test_covered(self) -> None:
+        flower, bee = self.design(60, 60), self.design(40, 40, name="Bee")
+        check = self.check("covered", flower, bee)
+        self.assertEqual((check["level"], check["title"], check["item"], check["fix"]), ("warning", "“Bee” lies on top of “Rose”", bee.id, None))
+        bee.x = 52
+        self.assertNotIn("covered", self.ids(flower, bee))
+        # a name on a big picture is meant like that
+        name = Item(type="text", settings={"text": "Emma", "height": 12})
+        self.assertNotIn("covered", self.ids(self.design(100, 100), name))
+
+    def test_thread_with_the_color_of_the_fabric(self) -> None:
+        name = Item(type="text", settings={"text": "Emma", "height": 25})
+        self.assertNotIn("hard-to-see", self.ids(name))
+        # only the fabric has changed, not the stitches
+        check = self.check("hard-to-see", name, fabric_color="#101010")
+        self.assertEqual((check["level"], check["item"]), ("warning", name.id))
+        self.assertIn("much lighter", check["detail"])
+        self.assertNotIn("hard-to-see", self.fixed("hard-to-see", name, fabric_color="#101010"))
+        # a dark outline around something bright
+        self.assertNotIn("hard-to-see", self.ids(self.design(40, 40, ["#ed171f", "#0a55a3", "#101010"]), fabric_color="#101010"))
+
+    def test_thin_lines_on_a_towel(self) -> None:
+        line = np.array([[np.cos(angle) * 30, np.sin(angle) * 30] for angle in np.linspace(0, 6.2, 90)])
+        (self.folder / "ring.pes").write_bytes(steps_bytes([("#101010", [line])]))
+        ring = Item(type="design", name="Ring", file="ring.pes")
+        self.assertEqual(self.check("thin-lines", ring, fabric="towel")["level"], "warning")
+        self.assertNotIn("thin-lines", self.ids(ring, fabric="cotton"))
+        self.assertNotIn("thin-lines", self.ids(self.design(40, 40, spacing=0.4), fabric="towel"))
+
+    def test_film_only_if_it_is_needed(self) -> None:
+        def topping(height: float, fabric: str) -> str:
+            text = Item(type="text", settings={"text": "Emma", "height": height})
+            return self.service.preview(Project(items=[text], fabric=fabric))["stats"]["topping"]
+        self.assertEqual([topping(12, "tshirt"), topping(40, "tshirt"), topping(40, "towel"), topping(12, "cotton")],
+                         ["Water-soluble film", "", "Water-soluble film", ""])
 
     def test_make_it_fit_also_turns_it(self) -> None:
         for width, height, item, rotation in ((200, 140, {"x": 20, "y": -5}, 90), (140, 260, {"rotation": 270}, 0), (140, 200, {}, 0),
@@ -286,7 +340,7 @@ class ChecksTest(FolderTest):
         item = self.design(40, 40, ["#8d5a4a", "#ed171f"])
         [check] = self.checks(item)
         self.assertEqual((check["id"], check["level"]), ("thread-names", "tip"))
-        self.assertIn("“Amber Red” should look like", check["detail"])
+        self.assertIn("The brown thread is “Amber Red” there.", check["detail"])
         # who has chosen a thread knows it
         item.colors = {"#8d5a4a": "#8d5a4a"}
         self.assertEqual(self.ids(item), [])
@@ -334,7 +388,7 @@ class ChecksTest(FolderTest):
     def test_missing_file(self) -> None:
         [check] = self.checks(Item(type="design", name="Rose", file="gone.pes"))
         self.assertEqual((check["id"], check["level"], check["title"]), ("item-error", "error", "“Rose” has a problem"))
-        self.assertEqual(check["detail"], "The original file is missing.")
+        self.assertEqual(check["detail"], "Its file is missing. Drop it in again and delete this one.")
 
     def test_problems_are_explained_without_words_of_programmers(self) -> None:
         def broken(*_args: Any) -> None:

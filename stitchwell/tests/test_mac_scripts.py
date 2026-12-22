@@ -5,22 +5,26 @@
 
 """Functions of install.sh and check_on_mac.sh.  What only macOS has is replaced, so they don't show that the scripts work on a Mac."""
 
+import hashlib
 import os
 import plistlib
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import pytest
 
 from stitchwell import app
-from stitchwell.mac import check_on_mac
+from stitchwell.mac import assemble, check_on_mac
 
 MAC = Path(app.__file__).parent / "mac"
 BUNDLE_ID = "io.github.josiahhigley.stitchwell"
+# Macs have bash 3.2.  With its path in here the tests use one on other systems, too
+BASH = os.environ.get("STITCHWELL_TEST_BASH", "bash")
 # A program which doesn't go on, and which explains itself like the app
 HANGS = """
 import faulthandler, signal, time
@@ -38,7 +42,7 @@ def run(script: str, commands: str, home: Path) -> "subprocess.CompletedProcess[
     """Run commands with the functions of a script."""
     functions = (MAC / script).read_text().rsplit('\nmain "$@"', 1)[0]
     (home / "run.sh").write_text(f"{functions}\n{commands}\n")
-    return subprocess.run(["bash", str(home / "run.sh")], env={"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHON": sys.executable},
+    return subprocess.run([BASH, str(home / "run.sh")], env={"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHON": sys.executable},
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 
 
@@ -99,6 +103,47 @@ def test_the_old_app_is_never_deleted(tmp_path: Path) -> None:
     assert "old" in (old / "Contents/Info.plist").read_text()
     assert str(old) in result.stderr
     assert "Nothing on this Mac was changed" not in result.stderr
+
+
+def test_an_old_app_which_can_not_be_deleted_is_no_failure(tmp_path: Path) -> None:
+    keep = 'rm() { [ "$2" != "$WORK/old.app" ] || [ ! -e "$2" ] || { echo "rm: Operation not permitted" >&2; return 1; }; command rm "$@"; }\n'
+    result = run("install.sh", INSTALLING + keep + REPLACE, tmp_path)
+    assert result.returncode == 0 and not result.stderr
+    assert installed(tmp_path) == "new"
+
+
+DF_TITLE = "Filesystem 1024-blocks Used Available Capacity Mounted on"
+
+
+@pytest.mark.parametrize("answer, free", [
+    ("/dev/disk3s5 971350180 412345678 512345678 45% /System/Volumes/Data", "512345"),
+    ("/dev/disk7s1 971350180 412345678 2345678 99% /Volumes/My Disk 100% full", "2345"),
+    ("map auto_home 0 0 0 100% /System/Volumes/Data/home", "0"),
+    ("//emma@server/My Home 971350180 412345678 512345678 45% /Network/Home", "512345"),
+    ("something else", "")])
+def test_free_space(tmp_path: Path, answer: str, free: str) -> None:
+    result = run("install.sh", f"df() {{ printf '%s\\n' '{DF_TITLE}' '{answer}'; }}\nfree_megabytes", tmp_path)
+    assert result.returncode == 0 and result.stdout.strip() == free, result.stderr
+
+
+@pytest.mark.parametrize("answer, stops", [("/dev/disk3s5 900 800 1000000 45% /", True), ("something else", False)])
+def test_only_a_full_disk_stops_the_installation(tmp_path: Path, answer: str, stops: bool) -> None:
+    result = run("install.sh", INSTALLING + f"""
+        df() {{ printf '%s\\n' '{DF_TITLE}' '{answer}'; }}
+        uname() {{ [ "$1" = -m ] && echo arm64 || echo Darwin; }}
+        sw_vers() {{ echo 26.4; }}
+        id() {{ echo 501; }}
+        check_mac; echo "goes on" """, tmp_path)
+    assert ("There are only 1000 MB free" in result.stderr) == stops
+    assert ("goes on" in result.stdout) != stops, result.stderr
+
+
+@pytest.mark.parametrize("missing", ["", "shasum"])
+def test_checksums(tmp_path: Path, missing: str) -> None:
+    (tmp_path / "file").write_bytes(b"Emma")
+    without = f"{missing}() {{ return 1; }}\n" if missing else ""
+    result = run("install.sh", without + 'sha256 "$HOME/file"', tmp_path)
+    assert result.stdout.strip() == hashlib.sha256(b"Emma").hexdigest(), result.stderr
 
 
 def test_an_app_which_fails_is_kept_for_the_check(tmp_path: Path) -> None:
@@ -201,6 +246,17 @@ def test_an_app_which_does_not_open_is_no_success(tmp_path: Path) -> None:
     assert result.stdout.strip().endswith('bash "/Apps/Stitchwell.app/Contents/Resources/check/check_on_mac.sh"')
 
 
+def test_who_stops_waiting_for_the_window_hears_that_the_app_is_installed(tmp_path: Path) -> None:
+    (tmp_path / "Library/Logs/Stitchwell").mkdir(parents=True)
+    result = run("install.sh", """
+        trap finish EXIT
+        stop_on_signals
+        open() { kill -INT $$; }
+        conclude /Apps/Stitchwell.app "Stitchwell is in /Apps." yes""", tmp_path)
+    assert result.returncode == 3
+    assert "\nINSTALLED: /Apps/Stitchwell.app\n" in result.stderr and "NOT INSTALLED" not in result.stderr
+
+
 @pytest.mark.parametrize("lock, running", [
     ('echo $$ >"$WORK/lock/pid"; start_time $$ >"$WORK/lock/started"', True),
     # Another program has got the number after a restart
@@ -252,6 +308,30 @@ def test_the_names_of_variables_end_before_other_letters() -> None:
         assert not re.findall(r"\$\w+[^\x00-\x7f]", script.read_text(), re.ASCII), script.name
 
 
+def test_the_app_can_be_put_together_behind_a_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """For example when the home folder has moved to another disk"""
+    for name in assemble.SOURCE:
+        (tmp_path / "source" / name).mkdir(parents=True)
+    (tmp_path / "source/stitchwell/__init__.py").write_text('__version__ = "1.2.3"\n')
+    library = tmp_path / "python/lib/python3.12"
+    (library / "site-packages").mkdir(parents=True)
+    (library / "code.py").write_text("")
+    (library / "link.py").symlink_to("code.py")
+    (tmp_path / "downloads-arm64.txt").write_text("# sha size url\n0 0 https://example.com/python.tar.gz\n")
+    with tarfile.open(tmp_path / "fonts.tar.gz", "w:gz"):
+        pass
+    monkeypatch.setattr(assemble, "needed_fonts", lambda _source: set())
+    (tmp_path / "other disk").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "other disk")
+    monkeypatch.setattr(sys, "argv", ["assemble.py", "--app", str(tmp_path / "home/Stitchwell.app"), "--source", str(tmp_path / "source"),
+                                      "--python", str(tmp_path / "python"), "--list", str(tmp_path / "downloads-arm64.txt"),
+                                      "--downloads", str(tmp_path), "--fonts", str(tmp_path / "fonts.tar.gz")])
+    assemble.main()
+    app_folder = tmp_path / "other disk/Stitchwell.app/Contents"
+    assert (app_folder / "Resources/app/VERSION").read_text() == "Stitchwell 1.2.3\n"
+    assert (app_folder / "Resources/python/lib/python3.12/link.py").is_symlink()
+
+
 # ---- check_on_mac.sh ----
 
 CHECKING = """
@@ -273,6 +353,19 @@ def test_the_report_says_where_a_part_hangs(tmp_path: Path) -> None:
     assert "before\nstarted" in result.stdout and "after" not in result.stdout
     assert "Call graph of " in result.stdout
     assert "in waits_for_ever" in result.stdout
+
+
+def test_a_mac_without_disk_images_is_not_a_problem_of_the_app(tmp_path: Path) -> None:
+    (tmp_path / "Stitchwell.app/Contents/MacOS").mkdir(parents=True)
+    (tmp_path / "Stitchwell.app/Contents/MacOS/Stitchwell").touch(0o755)
+    result = run("check_on_mac.sh", """
+        uname() { echo Darwin; }
+        hdiutil() { echo "hdiutil: create failed" >&2; return 1; }
+        main --app "$HOME/Stitchwell.app" --to "$HOME" --only stick""", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "note     Saving on a USB stick was NOT tried" in result.stdout and "PROBLEM" not in result.stdout
+    # and it doesn't say that everything works
+    assert "DONE: No problems were found, but not everything was tried" in result.stdout
 
 
 def test_the_report_has_no_name_of_the_user(tmp_path: Path) -> None:

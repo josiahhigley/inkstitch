@@ -32,7 +32,7 @@ from lib.svg import PIXELS_PER_MM
 from lib.svg.tags import INKSTITCH_ATTRIBS
 from lib.utils.geometry import Point as EnginePoint
 from lib.utils.threading import ExitThread
-from shapely import GEOSException, make_valid, minimum_bounding_circle, union_all
+from shapely import GEOSException, make_valid, union_all
 from shapely.affinity import affine_transform
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
@@ -194,10 +194,26 @@ class Remarks:
         if self.replaced:
             letters = " and ".join(f"{character} is stitched as {replacement}" for character, replacement in self.replaced.items())
             result.append(f"This font doesn't have every accent: {letters}.")
-        if self.missing:
-            letters = ", ".join(self.missing[:-1]) + " and " + self.missing[-1] if len(self.missing) > 1 else self.missing[0]
-            result.append(f"This font has no {letters}. Please choose another font if you need {'them' if len(self.missing) > 1 else 'it'}.")
+        nowhere = [character for character in self.missing if not any(_has(info, character) for info in FONTS)]
+        elsewhere = [character for character in self.missing if character not in nowhere]
+        if elsewhere:
+            them = "them" if len(elsewhere) > 1 else "it"
+            other = next((info.name for info in FONTS if all(_has(info, character) for character in elsewhere)), "")
+            advice = f"The font “{other}” has {them}." if other else f"Please choose another font if you need {them}."
+            result.append(f"This font has no {_listed(elsewhere)}. {advice}")
+        if nowhere:
+            other_script = any(character.isalpha() for character in nowhere)
+            result.append(f"None of the fonts has {_listed(nowhere)}, so {'they are' if len(nowhere) > 1 else 'it is'} left out."
+                          + (" Please write it with the letters A to Z." if other_script else ""))
         return result
+
+
+def _listed(characters: Sequence[str]) -> str:
+    return ", ".join(characters[:-1]) + " and " + characters[-1] if len(characters) > 1 else characters[0]
+
+
+def _has(info: FontInfo, character: str) -> bool:
+    return (character.upper() if info.capitals_only else character) in font_file(info.id).names
 
 
 def layout(settings: TextSettings, fabric: Optional[Fabric] = None) -> Tuple[List[Letter], List[str]]:
@@ -440,9 +456,10 @@ def _frame(kind: str, letters: List[Letter], fabric: Fabric) -> Optional[Letter]
     """A line around the letters.  It is built like a letter of a font, so it is stitched in the same way."""
     shape = _union([letter.shape for letter in letters])
     left, top, right, bottom = shape.bounds
-    circle = minimum_bounding_circle(shape)
-    center = np.array([circle.centroid.x, circle.centroid.y])
-    radius = math.sqrt(circle.area / math.pi)
+    # The smallest circle around the letters would have another middle: one swash which reaches out pushes them up or down
+    center = np.array([(left + right) / 2, (top + bottom) / 2])
+    corners = np.concatenate([np.array(polygon.exterior.coords) for polygon in _polygons(shape)])
+    radius = float(np.hypot(*(corners - center).T).max())
     mm = PIXELS_PER_MM
     gap = max(2.5 * mm, 0.14 * radius)
     width = min(max(0.055 * radius, 1.2 * fabric.min_satin_width * mm, 1.5 * mm), 3.0 * mm)
@@ -459,7 +476,7 @@ def _frame(kind: str, letters: List[Letter], fabric: Fabric) -> Optional[Letter]
     elif kind == "laurel":
         strokes = _laurel(center, radius + gap, fabric)
     elif kind == "diamond":
-        strokes = _diamond(shape, np.array([(left + right) / 2, (top + bottom) / 2]), gap, width)
+        strokes = _diamond(shape, center, gap, width)
     else:
         return None
     outline = [round(float(value), 2) for value in (*center, radius, width)]
@@ -772,8 +789,9 @@ def _stitch_letter(letter: Letter, fabric: Fabric, start: Optional[Position], en
         targets.append(Point(end) if end else None)
         for index, ((stroke, shape), target) in enumerate(zip(strokes, targets)):
             new_groups = _stitch_stroke(stroke, shape, letter.scale, fabric, last_group, target)
-            if groups and new_groups:
-                _connect(groups[-1], new_groups[0], [later for _stroke, later in strokes[index:]])
+            # also inside of a stroke: the line below an i and its dot can be one
+            for group, next_group in zip([*groups[-1:], *new_groups], new_groups if groups else new_groups[1:]):
+                _connect(group, next_group, [later for _stroke, later in strokes[index:]])
             groups += new_groups
             last_group = groups[-1] if groups else last_group
         parts.append(Part(order, color, _union([shape for _stroke, shape in strokes]), groups))

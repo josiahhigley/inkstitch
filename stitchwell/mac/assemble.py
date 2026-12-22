@@ -159,7 +159,8 @@ def main() -> None:
     parser.add_argument("--launcher", type=Path, default=HERE / "launcher")
     options = parser.parse_args()
 
-    contents = options.app / "Contents"
+    # Without links, for the last check: a home folder can be on another disk
+    contents = options.app.resolve() / "Contents"
     resources = contents / "Resources"
     program = contents / "MacOS/Stitchwell"
     program.parent.mkdir(parents=True)

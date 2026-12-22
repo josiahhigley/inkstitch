@@ -162,6 +162,9 @@ class ProjectsTest(LibraryTest):
         with self.assertRaises(NotFound):
             self.library.load("p1")
         self.assertEqual([path.read_bytes() for path in self.library.damaged.iterdir()], [b"{"])
+        # it doesn't disappear without a word, but once is enough
+        self.assertIn("One project", self.library.told_about_lost_projects())
+        self.assertEqual((self.names(), self.library.told_about_lost_projects()), (["Fine"], ""))
 
     def test_nothing_is_lost_if_saving_fails(self) -> None:
         self.save("p1", name="First")

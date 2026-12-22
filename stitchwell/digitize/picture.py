@@ -12,9 +12,11 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from ..machine import HOOP_MM
 from . import faces
-from .color import to_lab
-from .masks import convex_hull, fill_from_neighbours, grow
+from .color import norm, to_lab
+from .masks import convex_hull, distance_inside, fill_from_neighbours, grow, opened
+from .memory import Memory
 from .svg import draw_svg
 
 try:
@@ -30,6 +32,18 @@ LARGEST_ENLARGEMENT = 2.3
 # Only a computer uses six colors for that much of a picture
 MANY_EXACT_COLORS = 0.6
 MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM = 6.0, 16.0
+# Whatever fits into the hoop has less pixels than this.  Of everything else only the size matters.
+LARGEST_AREA = WORKING_SIZE ** 2
+# Something narrow would become as high as a door, and stitching it would never end.  Nothing gets higher than this (mm).
+HIGHEST = 4.0 * max(HOOP_MM)
+# longer side of the copy which shows what is in the picture
+GLANCE = 480
+# What makes clip art with soft gradients different from a photo without a background: this much of the picture is empty, how colorful
+# the rest is, how much the pixels differ from their neighbours (half and three quarters of them), and the share of its border with an outline
+PLAIN_GROUND, COLORFUL, SMOOTH, OUTLINED = 0.2, 30, (0.65, 1.4), 0.28
+# The same for clip art with even colors and too many lines to be smooth: the share of what is even and colorful, how much of that has one of
+# 8 colors, how much of everything even has one of 10 colors, and the share of the border with an outline
+EVEN, FEW_BRIGHT, FEW, SOME_OUTLINES = 0.1, 0.58, 0.48, 0.14
 
 
 @dataclass
@@ -46,6 +60,8 @@ class Picture:
     kind: str = "flat"
     # areas are filled with crayons, so their edges are rough
     crayons: bool = False
+    # colors fade into each other
+    soft: bool = False
     # the size of the file in pixels, 0: the same as here
     original_size: int = 0
     notes: List[str] = field(default_factory=list)
@@ -56,8 +72,12 @@ class Picture:
     noise: float = 3.5
     # the color (Lab) of a background which is not stitched
     plain: Optional[np.ndarray] = None
+    # A small copy for questions which don't depend on the size of the design, so nobody has to ask twice.  None: take rgb
+    glance: Optional[np.ndarray] = None
     # left, top, right and bottom of what this shows of the file (0...1), outside of it if there is an empty margin around
     region: List[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])
+    # The light on the paper below crayons: a small copy (RGB) with the same region as the picture which was looked at first
+    paper: Optional[Tuple[np.ndarray, List[float]]] = None
 
     @property
     def size(self) -> Tuple[int, int]:
@@ -78,12 +98,18 @@ class Picture:
         return (self.noise - 2) * self.grain
 
 
-def read_picture(path: str, width: float, crop: Optional[List[float]]) -> Picture:
+_drawings: Memory[Tuple[np.ndarray, float, List[str]]] = Memory(3)
+
+
+def read_picture(path: str, width: float, crop: Optional[List[float]], whole: Optional[Picture] = None) -> Picture:
+    """whole: the same file, if this is only another size or a part of it.  What it is and its background are known then."""
     notes: List[str] = []
     noise = None
     if path.lower().endswith((".svg", ".svgz")):
         used = min((abs(crop[2] - crop[0]), abs(crop[3] - crop[1])), default=1.0) if crop and len(crop) == 4 else 1.0
-        rgba, scale, notes = draw_svg(path, int(np.clip(1600 / max(used, 0.1), 1600, 4000)))
+        size = int(np.clip(1600 / max(used, 0.1), 1600, 4000))
+        drawn, scale, notes = _drawings.ask_about_file(path, size, lambda: draw_svg(path, size))
+        rgba, notes = drawn.copy(), list(notes)
         natural_width = rgba.shape[1] / scale
     else:
         with Image.open(path) as image:
@@ -99,20 +125,31 @@ def read_picture(path: str, width: float, crop: Optional[List[float]]) -> Pictur
     width = width or min(natural_width, 100.0)
     height = width * rgba.shape[0] / rgba.shape[1]
     original_size = max(rgba.shape[:2])
-    pixels_per_mm = float(np.clip(min(WORKING_SIZE, LARGEST_ENLARGEMENT * original_size) / max(width, height), MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM))
+    best_size = min(WORKING_SIZE, LARGEST_ENLARGEMENT * original_size)
+    pixels_per_mm = float(np.clip(best_size / max(width, height), MIN_PIXELS_PER_MM, MAX_PIXELS_PER_MM))
+    pixels_per_mm = min(pixels_per_mm, float(np.sqrt(LARGEST_AREA / (width * height))))
     opaque = _transparency(rgba)
     rgb = _resize(rgba[..., :3], (max(8, round(width * pixels_per_mm)), max(8, round(height * pixels_per_mm))))
+    # the same pixels for every width
+    usual = [max(8, round(side * best_size / original_size)) for side in (rgba.shape[1], rgba.shape[0])]
+    glance = smaller_copy(rgb if max(rgb.shape[:2]) == max(usual) else _resize(rgba[..., :3], (usual[0], usual[1])), GLANCE)
     if opaque is not None:
         opaque = cv2.resize(opaque, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_AREA if rgb.shape[0] < opaque.shape[0]
                             else cv2.INTER_CUBIC) > 0.5
     counts = _count_colors(rgba)
     picture = Picture(rgb, to_lab(rgb), opaque, rgb.shape[1] / width, width, height, original_size=original_size, notes=notes,
-                      region=region)
+                      region=region, glance=glance)
     picture.vector = path.lower().endswith((".svg", ".svgz"))
     picture.exact = picture.vector or counts.exact > MANY_EXACT_COLORS
     # some PNG files have been JPEG files before
     picture.noise = noise or (2.0 if picture.exact else Picture.noise)
-    picture.kind = "flat" if picture.vector else find_kind(picture, counts)
+    if whole is not None:
+        picture.kind, picture.crayons, picture.soft, picture.plain = whole.kind, whole.crayons, whole.soft, whole.plain
+        picture.paper = whole.paper
+    else:
+        picture.kind = "flat" if picture.vector else find_kind(picture, counts, rgba)
+    if picture.paper is not None:
+        _make_paper_white(picture, *picture.paper)
     return picture
 
 
@@ -164,6 +201,12 @@ def _transparency(rgba: np.ndarray) -> Optional[np.ndarray]:
     return alpha.astype(np.float32) / 255
 
 
+def smaller_copy(rgb: np.ndarray, size: int) -> np.ndarray:
+    """size: of the longer side"""
+    scale = size / max(rgb.shape[:2])
+    return cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
 def _resize(rgb: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
     factor = size[0] / rgb.shape[1]
     if factor <= 1:
@@ -207,16 +250,16 @@ def _count_colors(rgba: np.ndarray) -> ColorCounts:
 def _most_common(pixels: np.ndarray, bits: int) -> Tuple[float, float]:
     """The share of the most common color, and the one of the next six in the rest.  bits: how many of the last ones are ignored."""
     red, green, blue = pixels.astype(np.int32).T >> bits
-    counts = np.sort(np.bincount((red << 16) + (green << 8) + blue))[::-1]
+    counts = np.sort(np.unique((red << 16) + (green << 8) + blue, return_counts=True)[1])[::-1]
     rest = int(counts[1:].sum())
     return float(counts[0] / len(pixels)), float(counts[1:7].sum() / rest) if rest else 1.0
 
 
-def find_kind(picture: Picture, counts: ColorCounts) -> str:
-    """Clip art has areas without any structure.  A photo has some everywhere, even in the sky."""
+def find_kind(picture: Picture, counts: ColorCounts, rgba: np.ndarray) -> str:
+    """rgba: the pixels of the file.  Clip art has areas without any structure.  A photo has some everywhere, even in the sky."""
     small = cv2.resize(picture.lab, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
     window = np.ones((5, 5), dtype=np.uint8)
-    contrast = np.linalg.norm(cv2.dilate(small, window) - cv2.erode(small, window), axis=2)
+    contrast = norm(cv2.dilate(small, window) - cv2.erode(small, window))
     lightness: np.ndarray = small[..., 0]
     if picture.opaque is not None:
         visible = cv2.resize(picture.opaque.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
@@ -230,19 +273,100 @@ def find_kind(picture: Picture, counts: ColorCounts) -> str:
     if is_flat or strong < 0.2:
         on_paper = _kind_on_paper(picture, counts, is_flat)
         picture.crayons = on_paper == "flat"
+        if picture.crayons and not counts.plain:
+            picture.paper = _paper_of(picture), picture.region
         if on_paper:
             return on_paper
-    if is_flat or counts.similar > 0.6 or (counts.plain and counts.similar > 0.22):
+    # a photo of something white on a dark table has few colors too, but nearly never exactly the same ones
+    few_colors = counts.similar > 0.6 and (counts.plain or counts.exact > 0.4)
+    if is_flat or few_colors or (counts.plain and counts.similar > 0.22):
         # in front of a smooth wall
         return "photo" if counts.similar < 0.35 and strong < 0.2 and faces.find(picture.rgb) else "flat"
-    return "photo"
+    if _is_painted_in(rgba):
+        return "flat"
+    picture.soft = _is_rendered(rgba) and not any(face.person for face in faces.find(picture.rgb))
+    return "flat" if picture.soft else "photo"
 
 
-def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Optional[str]:
-    """Most of the picture has the same pale color, except for shadows.  What is on it is thin, or somebody filled it with crayons.
+def _in_front_of_nothing(rgba: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """A small copy (RGB) and what isn't its plain background.  None if there is no such background."""
+    if max(rgba.shape[:2]) > 500:
+        rgba = smaller_copy(rgba, 500)
+    rgb = rgba[..., :3].copy()
+    ground = rgba[..., 3] < 200
+    if ground.mean() < PLAIN_GROUND:
+        colors, counts = np.unique(rgb.reshape(-1, 3), axis=0, return_counts=True)
+        ground |= np.abs(rgb.astype(np.int16) - colors[counts.argmax()]).max(axis=2) <= 6
+        if counts.max() < PLAIN_GROUND * ground.size:
+            return None
+    rgb[rgba[..., 3] < 200] = 255
+    return rgb, ~ground
 
-    None if this isn't a photo or a scan of paper.
-    """
+
+def _is_painted_in(rgba: np.ndarray) -> bool:
+    """Clip art with dark outlines and even, bright colors between them.  In a photo every color has many shades."""
+    found = _in_front_of_nothing(rgba)
+    if found is None:
+        return False
+    # JPEG files have dirt around every line
+    rgb, subject = cv2.medianBlur(found[0], 3), found[1]
+    lab = to_lab(rgb)
+    window = np.ones((3, 3), dtype=np.uint8)
+    even = subject & (norm(cv2.dilate(lab, window) - cv2.erode(lab, window)) < 6)
+    colorful = even & (np.hypot(lab[..., 1], lab[..., 2]) > COLORFUL)
+    if colorful.sum() < EVEN * subject.sum():
+        return False
+    colors = (rgb.astype(np.int32) + 6) // 12 @ np.array([1 << 16, 1 << 8, 1])
+
+    def share(where: np.ndarray, count: int) -> float:
+        _colors, counts = np.unique(colors[where], return_counts=True)
+        return float(np.sort(counts)[-count:].sum() / where.sum())
+
+    if share(colorful, 8) < FEW_BRIGHT or share(even, 10) < FEW:
+        return False
+    subject = opened(subject, 1.0)
+    return _outlined(to_lab(found[0])[..., 0], subject, distance_inside(subject)) > SOME_OUTLINES
+
+
+def _is_rendered(rgba: np.ndarray) -> bool:
+    """Clip art with soft gradients: colorful and in front of nothing.  It is smoother than any photo, or has black outlines."""
+    found = _in_front_of_nothing(rgba)
+    if found is None:
+        return False
+    lab = to_lab(found[0])
+    subject = opened(found[1], 1.0)
+    depth = distance_inside(subject)
+    inner = depth > 3
+    if inner.mean() < 0.03 or np.percentile(np.hypot(lab[..., 1], lab[..., 2])[inner], 80) < COLORFUL:
+        return False
+    grain = np.percentile(norm(lab - cv2.GaussianBlur(lab, (0, 0), 1.2))[inner], (50, 75))
+    if grain[0] < SMOOTH[0] and grain[1] < SMOOTH[1]:
+        return True
+    return _outlined(lab[..., 0], subject, depth) > OUTLINED
+
+
+def _outlined(lightness: np.ndarray, subject: np.ndarray, depth: np.ndarray) -> float:
+    """How much of the border has the same dark line between the ground and brighter colors.  depth: distance to the ground"""
+    width = 2 * max(2, round(0.012 * max(depth.shape))) + 1
+    line = cv2.erode(np.where(subject, lightness, 100).astype(np.float32), np.ones((width, width), dtype=np.uint8))
+    beyond = cv2.erode(np.where(depth > width / 2, lightness, 200).astype(np.float32), np.ones((2 * width + 1,) * 2, dtype=np.uint8))
+    border = subject & (depth < 1.5)
+    return float(((line < 35) & (beyond > line + 20) & (beyond < 150))[border].mean()) if border.any() else 0.0
+
+
+@dataclass
+class _Sheet:
+    """What may be a photo of paper, a small copy.  All colors are Lab."""
+    lab: np.ndarray
+    # the most common color, and how light the paper is at every place
+    middle: np.ndarray
+    paper: np.ndarray
+    pale: np.ndarray
+    # what was drawn on it
+    ink: np.ndarray
+
+
+def _sheet(picture: Picture) -> _Sheet:
     lab = cv2.resize(picture.lab, None, fx=0.4, fy=0.4, interpolation=cv2.INTER_AREA)
     size = max(lab.shape[:2])
     window = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size // 25 * 2 + 1,) * 2)
@@ -250,14 +374,46 @@ def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Opti
     paper = np.asarray(cv2.morphologyEx(cv2.medianBlur(lightness, 5), cv2.MORPH_CLOSE, window), dtype=np.float32)
     middle = np.median(np.asarray(lab, dtype=float).reshape(-1, 3), axis=0)
     pale = np.hypot(*(lab[..., 1:] - middle[1:]).transpose(2, 0, 1)) < 12
-    ink = (paper - lightness > 4) | ~pale
+    return _Sheet(lab, middle, paper, pale, (paper - lightness > 4) | ~pale)
+
+
+def _paper_of(picture: Picture) -> np.ndarray:
+    """The paper as if nothing was drawn on it (RGB), without its grain."""
+    sheet = _sheet(picture)
+    empty = _empty_paper(sheet.lab, sheet.ink)
+    return cv2.cvtColor(cv2.GaussianBlur(empty, (0, 0), 0.04 * max(empty.shape)), cv2.COLOR_Lab2RGB) * 255
+
+
+def _make_paper_white(picture: Picture, paper: np.ndarray, region: List[float]) -> None:
+    """Everybody knows that paper is white, but in a photo it is gray or yellow, and so is everything which was painted on it.
+
+    paper: what the paper looks like in this region of the file"""
+    height, width = picture.size
+    left, top, right, bottom = picture.region
+    across, down = (region[2] - region[0]) / paper.shape[1], (region[3] - region[1]) / paper.shape[0]
+    x = (left + (np.arange(width) + 0.5) / width * (right - left) - region[0]) / across - 0.5
+    y = (top + (np.arange(height) + 0.5) / height * (bottom - top) - region[1]) / down - 0.5
+    columns, rows = np.meshgrid(x.astype(np.float32), y.astype(np.float32))
+    light = cv2.remap(paper.astype(np.float32), columns, rows, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    picture.rgb = np.clip(picture.rgb * (255 / np.maximum(light, 1)), 0, 255).round().astype(np.uint8)
+    picture.lab = to_lab(picture.rgb)
+
+
+def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Optional[str]:
+    """Most of the picture has the same pale color, except for shadows.  What is on it is thin, or somebody filled it with crayons.
+
+    None if this isn't a photo or a scan of paper.
+    """
+    found = _sheet(picture)
+    lab, middle, paper, pale, ink = found.lab, found.middle, found.paper, found.pale, found.ink
+    lightness = lab[..., 0]
     empty = _empty_paper(lab, ink)
-    uneven = np.percentile(np.linalg.norm(empty - np.median(empty.reshape(-1, 3), axis=0), axis=2), 90)
+    uneven = np.percentile(norm(empty - np.median(empty.reshape(-1, 3), axis=0)), 90)
     # more blue than this is the sky
     if np.hypot(*middle[1:]) > 25 or middle[0] < 45 or middle[2] < -10:
         return None
     # clip art has neither shadows nor the grain of paper
-    grain = np.median(np.linalg.norm(lab - middle, axis=2)[~grow(ink, 6)]) if not grow(ink, 6).all() else 0.0
+    grain = np.median(norm(lab - middle)[~grow(ink, 6)]) if not grow(ink, 6).all() else 0.0
     if is_flat and uneven < 2.5 and (counts.plain or grain < 0.3):
         return None
     # a sheet on a dark table is still a sheet
@@ -266,7 +422,7 @@ def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Opti
     if bright[sheet].mean() < 0.9:
         return None
     # shadows have a soft edge, pale areas of clip art have a hard one
-    steps = np.linalg.norm(cv2.dilate(empty, np.ones((3, 3), dtype=np.uint8)) - cv2.erode(empty, np.ones((3, 3), dtype=np.uint8)), axis=2)
+    steps = norm(cv2.dilate(empty, np.ones((3, 3), dtype=np.uint8)) - cv2.erode(empty, np.ones((3, 3), dtype=np.uint8)))
     if counts.plain and (steps > 5).mean() > 0.004:
         return None
     share = (pale & (paper - lightness < 8))[sheet].mean()
@@ -278,7 +434,7 @@ def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Opti
 
 def _is_soft(lab: np.ndarray, empty: np.ndarray) -> bool:
     """Pens and pencils are much darker than the paper.  White fur in front of a gray wall isn't."""
-    depth = np.linalg.norm(lab - empty, axis=2).astype(np.float32)
+    depth = norm(lab - empty).astype(np.float32)
     ridge = (depth > 10) & (depth >= cv2.dilate(depth, np.ones((5, 5), dtype=np.uint8)))
     return bool(ridge.any() and np.median(depth[ridge]) < 25)
 
