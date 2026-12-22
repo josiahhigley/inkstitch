@@ -21,6 +21,7 @@ HOOP_WIDTH, HOOP_HEIGHT = 130.0, 180.0
 # A cat by Stéfan van der Walt, in the public domain (CC0)
 PHOTO = Path(__file__).with_suffix(".jpg")
 FONTS = Path(__file__).parents[1] / "fonts/src"
+MODELS = Path(__file__).parent / "digitize/models"
 
 
 def self_test() -> int:
@@ -56,8 +57,12 @@ class _Test:
         names = ["cv2", "shapely", "networkx", "lxml.etree", "inkex", "pystitch", "pillow_heif", "flask", "webview"]
         for name in names:
             importlib.import_module(name)
+        import cv2
         import pillow_heif
-        return f"Python {sys.version.split()[0]}, libheif {pillow_heif.libheif_version()}"
+        # Without them photos still work, only worse, so nobody would notice
+        for model in ("face_yunet.onnx", "subject_u2netp.onnx"):
+            assert not cv2.dnn.readNetFromONNX(str(MODELS / model)).empty(), f"{model} is empty"
+        return f"Python {sys.version.split()[0]}, OpenCV {cv2.__version__}, libheif {pillow_heif.libheif_version()}"
 
     def _preview(self, items: List[Any]) -> Dict[str, Any]:
         from .model import Project
