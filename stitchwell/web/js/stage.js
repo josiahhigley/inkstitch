@@ -876,7 +876,7 @@ export class Stage {
     }
 
     const label = top + height + HOOP_EDGE * view.zoom + 17;
-    if (label < this.size.height - 40 && width > 150) {
+    if (label < this.size.height - 40 && width > 150 && !this.player?.active) {
       pen.fillStyle = colors.text;
       pen.font = `500 11px ${colors.font}`;
       pen.textAlign = 'center';

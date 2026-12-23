@@ -21,6 +21,9 @@ SMALL = 250
 STROKE_GAP = 3.0
 # A pen is darker than this (lightness), and two lines of it differ less than this (CIEDE2000)
 DARK_PEN, SAME_PEN = 55.0, 12.0
+# The same pen gives more or less ink.  Shades of it differ less than this: altogether (CIEDE2000), and only in the hue (Lab).
+# An angle is not enough for that: orange and red have nearly the same.
+SAME_INK, SAME_HUE = 11.0, 7.0
 
 
 def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -33,10 +36,10 @@ def find_colors(picture: Picture, count: int) -> Tuple[np.ndarray, np.ndarray]:
     lab = to_lab(clear)
     colors, areas = groups(lab[ink], ppm ** 2)
     colors = merge_colors(colors, areas, max(count, 6), same=7)
-    nearest = np.argmin(norm(lab[ink][:, None] - colors[None]), axis=1)
-    areas = np.bincount(nearest, minlength=len(colors)) / len(nearest)
+    areas = _areas(lab[ink], colors)
     keep = _without_mixtures(colors, areas)
     colors = merge_colors(colors[keep], areas[keep], count, same=7)
+    colors = colors[_one_for_each_ink(colors, _areas(lab[ink], colors))]
     # What is next to each other was drawn with the same pen
     votes = np.stack([cv2.GaussianBlur(((norm(lab - color) * ink).astype(np.float32)), (0, 0), 0.6 * ppm) for color in colors])
     labels[ink] = votes.argmin(axis=0)[ink]
@@ -100,6 +103,20 @@ def _same_pen_along_lines(labels: np.ndarray, lab: np.ndarray, ink: np.ndarray, 
             if np.linalg.norm(typical - colors[index]) > 0.5 * np.linalg.norm(typical - colors[other]):
                 result[box][part] = other
     return result
+
+
+def _areas(lab: np.ndarray, colors: np.ndarray) -> np.ndarray:
+    """Which part of the pixels is closest to each color."""
+    nearest = np.argmin(norm(lab[:, None] - colors[None]), axis=1)
+    return np.bincount(nearest, minlength=len(colors)) / len(nearest)
+
+
+def _one_for_each_ink(colors: np.ndarray, areas: np.ndarray) -> np.ndarray:
+    """Which colors are no other shade of something which was used more.  A child presses hard here and lightly there."""
+    hues, strength = np.arctan2(colors[:, 2], colors[:, 1]), np.hypot(colors[:, 1], colors[:, 2])
+    apart = 2 * np.sqrt(strength[:, None] * strength[None]) * np.abs(np.sin((hues[:, None] - hues[None]) / 2))
+    is_shade = (difference(colors[:, None], colors[None]) < SAME_INK) & (apart < SAME_HUE) & (areas[:, None] < areas[None])
+    return np.asarray(~is_shade.any(axis=1))
 
 
 def _without_mixtures(colors: np.ndarray, areas: np.ndarray) -> np.ndarray:

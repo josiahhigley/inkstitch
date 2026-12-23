@@ -89,7 +89,7 @@ class SheetTest(FolderTest):
         self.assertIn(f"<dd>{result.stats.stabilizer}</dd>", sheet)
         self.assertIn("two layers", result.stats.stabilizer)
         self.assertIn("Move it 30 mm up and 10 mm left with the arrows", sheet)
-        self.assertIn("Move it 1.2 in up and 0.4 in left with the arrows", color_sheet(result, "in"))
+        self.assertIn("Move it 1.18 in up and 0.39 in left with the arrows", color_sheet(result, "in"))
         rose.x = -12.5
         self.assertIn("and 13 mm left", color_sheet(Service(str(self.folder)).result(Project(items=[rose])), "mm"))
         self.assertNotIn("Position", self.sheet(60, 80))
@@ -106,7 +106,8 @@ class SheetTest(FolderTest):
         (self.folder / "rose.pes").write_bytes(design_bytes(60, 40))
         project = Project(items=[Item(type="design", file="rose.pes", x=20, y=-30)], fabric="cap")
         result = Service(str(self.folder)).result(project)
-        for unit, other, words in (("in", r"\d (mm|cm|m)\b", ("2.36 × 1.57 in", "below 1.77 in high", "1.2 in up and 0.8 in right", "is 2 in long")),
+        for unit, other, words in (("in", r"\d (mm|cm|m)\b",
+                                    ("2.36 × 1.57 in", "below 1.77 in high", "1.18 in up and 0.79 in right", "is 2 in long")),
                                    ("mm", r"\d (in|yd)\b(?! hoop)", ("60 × 40 mm", "below 45 mm high", "30 mm up and 20 mm right", "is 5 cm long"))):
             page = text(color_sheet(result, unit))
             self.assertNotRegex(page, other)

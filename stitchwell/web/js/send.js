@@ -11,10 +11,10 @@ import {classes, h} from './dom.js';
 import {icon} from './icons.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
-import {app, fabricOf, stabilizerOf, toppingOf, unit} from './state.js';
+import {app, fabricOf, said, stabilizerOf, toppingOf, unit} from './state.js';
 import {isThread} from './threads.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
-import {duration, MM_PER_INCH, plural, sizeText} from './util.js';
+import {duration, plural, sizeText} from './util.js';
 
 // The button which was pressed before is gone
 const getFocus = (button) => button?.focus({preventScroll: true});
@@ -163,14 +163,12 @@ function SendDialog() {
   ];
 }
 
-// Where it lies in the hoop isn't in the file: the machine puts everything into the middle.  sheet.py says the same.
+// Where it lies in the hoop isn't in the file: the machine puts everything into the middle.  sheet.py and checks.py say the same numbers.
 function positionText() {
   const {offset} = app.editor.preview.stats;
   if (!offset) return 'There is no room to move it to the same place as here. Hoop your fabric so that the middle of the design is in the middle of the hoop.';
-  const shown = unit();
-  const distance = (mm) => (shown === 'mm' ? Math.abs(mm).toFixed(0) : (Math.abs(mm) / MM_PER_INCH).toFixed(1));
   const moves = [[offset[1], 'up', 'down'], [offset[0], 'left', 'right']].filter(([mm]) => mm)
-    .map(([mm, before, after]) => `${distance(mm)} ${shown} ${mm < 0 ? before : after}`);
+    .map(([mm, before, after]) => said(`${Math.abs(mm).toFixed(0)} mm ${mm < 0 ? before : after}`));
   return moves.length ? `Move it ${moves.join(' and ')} with the arrows on its screen.` : '';
 }
 

@@ -79,16 +79,18 @@ export async function loadProjects() {
   app.update();
 }
 
-export async function goHome() {
+// then: what is done as soon as the open project is closed.  That can be after a question, and it is not done if she stays.
+export async function goHome({then} = {}) {
   closePopover(false);
   closeDialog();
   const {editor} = app;
   if (editor && !await editor.flush()) {
     ask({
-      title: 'Your last changes are not saved yet', text: editor.saveProblem, cancel: 'Stay here', confirm: 'Try again', action: goHome,
+      title: 'Your last changes are not saved yet', text: editor.saveProblem, cancel: 'Stay here', confirm: 'Try again', action: () => goHome({then}),
       other: {label: 'Leave without them', action: () => {
         editor.close({giveUp: true});
         showStart();
+        return then?.();
       }},
     });
     return;
@@ -97,6 +99,7 @@ export async function goHome() {
   if (app.editor !== editor) return;
   editor?.close();
   showStart();
+  await then?.();
 }
 
 function showStart() {
@@ -157,23 +160,45 @@ export async function renameProject(entry, name) {
 
 // ---------------------------------------------------------------------------------------------------------- files
 
-// What was dropped while something else is still being opened
+// What came while other files are still being opened, or while there is a question about them: {files, at, open}
 let waiting = null;
+const mustWait = () => Boolean(app.opening || app.dialog?.isAboutFiles);
+
+function wait(files, at, open) {
+  waiting = {files: [...waiting?.files || [], ...files], at: waiting ? waiting.at : at, open};
+}
+
+function openWaiting() {
+  const next = waiting;
+  waiting = null;
+  next?.open(next.files, next.at);
+}
 
 function opened() {
   app.opening = null;
   app.update();
-  const next = waiting;
-  waiting = null;
-  if (next) openFiles(...next);
+  openWaiting();
+}
+
+function askAboutFiles({action, other, ...question}) {
+  let answer = null;
+  const first = (run) => () => { answer = run(); };
+  ask({
+    ...question, isAboutFiles: true, action: first(action), other: {label: other.label, action: first(other.action)},
+    // also after “Cancel”.  The answer comes right after it.
+    onClose: () => setTimeout(async () => {
+      await answer;
+      openWaiting();
+    }),
+  });
 }
 
 // at: where they have been dropped, in mm
 export async function openFiles(files, at = null) {
   files = [...files];
   if (!files.length) return;
-  if (app.opening) {
-    waiting = waiting ? [[...waiting[0], ...files]] : [files, at];
+  if (mustWait()) {
+    wait(files, at, openFiles);
     return;
   }
   const unfinished = app.setup ? 'Finish this picture first, then add the next one.' : app.dialog?.stays ? 'Finish the name first, then add the file.' : '';
@@ -216,11 +241,13 @@ export function useFiles(files, at = null) {
   rememberFiles(files);
   const designs = files.filter((file) => file.type === 'design');
   const pictures = files.filter((file) => file.type === 'picture');
-  if (designs.length) addDesigns(designs, at);
-  if (pictures.length) setUpPictures(pictures, at);
+  const then = () => pictures.length && setUpPictures(pictures, at);
+  if (designs.length) addDesigns(designs, {at, then, count: files.length});
+  else then();
 }
 
-function addDesigns(files, at) {
+// then: what comes after them.  count: together with that.  anyway: also if they hide what is there
+function addDesigns(files, {at = null, then, count, anyway = false}) {
   if (!app.editor) startProject();
   const {hoop} = app.editor.project;
   const items = files.map((file) => {
@@ -232,24 +259,34 @@ function addDesigns(files, at) {
   });
   if (items.length > 1) arrange(items, files, hoop);
   else if (at) [items[0].x, items[0].y] = at;
-  moveBeside(items, app.editor);
+  if (!moveBeside(items, app.editor) && !anyway) {
+    askAboutRoom(count, {add: () => addDesigns(files, {at, then, anyway: true}), start: () => addDesigns(files, {then})});
+    return;
+  }
   app.editor.addItems(items, items.length > 1 ? 'Add designs' : `Add “${items[0].name}”`);
-  if (app.screen !== 'hoop') showHoop();
+  // the project can be a new one
+  showHoop();
+  then();
 }
 
 // What can be seen in the hoop, without some items
 const others = (editor, ids = []) => editor.project.items.filter((item) => !item.hidden && !ids.includes(item.id));
 
-// To the next place where the hoop is empty, if there is enough room for them
+// Something which is much smaller than what is below it is probably meant to be there, like a flower in a wreath
+const SMALL_PART = 0.4;
+
+// To the next place where the hoop is empty.  false: there is none, and they would hide what is there
 function moveBeside(items, editor) {
   const there = others(editor);
   const around = editor.scene.around(items);
-  if (!there.some((other) => overlap(around, editor.scene.around([other])))) return;
-  const places = freeAreas(editor.project.hoop, editor.scene.around(there)).filter((room) => factorFor(around, room) === 1).map((room) => placeIn(room, around, around.center));
-  if (!places.length) return;
+  if (!there.some((other) => overlap(around, editor.scene.around([other])))) return true;
+  const below = editor.scene.around(there);
+  const places = freeAreas(editor.project.hoop, below).filter((room) => factorFor(around, room) === 1).map((room) => placeIn(room, around, around.center));
+  if (!places.length) return around.width * around.height < SMALL_PART * below.width * below.height;
   const away = (place) => Math.hypot(place.x - around.center[0], place.y - around.center[1]);
   const {x, y} = places.reduce((best, next) => (away(next) < away(best) ? next : best));
   for (const item of items) [item.x, item.y] = [round(item.x + x - around.center[0], 1), round(item.y + y - around.center[1], 1)];
+  return true;
 }
 
 // Side by side in rows, so that nothing is hidden below something else
@@ -342,14 +379,26 @@ function setUpPictures(files, at) {
     return;
   }
   const together = placesTogether(editor, sizes);
-  const thing = files.length === 1 ? 'it' : 'them';
-  ask({
-    title: `Stitch ${thing} together with ${there.length === 1 ? `“${itemName(there[0])}”` : 'what is in the hoop'}?`,
-    text: together ? 'There is not enough room left in this hoop. Everything fits if it gets smaller, or you start a new project.' :
-      `There is not enough room left in this hoop. If you add ${thing} anyway, one thing lies on top of the other until you move it.`,
-    confirm: together ? 'Make everything fit' : 'Add anyway', other: {label: 'New project', action: () => inNewProject(files)},
-    action: () => addPictures(files, together ? {places: together.slice(1), prepare: makeRoom(editor, together[0])} : {}),
+  askAboutRoom(files.length, {
+    canFit: Boolean(together), add: () => addPictures(files, together ? {places: together.slice(1), prepare: makeRoom(editor, together[0])} : {}),
+    start: () => addPictures(files, {isFirst: true}),
   });
+}
+
+// add: to what is in the hoop.  canFit: that makes everything smaller until it fits.  start: in a new project
+function askAboutRoom(count, {add, start, canFit = false}) {
+  const thing = count === 1 ? 'it' : 'them';
+  askAboutFiles({
+    title: `Stitch ${thing} together with ${whatIsThere()}?`,
+    text: canFit ? 'There is not enough room left in this hoop. Everything fits if it gets smaller, or you start a new project.' :
+      `There is not enough room left in this hoop. If you add ${thing} anyway, one thing lies on top of the other until you move it.`,
+    confirm: canFit ? 'Make everything fit' : 'Add anyway', other: {label: 'New project', action: () => inNewProject(start)}, action: add,
+  });
+}
+
+function whatIsThere() {
+  const there = others(app.editor);
+  return there.length === 1 ? `“${itemName(there[0])}”` : 'what is in the hoop';
 }
 
 // The free area where the smallest one gets largest.  at: where they were dropped, that side is taken if there is enough room
@@ -392,7 +441,7 @@ function makeRoom(editor, place) {
   };
 }
 
-async function inNewProject(files) {
+async function inNewProject(start) {
   const {editor} = app;
   if (!await editor.flush()) {
     toast(editor.saveProblem, {kind: 'problem'});
@@ -400,7 +449,33 @@ async function inNewProject(files) {
   }
   if (app.editor !== editor || app.setup) return;
   startProject();
-  addPictures(files, {isFirst: true});
+  start();
+}
+
+// Files from the Finder.  Whoever opens one there wants to see it, and not to change what is in the hoop.
+// isStart: the app was started with them
+export function openFromFinder(files, isStart = false) {
+  const {editor, dialog} = app;
+  const alone = () => goHome({then: () => openFiles(files)});
+  if (dialog?.fromFinder) {
+    // the same question about all of them
+    files = [...dialog.fromFinder, ...files];
+  } else if (mustWait()) {
+    wait(files, null, (all) => openFromFinder(all, isStart));
+    return;
+  }
+  if (!editor?.project.items.length || app.setup || dialog?.stays) {
+    openFiles(files);
+  } else if (isStart) {
+    alone();
+  } else {
+    closeDialog();
+    const [thing, name] = files.length === 1 ? ['it', `“${files[0].name}”`] : ['them', `${files.length} files`];
+    askAboutFiles({
+      fromFinder: files, title: `Open ${name} in a new project?`, text: `Or add ${thing} to “${editor.project.name}”, which is open now.`,
+      confirm: 'New project', action: alone, other: {label: `Add ${thing} here`, action: () => openFiles(files)},
+    });
+  }
 }
 
 // New pictures are in the project and saved before their settings are chosen, so none is lost when the app is closed.

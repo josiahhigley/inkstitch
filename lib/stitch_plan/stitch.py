@@ -225,3 +225,7 @@ class Stitch(Point):
         state['tags'].sort()
 
         return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Also for copies, and for stitches from the stitch plan cache.
+        self.__dict__.update(state, tags=set(state['tags']))

@@ -32,8 +32,9 @@ const {app} = await load('state');
 const {Editor, Session, newItem, newProject} = await load('session');
 const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
+const {openDetails} = await load('details');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, loadProjects, openFiles} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -138,7 +139,7 @@ beforeEach(() => {
   };
   Object.assign(app, {
     info: {fabrics: FABRICS, threads: THREADS, hoops: [], platform: 'darwin', min_size: 1, max_size: 400}, settings: {unit: 'in'}, editor: null, setup: null, opening: null, projects: [], deleted: [], fonts: [FONT], toasts: [],
-    player: {active: false}, screen: 'start', stage: {draw: nothing, attach: nothing, setTool: nothing, root: element(), resizeLimits: () => ({low: 0, high: Infinity})}, update: nothing,
+    player: {active: false}, screen: 'start', stage: {draw: nothing, attach(session) { this.session = session; }, setTool: nothing, root: element(), resizeLimits: () => ({low: 0, high: Infinity})}, update: nothing,
   });
 });
 
@@ -396,7 +397,7 @@ test('the send dialog tells how to get to the same place in the hoop', async () 
     closeDialog();
     return [before, after];
   };
-  for (const [offset, unit, words] of [[[-10, -30.4], 'in', '1.2 in up and 0.4 in left'], [[-10, -30.4], 'mm', '30 mm up and 10 mm left'], [[0, 40], 'in', '1.6 in down'], [[12.5, 0], 'mm', '13 mm right']]) {
+  for (const [offset, unit, words] of [[[-10, -30.4], 'in', '1.18 in up and 0.39 in left'], [[-10, -30.4], 'mm', '30 mm up and 10 mm left'], [[0, 40], 'in', '1.57 in down'], [[12.5, 0], 'mm', '13 mm right']]) {
     const [before, after] = await said(offset, unit);
     assert.match(before, new RegExp(`On the machine it starts in the middle Move it ${words} with the arrows on its screen. Center it$`));
     assert.doesNotMatch(before, /30 mm above/);
@@ -879,6 +880,97 @@ test('without enough room a new project is one click away', async () => {
   assert.deepEqual([editor.project.items.length, app.editor.project.items.map(({name}) => name)], [1, ['dog']]);
 });
 
+test('a design is not put on top of everything without a question', async () => {
+  const design = (size) => ({id: 'rose.pes', name: 'rose', type: 'design', width: size, height: size, note: ''});
+  const open100 = (size) => {
+    const editor = openWithPicture(100);
+    answers['POST /api/files'] = () => ({files: [design(size), ...(size === 90 ? [picture()] : [])], errors: []});
+    return editor;
+  };
+  // a flower in a wreath
+  const wreath = open100(40);
+  await openFiles([{name: 'rose'}]);
+  assert.equal(app.dialog, null);
+  assert.equal(wreath.project.items.length, 2);
+
+  let editor = open100(80);
+  await openFiles([{name: 'rose'}]);
+  assert.match(textOf(dialog()), /together with “cat”\? .* lies on top/);
+  assert.equal(editor.project.items.length, 1);
+  click(dialog(), 'Add anyway');
+  assert.equal(editor.project.items.length, 2);
+
+  // the hoop shows the new project, or she would move the old one
+  editor = open100(80);
+  app.stage.session = editor;
+  await openFiles([{name: 'rose'}]);
+  click(dialog(), 'New project');
+  await until(() => app.editor !== editor && app.editor.project.items.length);
+  assert.equal(app.stage.session, app.editor);
+
+  // the picture which came with it is not forgotten
+  editor = open100(90);
+  await openFiles([{name: 'rose'}, {name: 'dog'}]);
+  assert.match(textOf(dialog()), /Stitch them together with “cat”/);
+  click(dialog(), 'New project');
+  await until(() => app.editor !== editor && (app.setup || app.dialog));
+  assert.deepEqual([editor.project.items.length, app.editor.project.items[0].name], [1, 'rose']);
+});
+
+test('no file is forgotten while there is a question about another one', async () => {
+  answers['POST /api/files'] = (_body) => ({files: [{id: 'rose.pes', name: 'rose', type: 'design', width: 80, height: 80, note: ''}], errors: []});
+  const uploads = () => requests.filter(({path}) => path === '/api/files').length;
+  let editor = openWithPicture(100);
+  openFromFinder([{name: 'rose.pes'}]);
+  openFromFinder([{name: 'leaf.pes'}]);
+  assert.match(textOf(dialog()), /Open 2 files in a new project\?/);
+  click(dialog(), 'Cancel');
+  await wait();
+  assert.equal(uploads(), 0);
+
+  await openFiles([{name: 'rose.pes'}]);
+  assert.match(textOf(dialog()), /Stitch it together/);
+  await openFiles([{name: 'leaf.pes'}]);
+  assert.equal(uploads(), 1);
+  click(dialog(), 'Cancel');
+  // now it is asked about the other one
+  await until(() => uploads() === 2 && app.dialog);
+  click(dialog(), 'Cancel');
+
+  // the old project can't be saved, and she leaves it without the last change
+  editor = openWithPicture(30);
+  editor.flush = async () => false;
+  openFromFinder([{name: 'rose.pes'}]);
+  click(dialog(), 'New project');
+  await until(() => app.dialog && /not saved yet/.test(textOf(dialog())));
+  click(dialog(), 'Leave without them');
+  await until(() => app.editor && app.editor !== editor && app.editor.project.items.length);
+  assert.equal(app.editor.project.items[0].name, 'rose');
+});
+
+test('a file from the Finder does not change what is in the hoop', async () => {
+  answers['POST /api/files'] = () => ({files: [{id: 'rose.pes', name: 'rose', type: 'design', width: 20, height: 20, note: ''}], errors: []});
+  const names = () => app.editor?.project.items.map(({name}) => name);
+  let editor = openWithPicture(30);
+  openFromFinder([{name: 'rose.pes'}]);
+  assert.match(textOf(dialog()), /Open “rose\.pes” in a new project\?/);
+  click(dialog(), 'New project');
+  await until(() => app.editor && app.editor !== editor);
+  assert.deepEqual([editor.project.items.length, names()], [1, ['rose']]);
+
+  editor = openWithPicture(30);
+  openFromFinder([{name: 'rose.pes'}]);
+  click(dialog(), 'Add it here');
+  await until(() => names().length === 2);
+  assert.equal(app.editor, editor);
+
+  // the app was started with it, and shows the last project
+  editor = openWithPicture(30);
+  openFromFinder([{name: 'rose.pes'}], true);
+  await until(() => app.editor && app.editor !== editor);
+  assert.deepEqual([app.dialog, names()], [null, ['rose']]);
+});
+
 test('what lies on top of something else can be moved to a free place', () => {
   const editor = openWithPicture(60);
   const [first] = editor.project.items;
@@ -1089,6 +1181,15 @@ test('a folder is opened like a zip file', async () => {
   const transfer = (...entries) => ({files: entries.map(({name}) => ({name})), items: entries.map((entry) => ({kind: 'file', webkitGetAsEntry: () => entry}))});
   assert.deepEqual((await drops.dropped(transfer(roses, file('dog.jpg')))).map(({name}) => name), ['dog.jpg', 'rose.pes', 'leaf.pes']);
   assert.deepEqual((await drops.dropped(transfer(file('dog.jpg')))).map(({name}) => name), ['dog.jpg']);
+
+  const saysSo = async (...entries) => {
+    app.toasts = [];
+    await drops.dropped(transfer(folder('Roses', ...entries)));
+    return app.toasts.some(({text}) => /The pictures in “Roses” are not opened/.test(text));
+  };
+  assert.ok(await saysSo(file('rose.pes'), file('dog.jpg')));
+  assert.ok(!await saysSo(file('rose_4x4.pes'), file('rose_5x7.pes'), file('rose.jpg')), 'it only shows the design');
+  assert.ok(!await saysSo(file('roses.zip'), file('preview.jpg')));
 });
 
 test('what can not be read is not sent', async () => {
@@ -1155,6 +1256,15 @@ test('a thread is called what it looks like, not what the machine calls it', () 
   assert.match(rows[1], /Dark Gray 100 stitches/);
   assert.match(rows[2], /Dark Gray The lighter one of two/);
   assert.match(rows[3], /Dark brown “Dark Gray” on the machine, the darker one of two/);
+
+  // everywhere
+  openDetails(element());
+  assert.match(textOf(app.popover.content()), /Thread Brown 1 min/);
+  assert.ok(!textOf(app.popover.content()).includes('Amber Red'));
+  const player = app.player = new Player({...app.stage, coverBottom: nothing}, nothing);
+  player.open(app.editor);
+  player.pause();
+  assert.match(textOf(PlayerBar()), /^Brown Thread 1 of 4/);
 });
 
 test('the steps at the machine have the same words', async () => {

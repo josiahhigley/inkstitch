@@ -385,7 +385,8 @@ ERROR_SCRIPT = """<script>
 </script>"""
 
 # Commands and files come to the page as events of the window: "stitchwell-command" with the name as detail and
-# "stitchwell-files" with a list of files.  If nobody calls preventDefault(), the page gets the key or a drop instead.
+# "stitchwell-files" with the files and whether the app was started with them.  If nobody calls preventDefault(), the page gets the key
+# or a drop instead.
 PAGE_SCRIPT = """
 (() => {
   if (window.stitchwellApp) return;
@@ -415,9 +416,10 @@ PAGE_SCRIPT = """
       if (!event('stitchwell-command', name)) press(key, shift, meta);
       return false;
     },
-    async open(list) {
+    // isStart: the app was started with these files
+    async open(list, isStart) {
       const files = await Promise.all(list.map(async ([url, name]) => new File([await (await fetch(url)).blob()], name)));
-      if (event('stitchwell-files', files)) return;
+      if (event('stitchwell-files', {files, isStart})) return;
       const dataTransfer = new DataTransfer();
       for (const file of files) dataTransfer.items.add(file);
       const clientX = innerWidth / 2, clientY = innerHeight / 2;
@@ -521,7 +523,7 @@ class App:
                 f"app.</p><small>For the person who helps you: {log_folder() / 'stitchwell.log'}</small>")
             self.window.load_html(WELCOME % f"<h1>Stitchwell can’t start</h1>{advice}")
             return
-        self._send_files()
+        self._send_files(is_start=True)
 
     def _page_is_loaded(self) -> None:
         """Also after the page was loaded again"""
@@ -544,14 +546,14 @@ class App:
             Thread(target=self._send_files).start()
         self.show()
 
-    def _send_files(self) -> None:
+    def _send_files(self, is_start: bool = False) -> None:
         with self._waiting_lock:
             paths = [path for path in self._waiting if os.path.isfile(path)]
             self._waiting = []
         if paths and self.server:
             logger.info("Opening %s files", len(paths))
             files = [[self.server.url_of(path), os.path.basename(path)] for path in paths]
-            self._run_script(f"window.stitchwellApp.open({json.dumps(files)}); true")
+            self._run_script(f"window.stitchwellApp.open({json.dumps(files)}, {json.dumps(is_start)}); true")
 
     def page_has_crashed(self) -> None:
         """Call this before the page is loaded again.  It opens the last project, but not forever if that is the reason."""

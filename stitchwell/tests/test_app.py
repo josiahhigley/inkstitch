@@ -221,6 +221,31 @@ def test_start(make_app: Callable[[Optional[str]], App], caplog: pytest.LogCaptu
     assert "Ready after" in caplog.text
 
 
+def test_the_page_knows_whether_the_app_was_started_with_a_file(make_app: Callable[[Optional[str]], App], tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Then it is a new project, and otherwise the page asks."""
+    scripts: List[str] = []
+
+    def run(_app: App, script: str) -> str:
+        scripts.append(script)
+        return "start"
+
+    monkeypatch.setattr(App, "_run_script", run)
+    started = make_app("start")
+    for name in ("rose.pes", "leaf.pes"):
+        (tmp_path / name).write_bytes(b"design")
+        started.open_files([str(tmp_path / name)])
+        if name == "rose.pes":
+            started._begin()
+
+    def opened() -> List[str]:
+        return [script for script in scripts if "stitchwellApp.open" in script]
+
+    wait_until(lambda: len(opened()) == 2)
+    assert "rose.pes" in opened()[0] and opened()[0].endswith("true); true")
+    assert "leaf.pes" in opened()[1] and opened()[1].endswith("false); true")
+
+
 @pytest.mark.parametrize("screen", [None, "loading", "broken"])
 def test_a_page_which_does_not_start(make_app: Callable[[Optional[str]], App], caplog: pytest.LogCaptureFixture, screen: Optional[str]) -> None:
     caplog.set_level(logging.INFO)
@@ -344,7 +369,7 @@ def test_a_change_which_does_not_arrive_is_not_saved(make_app: Callable[[Optiona
 def test_the_page_has_what_the_window_asks_for() -> None:
     """PAGE_SCRIPT uses them"""
     scripts = Path(app.__file__).parent / "web/js"
-    assert "export async function goHome()" in (scripts / "flow.js").read_text()
+    assert "export async function goHome(" in (scripts / "flow.js").read_text()
     session = (scripts / "session.js").read_text()
     assert "this.saving ??= " in session and "this.saved = 'saved'" in session
 

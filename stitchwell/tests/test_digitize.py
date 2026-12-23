@@ -13,7 +13,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 from stitchwell.artwork import Artwork, ArtShape
 from stitchwell.digitize import digitize
-from stitchwell.digitize import background
+from stitchwell.digitize import background, drawing
 from stitchwell.digitize import picture as picture_module
 from stitchwell.digitize import remarks
 from stitchwell.digitize.color import difference, to_lab
@@ -711,6 +711,36 @@ class DrawingTest(DigitizeTest):
         self.assertEqual(crossed.geom_type, "LineString")
         self.assertLess(crossed.length, 2.2)
         self.assertFalse(covers(artwork.shapes, 0, 0) or covers(artwork.shapes, -25, 20))
+
+    def test_one_pen_is_one_thread(self) -> None:
+        """A child presses hard here and lightly there, but nobody changes the thread for that.  Another pen is another thread."""
+        noise = np.random.default_rng(3).normal(0, 2.5, (900, 900, 1))
+        image = Image.new("RGB", (900, 900), "#e8e6e0")
+        draw = ImageDraw.Draw(image)
+        # where there is less ink it is paler and a bit more gray
+        for part, color in enumerate(("#c1334f", "#bb7080") * 4):
+            draw.arc((150, 150, 750, 750), 45 * part, 45 * part + 45, fill=color, width=9)
+        for second, count in ((None, 1), ("#2a4aa0", 2)):
+            if second:
+                draw.line((350, 450, 550, 450), fill=second, width=12)
+            path = str(self.folder / "pen.jpg")
+            pixels = np.array(image, dtype=float) * np.linspace(1.0, 0.72, 900)[:, None, None] + noise
+            Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path, quality=92)
+            found, labels = drawing.find_colors(read_picture(path, 90, None), 6)
+            self.assertEqual((len(found), len(np.unique(labels[labels >= 0]))), (count, count), second)
+
+    def test_two_pens_are_two_threads(self) -> None:
+        """Orange and red have nearly the same hue as an angle, but nobody wants a red sun."""
+        for one, two in (("#ff7538", "#ee204d"), ("#1f3f9a", "#7a4ba8")):
+            image = Image.new("RGB", (900, 900), "#f0ece2")
+            draw = ImageDraw.Draw(image)
+            draw.ellipse((120, 120, 380, 380), outline=one, width=16)
+            draw.ellipse((500, 480, 800, 780), outline=two, width=16)
+            draw.line((250, 500, 250, 800), fill="#26262a", width=14)
+            path = str(self.folder / "pens.jpg")
+            pixels = np.array(image, dtype=float) * np.linspace(1.0, 0.75, 900)[:, None, None]
+            Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path, quality=92)
+            self.assertEqual(len(drawing.find_colors(read_picture(path, 90, None), 6)[0]), 3, one)
 
     def test_line_at_the_edge(self) -> None:
         """The arm of a child's drawing often ends where the paper ends.  A dark table doesn't belong to it."""

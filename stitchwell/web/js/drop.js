@@ -6,6 +6,7 @@
 // Files and folders which are dropped.  Designs are often sold as a zip file, and the Mac makes a folder of it.
 
 import {app} from './state.js';
+import {toast} from './ui.js';
 
 // More than this is somebody's collection
 const MOST = 20;
@@ -24,6 +25,7 @@ export async function isReadable(file) {
 }
 
 const extensionOf = ({name}) => name.split('.').pop().toLowerCase();
+const titleOf = (file) => file.name.slice(0, -extensionOf(file).length - 1).toLowerCase();
 
 // Like zip files, see uploads.py: every design once, and pictures only if there are no designs, because they show how it will look
 export function choose(files, folder) {
@@ -32,7 +34,7 @@ export function choose(files, folder) {
   const order = (file) => (extensionOf(file) === 'pes' ? -1 : designs.indexOf(extensionOf(file)));
   const best = new Map();
   for (const file of visible.filter((entry) => designs.includes(extensionOf(entry)))) {
-    const title = file.name.slice(0, -extensionOf(file).length - 1).toLowerCase();
+    const title = titleOf(file);
     if (!best.has(title) || order(file) < order(best.get(title))) best.set(title, file);
   }
   const zips = visible.filter((file) => extensionOf(file) === 'zip');
@@ -40,6 +42,14 @@ export function choose(files, folder) {
   if (!found.length) throw new Error(`There are no pictures or designs in the folder “${folder}”.`);
   if (found.length > MOST) throw new Error(`There are ${found.length} ${best.size ? 'designs' : 'pictures'} in the folder “${folder}”. Open it and drop only the ones you need.`);
   return found;
+}
+
+// Pictures which don't just show how one of the designs will look: rose.jpg for rose_4x4.pes and rose_5x7.pes
+function hasOtherPictures(files, chosen) {
+  if (chosen.some((file) => extensionOf(file) === 'zip')) return false;
+  const titles = chosen.map(titleOf);
+  const shows = (title) => titles.some((other) => other.startsWith(title) || title.startsWith(other));
+  return files.some((file) => !file.name.startsWith('.') && !chosen.includes(file) && app.info.picture_extensions.includes(extensionOf(file)) && !shows(titleOf(file)));
 }
 
 async function filesIn(folder) {
@@ -64,6 +74,11 @@ export async function dropped(transfer) {
   const folders = entries.filter((entry) => entry?.isDirectory);
   if (!folders.length || entries.length !== files.length) return files;
   const found = files.filter((_, index) => !entries[index]?.isDirectory);
-  for (const folder of folders) found.push(...choose(await filesIn(folder), folder.name));
+  for (const folder of folders) {
+    const inside = await filesIn(folder);
+    const chosen = choose(inside, folder.name);
+    found.push(...chosen);
+    if (hasOtherPictures(inside, chosen)) toast(`The pictures in “${folder.name}” are not opened together with its designs. If you want to stitch one, drop it by itself.`, {seconds: 10});
+  }
   return found;
 }

@@ -12,6 +12,8 @@ import {capital, colorDistance} from './util.js';
 // The steps of an applique from Brother's software have names of their own, even if something else has the same color,
 // and nobody can look for a thread with such a name
 export const isThread = (name) => app.info.threads.some((thread) => thread.name === name);
+// The machine has no name for every color: skin can be “Amber Red” for it, but nobody should look for a red thread
+export const threadName = (block) => capital(block.looks || '') || block.machine_name;
 const sameThread = (block, other) => block.color === other.color && block.machine_name === other.machine_name;
 
 export function threadSteps(session) {
@@ -32,7 +34,7 @@ export function threadSteps(session) {
     return {
       index, block, uses, color, hint: block.hint, sameAs: first < index ? first : undefined,
       name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
-      // the machine has no name for every color: skin can be “Amber Red” for it, but nobody should look for a red thread
+      // looks: what it is called instead, see threadName
       shade: color === block.color ? block.shade || '' : '',
       looks: color === block.color ? capital(block.looks || '') : '',
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,

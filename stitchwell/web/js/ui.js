@@ -261,13 +261,13 @@ export function DialogHost() {
 }
 
 // other: a third way out, {label, action}
-export function ask({title, text, confirm, cancel = 'Cancel', other = null, danger = false, action}) {
+export function ask({title, text, confirm, cancel = 'Cancel', other = null, danger = false, action, ...dialog}) {
   const close = (then) => () => {
     closeDialog();
     then();
   };
   openDialog({
-    label: title, class: 'question', content: () => [
+    ...dialog, label: title, class: 'question', content: () => [
       h('h2', null, title), text && h('p', null, text),
       h('div', {class: 'dialog-buttons'}, other && [Button({label: other.label, onClick: close(other.action)}), h('span', {class: 'spacer'})],
         Button({label: cancel, onClick: closeDialog}), Button({label: confirm, kind: danger ? 'danger' : 'primary', 'data-first': true, onClick: close(action)})),

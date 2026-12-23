@@ -49,7 +49,7 @@ function Details() {
       stats.changing_minutes > 0 && row('Longest time between changes', duration(stats.longest_minutes))),
     h('h3', null, 'Thread'),
     h('ol', null, steps.map((step) => h('li', {key: step.index}, Swatch({color: step.color, size: 18}),
-      h('span', null, step.name), h('span', null, duration(step.minutes)), h('b', null, threadLength(step.length))))),
+      h('span', null, step.looks || step.name), h('span', null, duration(step.minutes)), h('b', null, threadLength(step.length))))),
     h('dl', null,
       row('All threads', threadLength(stats.thread_length)),
       row('Bobbin', threadLength(stats.bobbin_length), bobbinText(stats.bobbins)),

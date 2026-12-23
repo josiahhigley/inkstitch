@@ -6,7 +6,7 @@
 import {api} from './api.js';
 import {h, render} from './dom.js';
 import {dropped} from './drop.js';
-import {goHome, loadProjects, openFiles, openProject, showHoop} from './flow.js';
+import {goHome, loadProjects, openFiles, openFromFinder, openProject, showHoop} from './flow.js';
 import {copyItems, editItem, HoopScreen, itemMenu, pasteItems, resizeHint, selectAll} from './hoop.js';
 import {loadFonts, onLetteringDone, openLettering} from './lettering.js';
 import {Player} from './player.js';
@@ -116,7 +116,7 @@ window.addEventListener('stitchwell-command', (event) => {
 });
 window.addEventListener('stitchwell-files', (event) => {
   event.preventDefault();
-  openFiles(event.detail);
+  openFromFinder(event.detail.files, event.detail.isStart);
 });
 
 // ----------------------------------------------------------------------------------------------------------- keyboard
@@ -173,7 +173,11 @@ window.addEventListener('keydown', (event) => {
   if (text || event.metaKey || event.ctrlKey) return;
   if (key === ' ') {
     const onControl = event.target.closest?.('button, input, a') && event.target !== document.body;
-    if (onControl) return;
+    // Buttons need the key, too: after a dialog one of them has the focus.  Dragging takes it away, then it isn't pressed.
+    if (onControl) {
+      if (!app.player.active) app.stage.setSpace(true);
+      return;
+    }
     event.preventDefault();
     if (app.player.active) {
       if (!event.repeat) app.player.playing ? app.player.pause() : app.player.play();

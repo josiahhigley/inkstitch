@@ -10,6 +10,7 @@ import {icon} from './icons.js';
 import {itemName} from './session.js';
 import {app} from './state.js';
 import {SPEEDS} from './player.js';
+import {threadName} from './threads.js';
 import {Button, IconButton, openMenu, SewingLine, Swatch} from './ui.js';
 import {isMac, number, plural} from './util.js';
 
@@ -70,7 +71,7 @@ export function PlayerBar() {
   const now = blocks[block];
   const share = (value) => `${value / Math.max(1, total) * 100}%`;
   return h('div', {class: 'float player', role: 'group', 'aria-label': 'Watch it stitch'},
-    h('div', {class: 'player-head'}, Swatch({color: now.color, size: 18}), h('b', null, position >= total ? 'Finished' : now.machine_name),
+    h('div', {class: 'player-head'}, Swatch({color: now.color, size: 18}), h('b', null, position >= total ? 'Finished' : threadName(now)),
       h('span', null, position >= total ? plural(blocks.length, 'thread') : `Thread ${block + 1} of ${blocks.length}`), h('span', {class: 'spacer'}),
       h('span', {class: 'player-count'}, `Stitch ${number(player.stitch)} of ${number(stats.stitches)}`),
       IconButton({label: 'Stop watching', icon: 'close', size: 16, onClick: () => player.close()})),
@@ -79,7 +80,7 @@ export function PlayerBar() {
         key: index, style: {'--thread': entry.color, left: share(blockStarts[index]), width: share(blockStarts[index + 1] - blockStarts[index])},
       })), h('b', {style: {left: share(position)}})),
       h('input', {
-        type: 'range', min: 0, max: total, step: 1, value: Math.round(position), 'aria-label': 'Position', 'aria-valuetext': `Stitch ${number(player.stitch)}, ${now.machine_name}`,
+        type: 'range', min: 0, max: total, step: 1, value: Math.round(position), 'aria-label': 'Position', 'aria-valuetext': `Stitch ${number(player.stitch)}, ${threadName(now)}`,
         onInput: (event) => { player.pause(); player.seek(Number(event.target.value)); },
       })),
     h('div', {class: 'player-buttons'},

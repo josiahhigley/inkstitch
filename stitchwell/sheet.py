@@ -18,7 +18,7 @@ from .library import picture_of
 from .machine import file_name
 from .service import Result, blocks_to_json
 from .thread_words import thread_words
-from .units import MM_PER_INCH, duration, in_unit
+from .units import duration, in_unit
 
 METERS_PER_YARD = 0.9144
 # There is room for the threads next to a picture which isn't wider than this
@@ -159,7 +159,7 @@ def _position(offset: Optional[List[float]], unit: str) -> str:
     if offset is None:
         return ("It starts in the middle, and there is no room to move it. "
                 "Hoop the fabric so that the middle of the design is in the middle of the hoop.")
-    moves = [f"{whole_mm(value) if unit == 'mm' else f'{abs(value) / MM_PER_INCH:.1f}'} {unit} {words[value > 0]}"
+    moves = [in_unit(f"{whole_mm(value)} mm {words[value > 0]}", unit)
              for value, words in ((offset[1], ("up", "down")), (offset[0], ("left", "right"))) if value]
     return f"It starts in the middle. Move it {' and '.join(moves)} with the arrows on the screen of the machine." if moves else ""
 
