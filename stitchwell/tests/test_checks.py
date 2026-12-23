@@ -656,6 +656,10 @@ class ChecksTest(FolderTest):
         check = self.check("over-edge", tag, replace(motif, file="large.pes"), large, fabric="film")
         self.assertIsNone(check["fix"])
         self.assertIn("There is no free place for it beside “Motif”", check["detail"])
+        # these letters are so large that they lie on the motif too.  They could get smaller, but the motif can't.
+        check = self.check("over-edge", tag, motif, name("elr", "sacramarif", 60, 0, 0), fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no free place for it beside “Motif”", check["detail"])
 
     def test_a_name_stays_on_a_large_initial(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))

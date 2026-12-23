@@ -160,8 +160,8 @@ class TagRoom:
         return spot if is_at_home and self._is_still_in(spot, self._frames(item)) else None
 
     def fits_alone(self, item: Item) -> bool:
-        """Whether something would have room on the fabric if nothing else was there"""
-        return self._as_on_copies(item, "alone", (), lambda: self._spot(self.group(item), self._fabric_below(item), False)) is not None
+        """Whether something would have room on the fabric if nothing else was there, also nothing which goes along"""
+        return self._as_on_copies(item, "alone", (), lambda: self._spot([item], self._fabric_below(item), False)) is not None
 
     def _as_on_copies(self, item: Item, about: Hashable, taken: Sequence[BaseGeometry], find: Callable[[], Optional[Spot]]) -> Optional[Spot]:
         """Most tags in a hoop are copies with the same things at the same places, so it is enough to look for the place on one of them."""
@@ -182,9 +182,9 @@ class TagRoom:
         return Spot([twins[one.id] for one in spot.items], spot.factor, spot.place + move, translate(spot.shape, *move * PIXELS_PER_MM))
 
     def neighbors(self, item: Item) -> List[Item]:
-        """What else needs room on the fabric below an item"""
+        """What else needs room on the fabric below an item.  What goes along can be in the way too: a purchased motif can't get much smaller."""
         fabric, group = self._fabric_below(item), self.group(item)
-        return [other for other in self._others(group) if self._needed_by(other, item).intersects(fabric)]
+        return [*group[1:], *(other for other in self._others(group) if self._needed_by(other, item).intersects(fabric))]
 
     def is_on_fabric(self, item: Item) -> bool:
         """Not for what lies between the two tags of a file"""
