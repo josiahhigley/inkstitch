@@ -223,6 +223,18 @@ class ChecksTest(FolderTest):
         text.y = -60
         self.assertIsNone(self.check("small-text", text, self.design(60, 100, item={"y": 40}), fabric="towel")["fix"])
 
+    def test_copies_are_checked_once(self) -> None:
+        names = [Item(type="text", y=y, settings={"text": "Leo", "font": "chopin", "height": 20}) for y in (-60, 0, 60)]
+        self.assertEqual(self.ids(*names, fabric="towel").count("small-text"), 1)
+        check = self.check("small-text", *names, fabric="towel")
+        self.assertEqual(check["item"], names[0].id)
+        self.assertEqual([change["item"] for change in check["fix"]["changes"]], [item.id for item in names])
+        self.assertNotIn("small-text", self.fixed("small-text", *names, fabric="towel"))
+        # something else is wrong with this one
+        names[1].settings.update(text="Emma", height=18)
+        names[0].settings["height"] = names[2].settings["height"] = 19
+        self.assertEqual(self.ids(*names, fabric="towel").count("small-text"), 2)
+
     def test_position(self) -> None:
         check = self.check("off-center", self.design(30, 20, item={"x": -20, "y": -75}))
         self.assertEqual((check["level"], check["fix"]["label"]), ("warning", "Center it"))

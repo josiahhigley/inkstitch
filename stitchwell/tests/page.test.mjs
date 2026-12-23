@@ -43,7 +43,7 @@ const {api} = await load('api');
 const {StartScreen} = await load('start');
 const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
-const {closeDialog, isSecondClick, openDialog} = await load('ui');
+const {closeDialog, closePopover, isSecondClick, openDialog} = await load('ui');
 const {inUnits} = await load('util');
 const {copyItems, HoopScreen, itemMenu, pasteItems, selectAll} = await load('hoop');
 const drops = await load('drop');
@@ -629,6 +629,186 @@ test('the copy of a small applique stays on the tag', () => {
   editor.select([motif.id]);
   duplicate();
   assert.deepEqual(places(), [['Tag', 0, 0], ['Scissors', 0, 0], ['Scissors', 6, 6]]);
+});
+
+// The popover for several of the same, and what can be chosen there
+const several = () => app.popover.content();
+const numbers = () => all(several(), ({props}) => props.class === 'several-choices').flatMap(({children}) => children.flat().map(textOf));
+
+test('one tag with its motif becomes as many as fit, in the middle of the hoop', () => {
+  const {editor, tag, places} = openTagOf(80, 56);
+  const before = structuredClone(editor.project);
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /^How many “Tag” in this hoop\?/);
+  assert.deepEqual(numbers(), ['2', '3', '4 fills the hoop']);
+  assert.doesNotMatch(textOf(several()), /Everything else/);
+  click(several(), '2');
+  assert.equal(app.popover, null);
+  // two fit as they are
+  assert.deepEqual(places(), [['Tag', 0, -30], ['Scissors', 0, -30], ['Tag', 0, 30], ['Scissors', 0, 30]]);
+  assert.ok(editor.project.items.every(({rotation}) => rotation === 0));
+  assert.equal(new Set(editor.project.items.map(({id}) => id)).size, 4);
+  assert.deepEqual([...editor.selection], []);
+  editor.undo();
+  assert.deepEqual(editor.project, before);
+  assert.deepEqual([...editor.selection], [tag.id]);
+
+  // four only fit on their sides
+  click(Panel(), 'Make several');
+  click(several(), '4 fills the hoop');
+  assert.deepEqual(places().filter(([name]) => name === 'Tag'), [['Tag', -30, -42], ['Tag', 30, -42], ['Tag', -30, 42], ['Tag', 30, 42]]);
+  assert.ok(editor.project.items.every(({rotation}) => rotation === 90));
+  assertTagsApart(places(), 4, 56, 80);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /There are 4 already, and the hoop is full\.$/);
+  assert.deepEqual(numbers(), []);
+  assert.deepEqual(editor.past.length, 1);
+});
+
+test('whoever selects the name on a tag gets several tags', () => {
+  const {editor, tag, motif} = openTagOf(80, 56);
+  editor.select([motif.id]);
+  itemMenu(editor.selected).find(({label}) => label === 'Make several…').action();
+  assert.match(textOf(several()), /^How many “Tag”/);
+  // the same if nothing is selected
+  closePopover();
+  editor.select([]);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /^How many “Tag”/);
+  // what is hidden comes along, but nothing which is hidden can be made several times
+  closePopover();
+  editor.hide([motif], true);
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  click(several(), '2');
+  assert.deepEqual(editor.project.items.map(({name, hidden}) => [name, Boolean(hidden)]), [['Tag', false], ['Scissors', true], ['Tag', false], ['Scissors', true]]);
+  assert.ok(itemMenu([editor.project.items[1]]).find(({label}) => label === 'Make several…').disabled);
+});
+
+test('tags which are different already stay different', () => {
+  const {editor, tag, motif, places} = openTagOf(80, 56);
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  click(several(), '2');
+  editor.edit('Other motif', [editor.project.items[3]], (item) => { item.name = 'Bird'; });
+  // the first one is made again
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  assert.deepEqual(numbers(), ['3', '4 fills the hoop']);
+  click(several(), '4 fills the hoop');
+  assert.deepEqual(editor.project.items.map(({name}) => name), ['Tag', 'Scissors', 'Tag', 'Bird', 'Tag', 'Scissors', 'Tag', 'Scissors']);
+  assert.deepEqual(editor.project.items.slice(0, 2).map(({id}) => id), [tag.id, motif.id]);
+  assertTagsApart(places(), 4, 56, 80);
+  editor.undo();
+  // with both of them selected there are two of each
+  editor.select(editor.project.items.map(({id}) => id));
+  click(Panel(), 'Make several');
+  click(several(), '4 fills the hoop');
+  assert.deepEqual(editor.project.items.map(({name}) => name), ['Tag', 'Scissors', 'Tag', 'Bird', 'Tag', 'Scissors', 'Tag', 'Bird']);
+});
+
+test('motifs belong to their tags in every order of the list', () => {
+  const {editor, places} = openTagOf(80, 56);
+  editor.select([editor.project.items[0].id]);
+  click(Panel(), 'Make several');
+  click(several(), '2');
+  editor.change('Order', (project) => { project.items = [0, 2, 1, 3].map((index) => project.items[index]); });
+  editor.select([editor.project.items[1].id]);
+  click(Panel(), 'Make several');
+  click(several(), '4 fills the hoop');
+  assertTagsApart(places(), 4, 56, 80);
+});
+
+test('other things in the hoop stay where they are', () => {
+  const {editor, tag, motif, places} = openTagOf(60, 40);
+  const flower = {...newItem('design', {file: 'flower.pes', name: 'Flower'}), x: 0, y: 70};
+  editor.preview.items[flower.id] = info(flower, 30, 30);
+  editor.change('Add', (project) => { project.items.push(flower); project.items[0].y = project.items[1].y = -60; });
+  editor.preview.items[motif.id].width = 12;
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /Everything else stays where it is\.$/);
+  const most = numbers().at(-1);
+  click(several(), most);
+  const now = places();
+  assert.deepEqual([now[0], now[1], now[2]], [['Tag', 0, -60], ['Scissors', 0, -60], ['Flower', 0, 70]]);
+  const tags = now.filter(([name]) => name === 'Tag');
+  assert.equal(tags.length, parseInt(most, 10));
+  assert.ok(tags.length > 1 && tags.every(([, x, y]) => Math.abs(x) >= 45 || 70 - y >= 35), JSON.stringify(now));
+  assertTagsApart(now.filter(([name]) => name !== 'Flower'), tags.length, 60, 40);
+  editor.select([tag.id]);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /There are \d already, and there is no free place for another one\. Without the other things there is room for 8\.$/);
+});
+
+// Names of 40 × 20 mm
+function openNames(...names) {
+  const items = names.map(([text, y]) => newItem('text', {y, settings: {text, font: 'script', height: 20}}));
+  const runs = items.map(({id, y}) => ({item: id, points: [-20, y - 10, 20, y + 10]}));
+  return open({items}, {blocks: [{color: '#000000', machine_name: 'Black', stitches: 900, minutes: 2, hint: '', runs}]});
+}
+
+test('things beside each other are copied together', () => {
+  const editor = openNames(['Leo', -35], ['Emma', 35]);
+  editor.select(editor.project.items.map(({id}) => id));
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /^How many of these in this hoop\?/);
+  assert.deepEqual(numbers(), ['2', '3', '4 fills the hoop']);
+  click(several(), '2');
+  const places = () => editor.project.items.map(({settings, x, y}) => [settings.text, x, y]);
+  assert.deepEqual(places().map(([text]) => text), ['Leo', 'Emma', 'Leo', 'Emma']);
+  const [leo, emma, other, otherEmma] = places();
+  assert.deepEqual([emma[1] - leo[1], emma[2] - leo[2]], [0, 70]);
+  assert.deepEqual([otherEmma[1] - other[1], otherEmma[2] - other[2]], [0, 70]);
+  // all four are two groups, and not something new
+  editor.select(editor.project.items.map(({id}) => id));
+  click(Panel(), 'Make several');
+  assert.deepEqual(numbers(), ['3', '4 fills the hoop']);
+  click(several(), '4 fills the hoop');
+  assert.deepEqual(places().map(([text]) => text), ['Leo', 'Emma', 'Leo', 'Emma', 'Leo', 'Emma', 'Leo', 'Emma']);
+});
+
+test('a small name has a slider instead of many pictures', () => {
+  const editor = openNames(['Mia', 0]);
+  editor.select(editor.project.items.map(({id}) => id));
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /^How many “Mia” in this hoop\? All together 21 Put 21 in the hoop$/);
+  const [slider] = all(several(), ({props}) => props.type === 'range');
+  assert.deepEqual([slider.props.min, slider.props.max, slider.props.value].map(Number), [2, 21, 21]);
+  slider.props.onInput({target: {value: '7'}});
+  click(several(), 'Put 7 in the hoop');
+  assert.equal(editor.project.items.length, 7);
+  assert.equal(new Set(editor.project.items.map(({x, y}) => `${x} ${y}`)).size, 7);
+  // there is an end to it, even if more would fit
+  editor.undo();
+  editor.edit('Resize', editor.project.items, (item) => editor.scale(item, 0.3, 0, 0));
+  click(Panel(), 'Make several');
+  click(several(), 'Put 40 in the hoop');
+  assert.equal(editor.project.items.length, 40);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /There are 40 already\. More are too many for one project\.$/);
+});
+
+test('whoever has something too large for two is told what helps', () => {
+  const answer = () => {
+    if (app.popover) closePopover();
+    click(Panel(), 'Make several');
+    assert.equal(all(several(), ({type}) => type === 'button').length, 0);
+    return textOf(several()).replace(/^.*\? /, '');
+  };
+  const {editor, motif} = openTagOf(120, 100);
+  assert.equal(answer(), 'It is too large for two.');
+  editor.remove([motif]);
+  assert.equal(answer(), 'It is too large for two. Two fit if it is 4.1 in wide.');
+  // a design which was bought doesn't get much smaller
+  app.stage.resizeLimits = () => ({low: 0.9, high: 1.2});
+  assert.equal(answer(), 'It is too large for two.');
+  // in the small hoop the large one helps
+  openTagOf(80, 56);
+  app.info.hoops = [app.editor.project.hoop, {id: '4x4', name: '4 × 4 in', width: 100, height: 100}];
+  app.editor.change('Change hoop', (project) => { project.hoop = app.info.hoops[1]; });
+  assert.equal(answer(), 'It is too large for two. The 5 × 7 in hoop has room for 4.');
 });
 
 test('when something on an applique is stitched can be seen and changed', () => {

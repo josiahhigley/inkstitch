@@ -49,14 +49,38 @@ export function placesFor(sizes, room) {
   }
   if (!best) return null;
   const {columns, width, height} = best;
-  return sizes.map((_, index) => {
-    const row = Math.floor(index / columns);
-    // the last row may have less in it, but it is in the middle, too
-    const missing = columns - Math.min(columns, sizes.length - row * columns);
-    const left = room.left + (index % columns + missing / 2) * (width + GAP);
-    const top = room.top + row * (height + GAP);
-    return area(left, top, left + width, top + height);
-  });
+  return inRows(sizes.length, columns, best).map(([x, y]) => area(room.left + x, room.top + y, room.left + x + width, room.top + y + height));
+}
+
+// How far places of this size in rows are from the first one.  The last row may have less in it, but it is in the middle, too
+const inRows = (count, columns, {width, height}) => Array.from({length: count}, (_, index) => {
+  const row = Math.floor(index / columns);
+  const missing = columns - Math.min(columns, count - row * columns);
+  return [(index % columns + missing / 2) * (width + GAP), row * (height + GAP)];
+});
+
+// How many things of one size there is room for if they lie in rows
+export function mostInRows(hoop, {width, height}) {
+  const room = whole(hoop);
+  return Math.floor((room.width + GAP + 0.01) / (width + GAP)) * Math.floor((room.height + GAP + 0.01) / (height + GAP));
+}
+
+// The centers of so many of them, as close to the middle of the hoop as possible: the fabric is held best there.  null if they don't fit
+export function rowsInTheMiddle(hoop, {width, height}, count) {
+  const room = whole(hoop);
+  let best = null;
+  for (let columns = 1; columns <= count; columns++) {
+    const [across, down] = [columns, Math.ceil(count / columns)].map((places, axis) => places * ([width, height][axis] + GAP) - GAP);
+    const fits = across <= room.width + 0.01 && down <= room.height + 0.01;
+    if (fits && (!best || Math.hypot(across, down) < Math.hypot(best.across, best.down) - 0.01)) best = {columns, across, down};
+  }
+  return best && inRows(count, best.columns, {width, height}).map(([x, y]) => ({x: x + (width - best.across) / 2, y: y + (height - best.down) / 2}));
+}
+
+// How much smaller something has to be until two of it fit
+export function factorForTwo(hoop, {width, height}) {
+  const halves = split(whole(hoop), 0.5).map(([half]) => half);
+  return Math.max(...halves.flatMap((half) => [factorFor({width, height}, half), factorFor({width: height, height: width}, half)]));
 }
 
 // Two parts of an area, first one below the other, then side by side.  share: of the first one
@@ -89,6 +113,25 @@ export function gapFor(hoop, box, others) {
     for (const y of places('top', 'bottom', box.center[1], down, top, bottom)) {
       if ((!best || away({x, y}) < away(best)) && isFree(x, y)) best = {x, y};
     }
+  }
+  return best;
+}
+
+// Free places for so many things of the same size, or for as many as fit.  x and y are their centers.
+export function gapsFor(hoop, box, others, count) {
+  const {left, top, right, bottom} = whole(hoop);
+  let best = [];
+  // As close as possible.  From the edges sometimes one more fits, because nothing is left over beside them.
+  for (const center of [box.center, [left, top], [right, top], [left, bottom], [right, bottom]]) {
+    const found = [];
+    while (found.length < count) {
+      const place = gapFor(hoop, {...box, center}, [...others, ...found]);
+      if (!place) break;
+      const {x, y} = place;
+      found.push({x, y, ...area(x - box.width / 2, y - box.height / 2, x + box.width / 2, y + box.height / 2)});
+    }
+    if (found.length > best.length) best = found;
+    if (best.length === count) break;
   }
   return best;
 }

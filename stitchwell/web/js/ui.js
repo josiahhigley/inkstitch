@@ -128,7 +128,7 @@ export function SewingLine(done = null) {
 
 let opener = null;
 
-// anchor: an element or {x, y}
+// anchor: an element or {x, y}.  around: an element with the anchor in it, then the popover is beside that
 export function openPopover(popover) {
   if (!app.popover) opener = document.activeElement;
   app.popover = {side: 'bottom', opened: performance.now(), ...popover};
@@ -148,8 +148,8 @@ export function closePopover(focusBack = true) {
 export function placePopover() {
   const element = document.querySelector('.popover');
   if (!element || !app.popover) return;
-  const {anchor, side} = app.popover;
-  const target = anchor instanceof Element ? anchor.getBoundingClientRect() : {left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0};
+  const {anchor, side, around = anchor} = app.popover;
+  const target = anchor instanceof Element ? around.getBoundingClientRect() : {left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0};
   const {offsetWidth: width, offsetHeight: height} = element;
   const [gap, edge] = [anchor instanceof Element ? 8 : 2, 10];
   let [left, top] = [target.left + target.width / 2 - width / 2, target.bottom + gap];

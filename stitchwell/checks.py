@@ -175,7 +175,21 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
         checks += _color_checks(stitched, blocks)
         checks += _name_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
-    return sorted(checks, key=lambda check: order[check.level])
+    return sorted(_once(checks), key=lambda check: order[check.level])
+
+
+def _once(checks: Sequence[Check]) -> List[Check]:
+    """What is the same for several copies is only said for the first one, and its button changes all of them."""
+    found: Dict[Tuple[str, str, str], Check] = {}
+    result = []
+    for check in checks:
+        first = found.setdefault((check.id, check.title, check.detail), check)
+        # the list of what is in the hoop marks each one with an error
+        if first is check or check.level == "error":
+            result.append(check)
+        elif first.fix and check.fix:
+            first.fix.changes += check.fix.changes
+    return result
 
 
 def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Optional[Verdict]:

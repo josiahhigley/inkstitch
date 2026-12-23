@@ -6,6 +6,7 @@
 // The quick review beside the hoop: fabric, size, threads, checks and the summary
 
 import {api, isOutdated} from './api.js';
+import {openCopies} from './copies.js';
 import {openDetails} from './details.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
@@ -191,6 +192,7 @@ function SizeSection() {
       IconButton({label: 'Center in the hoop', icon: 'center', onClick: () => editor.center(items)}),
       IconButton({label: 'Turn by 90°', icon: 'rotate', onClick: () => editor.turn(items, 90)}),
       IconButton({label: 'Flip', icon: 'flip', onClick: () => editor.flip(items)}),
+      IconButton({label: 'Make several', icon: 'several', 'data-several': true, disabled: items.every(({hidden}) => hidden), onClick: () => openCopies(items)}),
       single?.type === 'text' && Button({label: 'Edit text…', onClick: () => openLettering({item: single})}),
       single?.type === 'picture' && Button({label: 'Adjust picture…', onClick: () => adjustPicture(single)})),
     size && single && editor.selected.length === 1 && WhenStitched(single));
