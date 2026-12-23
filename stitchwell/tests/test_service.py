@@ -170,6 +170,24 @@ class ResultTest(ServiceTest):
         self.assertIs(second.blocks, first.blocks)
         self.assertEqual(second.stitched.project.items[0].notes, {"#ed171f": "Rose's red"})
 
+    def test_notes_are_not_in_the_file_for_the_machine(self) -> None:
+        def written(notes: Dict[str, str]) -> bytes:
+            path = self.folder / "written.pes"
+            self.service.write(Project(name="Rose", items=[Item(id="rose", type="design", file="rose.pes", notes=notes)]), str(path))
+            return path.read_bytes()
+
+        self.assertEqual(written({"#ed171f": "Rose's red", "#0a55a3": "gingham"}), written({}))
+
+    def test_what_things_are_called_in_notes(self) -> None:
+        def called(*places: Tuple[str, float, float]) -> List[str]:
+            items = [Item(id=f"item{number}", type="design", file="rose.pes", name=name, x=x, y=y) for number, (name, x, y) in enumerate(places)]
+            return [item["called"] for item in self.service.preview(Project(items=items))["items"].values()]
+
+        self.assertEqual(called(("Tag", 0, 40), ("Scissors", 0, 40), ("Tag", 0, -40)), ["the lower “Tag”", "“Scissors”", "the upper “Tag”"])
+        # it is wider than the hoop and gets turned, so left is above
+        self.assertEqual(called(("Tag", -70, 0), ("Tag", 70, 0)), ["the upper “Tag” in the hoop", "the lower “Tag” in the hoop"])
+        self.assertEqual(called(("Tag", 0, -40), ("Tag", 0, 0), ("Tag", 0, 40)), ["one “Tag”"] * 3)
+
     def test_which_thread_each_color_has(self) -> None:
         rose = Item(id="rose", type="design", file="rose.pes")
         [color, *others] = self.service.preview(Project(items=[rose]))["items"]["rose"]["threads"].items()

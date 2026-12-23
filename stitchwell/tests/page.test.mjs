@@ -44,7 +44,7 @@ const {api} = await load('api');
 const {StartScreen} = await load('start');
 const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
-const {closeDialog, closePopover, isSecondClick, openDialog} = await load('ui');
+const {cancelPopover, closeDialog, closePopover, isSecondClick, openDialog, openPopover, placePopover} = await load('ui');
 const {inUnits} = await load('util');
 const {copyItems, HoopScreen, itemMenu, pasteItems, selectAll} = await load('hoop');
 const drops = await load('drop');
@@ -670,6 +670,7 @@ test('the steps at the machine say what to do with the fabric', async () => {
 const noteField = () => all(app.popover.content(), ({type}) => type === 'textarea')[0];
 const notesOf = (editor) => editor.project.items.map(({notes}) => notes);
 const notesInRow = (place) => byClass(byClass(Panel(), 'thread')[place], 'own-note').map((note) => textOf(note));
+const formOfNote = () => textOf(app.popover.content());
 const placesOfNote = () => all(app.popover.content(), ({props}) => props.role === 'radio').map(({props}) => `${props['aria-label']}${String(props['aria-checked']) === 'true' ? '*' : ''}`);
 
 function openNoteOf(place, label = /^(Write a|Change the) note…$/) {
@@ -685,7 +686,7 @@ function typeNote(text, key = 'Enter') {
   noteField().props.onInput({target: {value: text}});
   noteField().props.onKeydown({key, preventDefault: nothing});
   // the page does this for every popover
-  if (key === 'Escape') closePopover();
+  if (key === 'Escape') cancelPopover();
 }
 
 // Two copies of the tag, which are made step by step at the same time
@@ -693,8 +694,13 @@ function openTwins() {
   const {editor, tag} = openTag();
   const {preview, project} = editor;
   project.items.push({...project.items[0], id: 'twin', y: 60});
-  preview.items.twin = preview.items[tag.id];
-  preview.blocks = preview.blocks.map((block) => ({...block, runs: [...block.runs, ...block.runs.filter(({item}) => item === tag.id).map((run) => ({...run, item: 'twin'}))]}));
+  preview.items.twin = {...preview.items[tag.id], called: 'the lower “Tag”'};
+  preview.items[tag.id].called = 'the upper “Tag”';
+  // they take turns, so that the way is short
+  preview.blocks = preview.blocks.map((block, index) => {
+    const twins = block.runs.filter(({item}) => item === tag.id).map((run) => ({...run, item: 'twin'}));
+    return {...block, runs: index % 2 ? [...twins, ...block.runs] : [...block.runs, ...twins]};
+  });
   editor.scene.load(preview, project);
   editor.scene.sync(project);
   editor.select([]);
@@ -737,6 +743,8 @@ test('a note is changed and removed, and Esc leaves it as it was', () => {
   assert.deepEqual(steps(), ['Write a note']);
   // a click beside it keeps what was typed, like in the other fields
   openNoteOf(3);
+  const {rows, maxlength} = noteField().props;
+  assert.ok(rows * 30 >= maxlength, 'there are about 30 letters in a line, and all of them can be seen');
   noteField().props.onInput({target: {value: 'x'.repeat(200)}});
   closePopover(false);
   assert.deepEqual(notesInRow(3), ['x'.repeat(80)]);
@@ -770,17 +778,116 @@ test('a note is for both copies, or only for the selected one', () => {
   assert.deepEqual(placesOfNote(), ['Both', 'Only the selected one*']);
   typeNote('white felt');
   assert.deepEqual(notesOf(editor), [{'#111111': 'white felt'}, {}, {'#111111': 'gingham'}]);
-  assert.deepEqual(notesInRow(0), ['white felt', 'gingham']);
   // now each of them is changed for itself
   editor.select([]);
   openNoteOf(0, /“gingham”/);
   assert.deepEqual(placesOfNote(), []);
+  assert.match(formOfNote(), /Only for the lower “Tag”/);
   typeNote('');
   assert.deepEqual(notesOf(editor), [{'#111111': 'white felt'}, {}, {}]);
-  // the one without a note is selected
+});
+
+test('a note for one copy leaves the one of the other copy alone', () => {
+  const {editor} = openTwins();
+  const [tag, motif] = editor.project.items;
+  // after duplicating a tag its motif is selected, too
+  editor.select([tag.id, motif.id]);
+  assert.equal(openNoteOf(0), 'Write a note…');
+  assert.deepEqual(placesOfNote(), ['Both', 'Only the selected one*']);
+  typeNote('gingham');
+  editor.select(['twin']);
+  assert.equal(openNoteOf(0), 'Write a note…');
+  assert.equal(noteField().props.value, '');
+  assert.match(formOfNote(), /^Your note for thread 1 Only for the lower “Tag”/);
+  typeNote('cream');
+  assert.deepEqual(notesOf(editor), [{'#111111': 'gingham'}, {}, {'#111111': 'cream'}]);
+  assert.equal(openNoteOf(0), 'Change the note…');
+  assert.equal(noteField().props.value, 'cream');
+});
+
+test('different notes in a row say what they are for, always in the same order', () => {
+  const {editor} = openTwins();
+  const [upper, , lower] = editor.project.items;
+  upper.notes = {'#111111': 'gingham', '#222222': 'blue felt', '#333333': 'gold'};
+  lower.notes = {'#111111': 'cream', '#222222': 'red felt', '#333333': 'gold'};
+  assert.deepEqual([0, 1, 3].map(notesInRow), [['The upper “Tag”: gingham', 'The lower “Tag”: cream'], ['The upper “Tag”: blue felt', 'The lower “Tag”: red felt'], ['gold']]);
+  assert.match(byClass(Panel(), 'thread-main')[0].props['aria-label'], /Your note for the upper “Tag”: gingham\. Your note for the lower “Tag”: cream\./);
+  // somebody could think that it is for both
+  lower.notes = {};
+  assert.deepEqual(notesInRow(0), ['The upper “Tag”: gingham']);
+});
+
+test('a note which is corrected stays where it was', () => {
+  const {editor, tag, motif} = openTag();
+  const {preview, project} = editor;
+  Object.assign(preview.items[tag.id], {called: '“Tag”'});
+  project.items[0].notes = {'#222222': 'gingam'};
+  // the motif has got the thread of the tag
+  preview.blocks[1] = {...preview.blocks[1], runs: [...preview.blocks[1].runs, {item: motif.id, points: [0, 0, 9, 0]}]};
+  project.items[1].colors = {'#c8a030': '#f0f0f0'};
+  editor.scene.load(preview, project);
+  assert.deepEqual(notesInRow(1), ['“Tag”: gingam']);
+  openNoteOf(1);
+  assert.match(formOfNote(), /Only for “Tag”/);
+  typeNote('gingham');
+  assert.deepEqual(notesOf(editor), [{'#222222': 'gingham'}, {}]);
+});
+
+test('the note for a color which comes back says that it is for all of its stops', () => {
+  const editor = openWithThreads(['#ed171f', 'Red'], ['#000000', 'Black'], ['#ed171f', 'Red']);
+  editor.preview.items[editor.project.items[0].id].colors = ['#ed171f', '#000000'];
+  editor.scene.load(editor.preview, editor.project);
+  openNoteOf(2);
+  assert.match(formOfNote(), /^Your note for threads 1 and 3 You see it again after sending and on the printed color sheet/);
+  typeNote('Mom’s dark red');
+  assert.deepEqual([0, 1, 2].map(notesInRow), [['Mom’s dark red'], [], ['Mom’s dark red']]);
+  openNoteOf(1);
+  assert.match(formOfNote(), /^Your note for thread 2 /);
+});
+
+test('the window for another thread leads to the note, too', () => {
+  const {editor} = openTag();
+  const change = (label) => {
+    byClass(Panel(), 'thread-main')[1].props.onClick({currentTarget: element()});
+    click(app.popover.content(), label);
+  };
+  change('Write a note…');
+  typeNote('gingham');
+  assert.deepEqual(notesOf(editor), [{'#222222': 'gingham'}, {}]);
+  change('Change the note…');
+  assert.equal(noteField().props.value, 'gingham');
+});
+
+test('Esc leaves the note as it was, also after something else in its window was clicked', () => {
+  const {editor} = openTwins();
   editor.select(['twin']);
   openNoteOf(0);
-  assert.deepEqual(placesOfNote(), ['Both*', 'Only the selected one']);
+  noteField().props.onInput({target: {value: 'cream'}});
+  all(app.popover.content(), ({props}) => props.role === 'radio')[0].props.onClick();
+  // the page does this for Esc, wherever the focus is
+  cancelPopover();
+  assert.equal(app.popover, null);
+  assert.deepEqual(notesOf(editor), [{}, {}, {}]);
+});
+
+test('what is written stays in its place if new stitches replace the row', () => {
+  const popover = {style: {}, offsetWidth: 292, offsetHeight: 160};
+  const {querySelector} = document;
+  Object.assign(globalThis, {innerWidth: 1440, innerHeight: 900});
+  document.querySelector = () => popover;
+  try {
+    const row = Object.assign(new Element(), {isConnected: true, getBoundingClientRect: () => ({left: 1133, right: 1432, top: 377, width: 299})});
+    openPopover({anchor: row, side: 'left', content: nothing});
+    placePopover();
+    const place = {...popover.style};
+    assert.deepEqual(place, {left: '833px', top: '365px'});
+    Object.assign(row, {isConnected: false, getBoundingClientRect: () => ({left: 0, right: 0, top: 0, width: 0})});
+    placePopover();
+    assert.deepEqual(popover.style, place);
+  } finally {
+    document.querySelector = querySelector;
+    closePopover();
+  }
 });
 
 test('a note changes nothing about the stitches', async () => {

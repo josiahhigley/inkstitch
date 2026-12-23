@@ -106,6 +106,8 @@ SVG files stay SVG for both, without scripts.
                                                                what the stitches tell, and only the most important advice
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
                          "threads": {original color: "#rrggbb"},              what each of them is stitched with, without the ones which are left out
+                         "called": "the upper “Tag”",                         in front of a note which isn't for everything in a block, with its place
+                                                                              in the hoop if something else has the same name
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
                          "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null,
                          "steps": [{"step": 0, "color": original color}],     the steps of an applique which are stitched, [] for others
@@ -136,8 +138,9 @@ has a name of its own, for example "#ffffff/2" for the third step. An entry for 
 `notes` of an item in the project is what somebody has written about these colors and steps ("gingham, not the cream"), with the same keys. So
 a note belongs to the step of the design and not to its place in the list, and copies have it, too. It changes nothing about the stitches: the
 page doesn't ask for new ones, and it isn't in the file for the machine. The page (`threadSteps` in `threads.js`) and the printed sheet
-(`service.notes_of`) find out in the same way which notes belong to a block. The `notes` in the answer above are something else: remarks of the
-converter about a picture.
+(`service.notes_of`) find out in the same way which notes belong to a block. If a note isn't for everything in the block, both say what it is
+for (`called`): with two copies in the hoop the wrong fabric could go on the wrong one. The `notes` in the answer above are something else:
+remarks of the converter about a picture.
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.

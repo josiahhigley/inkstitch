@@ -361,6 +361,7 @@ button.thread-dot:focus-visible { outline: 3px solid color-mix(in srgb, var(--ac
 /* What somebody has written herself looks different from what the app says */
 .own-note { display: flex; gap: 4px; color: var(--accent-text); font-style: italic; overflow-wrap: anywhere; }
 .own-note .icon { margin-top: 1px; }
+.own-note i { color: var(--text-2); font-style: normal; }
 
 /* ---- a line which is sewn while something is done ---- */
 

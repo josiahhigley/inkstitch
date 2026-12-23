@@ -357,18 +357,20 @@ function ThreadRow(steps, step, position, selected) {
   const target = threadDrag?.moved && threadDrag.over === step.index;
   // what tells it apart from the others with the same words
   const about = capital([step.looks && `“${step.name}” on the machine`, step.shade].filter(Boolean).join(', '));
-  const pick = (anchor) => {
-    light(-1);
-    openThread(anchor, steps, step);
-  };
+  // new stitches can replace the row while its menu is open
+  const row = (anchor) => document.querySelector(`[data-step="${step.index}"]`) || anchor;
   const write = (anchor, note) => {
     light(-1);
-    openNote(anchor, step, position + 1, note);
+    openNote(row(anchor), steps, step, note);
   };
-  const row = (anchor) => (anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`));
+  const notes = (anchor) => noteEntries(step, (note) => write(anchor, note));
+  const pick = (anchor) => {
+    light(-1);
+    openThread(anchor, steps, step, notes(anchor));
+  };
   const menu = (anchor) => openMenu(anchor, [
     {label: 'Change thread…', action: () => pick(row(anchor))},
-    ...noteEntries(step, (note) => write(row(anchor), note)),
+    ...notes(anchor),
     ...leaveOut(step, ownUses(steps, step)),
     ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
       label: other.looks || other.name, color: other.color, action: () => recolor(ownUses(steps, step), other.color),
@@ -385,14 +387,14 @@ function ThreadRow(steps, step, position, selected) {
     onContextmenu: (event) => { event.preventDefault(); menu({x: event.clientX, y: event.clientY}); },
   },
   h('button', {
-    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}${step.notes.map((note) => `Your note: ${note}. `).join('')}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
+    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}${step.notes.map(({text, about}) => `Your note${about && ` for ${about}`}: ${text}. `).join('')}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
     onFocus: () => light(step.index), onBlur: () => light(-1),
   }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
   h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : about || `${number(step.stitches)} stitches`)),
     step.notes.map((note) => Note(note, {title: 'Change the note', onClick: (event) => {
       // the button around it changes the thread
       event.stopPropagation();
-      if (!threadDrag?.moved) write(event.currentTarget.closest('.thread'), note);
+      if (!threadDrag?.moved) write(event.currentTarget, note.text);
     }}))),
   h('span', {class: 'thread-time'}, duration(step.minutes))),
   IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
@@ -428,7 +430,7 @@ function dropThread(steps, step) {
 // "all", "here": only what this row is about, or "one": only what is selected
 let where = 'all';
 
-function openThread(anchor, steps, step) {
+function openThread(anchor, steps, step, notes) {
   resetPicker();
   const {editor} = app;
   const all = usesOf(steps, step);
@@ -446,7 +448,9 @@ function openThread(anchor, steps, step) {
       title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
       onPick: (color) => recolor(uses, color),
       before: places.length > 1 && Segmented({label: 'Where', value: where, compact: true, options: places, onChange: (value) => { where = value; app.update(); }}),
-      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: where === 'one' ? `Don’t stitch ${partOf(some[0])}${names}` : step.applique && !(isElsewhere && where === 'all') ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
+      after: h('div', {class: 'thread-extra'}, Direction(all),
+        notes.length === 1 && Button({label: notes[0].label, icon: 'pencil', small: true, kind: 'plain', onClick: notes[0].action}),
+        Button({label: where === 'one' ? `Don’t stitch ${partOf(some[0])}${names}` : step.applique && !(isElsewhere && where === 'all') ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
     });
   }});
 }

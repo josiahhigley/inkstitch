@@ -117,6 +117,9 @@ export function colorDistance(first, second) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
+// “1, 3 and 5”
+export const listed = (values) => (values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : String(values[0]));
+
 export const capital = (text) => text.slice(0, 1).toUpperCase() + text.slice(1);
 
 export const isLight = (hex) => lab(hex)[0] > 62;

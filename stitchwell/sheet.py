@@ -10,7 +10,7 @@ The picture has the real size, so it can be cut out and laid on the fabric to fi
 
 from base64 import b64encode
 from html import escape
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .checks import Stats, must_be_turned, whole_mm
 from .fabrics import Fabric, get_fabric
@@ -72,6 +72,7 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads small.hint { color: #1f1d1a; font-weight: 600; }
 /* in her own words */
 .threads small.own { color: #1f1d1a; font-style: italic; padding-left: 3.6mm; position: relative; overflow-wrap: anywhere; }
+.threads small.own i { color: #57534c; font-style: normal; }
 .threads small.own svg { position: absolute; left: 0; top: 0.3mm; width: 2.9mm; height: 2.9mm; fill: none; stroke: currentColor; stroke-width: 1.5;
   stroke-linecap: round; stroke-linejoin: round; }
 .compact .threads small.hint, .compact .threads small.remark, .compact .threads small.own { flex-basis: 100%; }
@@ -123,7 +124,7 @@ def _picture(result: Result) -> str:
             f'<img alt="" src="data:image/png;base64,{b64encode(image).decode()}">{marks}</div>')
 
 
-def _threads(blocks: List[Dict[str, Any]], hints: List[str], notes: List[List[str]], unit: str) -> List[str]:
+def _threads(blocks: List[Dict[str, Any]], hints: List[str], notes: List[List[Tuple[str, str]]], unit: str) -> List[str]:
     rows = []
     previous: Dict[str, Any] = {}
     for index, (block, hint, own) in enumerate(zip(blocks, hints, notes)):
@@ -142,9 +143,14 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str], notes: List[List[st
                     f'<div><b>{escape(title)}</b><small>{detail}</small>'
                     + (f'<small class="remark">{remark}</small>' if remark else "")
                     + (f'<small class="hint">{escape(hint)}</small>' if hint else "")
-                    + "".join(f'<small class="own">{PENCIL}{escape(note)}</small>' for note in own) + '</div></li>')
+                    + "".join(_own_words(about, note) for about, note in own) + '</div></li>')
         previous = block
     return rows
+
+
+def _own_words(about: str, note: str) -> str:
+    label = f"<i>{escape(_upper(about))}:</i> " if about else ""
+    return f'<small class="own">{PENCIL}{label}{escape(note)}</small>'
 
 
 def _about_numbers(result: Result) -> str:

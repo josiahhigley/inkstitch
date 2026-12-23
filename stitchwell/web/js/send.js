@@ -15,7 +15,7 @@ import {sessionCanvas} from './snapshot.js';
 import {app, fabricOf, said, stabilizerOf, toppingOf, unit} from './state.js';
 import {isThread, threadSteps} from './threads.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
-import {duration, plural, sizeText} from './util.js';
+import {duration, listed, plural, sizeText} from './util.js';
 
 // The button which was pressed before is gone
 const getFocus = (button) => button?.focus({preventScroll: true});
@@ -245,8 +245,7 @@ function StopHints(steps) {
     const key = JSON.stringify([hint, notes]);
     lines.set(key, {hint, notes, threads: [...(lines.get(key)?.threads || []), index + 1]});
   }
-  const list = (values) => (values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0]);
-  return h('ul', {class: 'stops'}, [...lines].map(([key, {hint, notes, threads}]) => h('li', {key}, h('span', null, `Thread ${list(threads)}`),
+  return h('ul', {class: 'stops'}, [...lines].map(([key, {hint, notes, threads}]) => h('li', {key}, h('span', null, `Thread ${listed(threads)}`),
     h('div', null, hint && h('span', null, hint), notes.map((note) => Note(note))))));
 }
 
