@@ -38,9 +38,11 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
+from .digitize.words import is_rough
 from .fabrics import Fabric, get_fabric
 from .fonts import CIRCLE_FONT, FONTS, FontInfo
 from .glyphs import Curves, Glyph, Stroke, font_file, sample_curves
+from .hand_stitches import THREAD_MM, WIDTH_MM, hand_stitches
 from .model import TextSettings
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,8 @@ TRAVEL_STITCH_MM = 2.0
 NORMAL_SATIN_SPACING = (0.2, 0.46)
 # Lines thinner than this disappear in the fabric
 MIN_SATIN_MM = 0.9
+# How wide single lines are at the size of the font (mm)
+LINE_WIDTH_MM = 0.5
 # Letters of this height are readable on every fabric
 BIG_LETTERS_MM = 30
 # half a megabyte each
@@ -115,7 +119,16 @@ class Letter:
 
     @property
     def shape(self) -> BaseGeometry:
-        return _transformed(_letter_shape(self.source, self.glyph), self.full_matrix)
+        return _transformed(_letter_shape(self), self.full_matrix)
+
+    @property
+    def line_width(self) -> float:
+        """The width of single lines at the size of the font (mm).  Thick ones have the same width in all sizes of the letter."""
+        if self.info.bold:
+            # rounded, so the shapes can be used for letters of nearly the same size
+            return round(WIDTH_MM / self.scale, 2)
+        # the letters of a small font are always made larger
+        return min(LINE_WIDTH_MM, self.info.capital / 30) if self.info.bold_sizes else LINE_WIDTH_MM
 
     @property
     def width(self) -> float:
@@ -159,7 +172,13 @@ def catalogue() -> List[Dict[str, Any]]:
     """The fonts for GET /api/fonts, the best ones first."""
     return [{"id": info.id, "name": info.name, "size": info.size, "min": info.min, "max": info.max, "styles": info.styles.split(),
              "monogram": info.monogram, "script": info.script, "capitals_only": info.capitals_only, "colors": info.colors,
-             "note": info.note} for info in FONTS]
+             "note": info.note, "bold": _bold(info)} for info in FONTS]
+
+
+def _bold(info: FontInfo) -> Optional[Dict[str, Any]]:
+    """What is different with thick lines, None if the font can't have them."""
+    bold = info.with_bold_lines()
+    return {"size": bold.size, "min": bold.min, "max": bold.max, "note": bold.note} if bold.bold else None
 
 
 def monogram_options() -> Dict[str, List[Dict[str, Any]]]:
@@ -170,9 +189,15 @@ def get_font(font_id: str) -> FontInfo:
     return next((info for info in FONTS if info.id == font_id), FONTS[0])
 
 
+def _font_of(settings: TextSettings) -> FontInfo:
+    """The font with the line which was chosen."""
+    info = get_font(settings.font)
+    return info.with_bold_lines() if settings.line == "bold" else info
+
+
 def smallest_height(settings: TextSettings, fabric: Fabric) -> float:
     """The smallest height setting in mm with which this text is easy to read on the fabric."""
-    info = CIRCLE_FONT if settings.monogram == "circle" else get_font(settings.font)
+    info = CIRCLE_FONT if settings.monogram == "circle" else _font_of(settings)
     # the smaller letters of a classic monogram have to be readable too
     smaller = SIDE_LETTERS if settings.monogram == "classic" and len(initials(settings.text, "classic")) == 3 else 1.0
     on_cotton = info.min / smaller
@@ -219,7 +244,7 @@ def _has(info: FontInfo, character: str) -> bool:
 def layout(settings: TextSettings, fabric: Optional[Fabric] = None) -> Tuple[List[Letter], List[str]]:
     """The letters at their places around the origin, in stitching order, and remarks for the user."""
     remarks = Remarks()
-    info = get_font(settings.font)
+    info = _font_of(settings)
     if settings.monogram not in ("none", ""):
         letters = _monogram(settings, info, remarks)
     else:
@@ -291,7 +316,7 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
     if info.capitals_only and len(character.upper()) == 1:
         character = character.upper()
     letters = find(character)
-    companion = COMPANIONS[info.script]
+    companion = info.companion or COMPANIONS[info.script]
     if not letters:
         glyph = file.accented(character, font_file(companion))
         letters = [Letter(glyph, info, file.folder, scale)] if glyph else []
@@ -303,7 +328,8 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
             if letters and character.isalpha() and replacement != character.upper():
                 remarks.replaced[character] = replacement
     if not letters and plain in PUNCTUATION and info.id != companion:
-        return _letters(get_font(companion), plain, height, remarks)
+        other = get_font(companion)
+        return _letters(other.with_bold_lines() if info.bold else other, plain, height, remarks)
     if not letters and character not in remarks.missing:
         remarks.missing.append(character)
     return letters
@@ -402,6 +428,12 @@ def _monogram(settings: TextSettings, info: FontInfo, remarks: Remarks) -> List[
     names = initials(settings.text, settings.monogram)
     if settings.monogram == "circle" and len(names) == 3:
         return _circle_letters(names, height)
+    small = settings.small_letters and not info.capitals_only
+    if small:
+        names = [name.lower()[0] for name in names]
+        if settings.monogram == "same":
+            # joined like a word in the same handwriting
+            return _line(info, "".join(names), height, settings.letter_spacing * PIXELS_PER_MM, remarks)
     sizes = [1.0] * len(names)
     if settings.monogram == "classic" and len(names) == 3:
         sizes = [SIDE_LETTERS, 1.0, SIDE_LETTERS]
@@ -410,8 +442,9 @@ def _monogram(settings: TextSettings, info: FontInfo, remarks: Remarks) -> List[
 
     letters: List[Letter] = []
     for name, size in zip(names, sizes):
-        # letters of different size share their middle
-        letters += [_moved(letter, 0, -(1 - size) / 2 * height * PIXELS_PER_MM) for letter in _letters(info, name, height * size, remarks)[:1]]
+        # capital letters of different size share their middle, small ones stand on a line like in a word
+        up = 0.0 if small else (1 - size) / 2 * height * PIXELS_PER_MM
+        letters += [_moved(letter, 0, -up) for letter in _letters(info, name, height * size, remarks)[:1]]
     return _side_by_side(letters, (0.07 * height + settings.letter_spacing) * PIXELS_PER_MM)
 
 
@@ -602,11 +635,17 @@ def _leaf(root: np.ndarray, direction: float, length: float, width: float) -> Li
 
 # ---------------------------------------------------------------------------------------------------- shapes of letters
 
-_shapes: Dict[Tuple[str, str], List[Tuple[Stroke, BaseGeometry]]] = {}
-_unions: Dict[Tuple[str, str], BaseGeometry] = {}
+# the font, the letter, whether its lines are thick and how wide they are
+ShapeKey = Tuple[str, str, bool, float]
+_shapes: Dict[ShapeKey, List[Tuple[Stroke, BaseGeometry]]] = {}
+_unions: Dict[ShapeKey, BaseGeometry] = {}
 
 
-def _keep(cache: Dict[Tuple[str, str], Any], key: Tuple[str, str], value: Any) -> Any:
+def _shape_key(letter: Letter) -> ShapeKey:
+    return letter.source, letter.glyph.name, letter.info.bold, letter.line_width
+
+
+def _keep(cache: Dict[ShapeKey, Any], key: ShapeKey, value: Any) -> Any:
     """Letters are kept, but there is a different frame for each size: only the last ones."""
     if key[0] == "frame":
         for old in [other for other in list(cache) if other[0] == "frame"][:-1]:
@@ -615,22 +654,22 @@ def _keep(cache: Dict[Tuple[str, str], Any], key: Tuple[str, str], value: Any) -
     return value
 
 
-def _stroke_shapes(source: str, glyph: Glyph) -> List[Tuple[Stroke, BaseGeometry]]:
+def _stroke_shapes(letter: Letter) -> List[Tuple[Stroke, BaseGeometry]]:
     """The area of each stroke of a letter at the size of the font."""
-    key = (source, glyph.name)
+    key = _shape_key(letter)
     known = _shapes.get(key)
     if known is not None:
         return known
     shapes: List[Tuple[Stroke, BaseGeometry]] = []
-    for stroke in glyph.strokes:
+    for stroke in letter.glyph.strokes:
         try:
-            shapes.append((stroke, _stroke_shape(stroke)))
+            shapes.append((stroke, _stroke_shape(stroke, letter.line_width)))
         except (GEOSException, ValueError, IndexError):
-            logger.warning("no shape for %s %s", *key)
+            logger.warning("no shape for %s %s", *key[:2])
     return _keep(_shapes, key, shapes)
 
 
-def _stroke_shape(stroke: Stroke) -> BaseGeometry:
+def _stroke_shape(stroke: Stroke, line_width: float = LINE_WIDTH_MM) -> BaseGeometry:
     if stroke.is_satin:
         rails = _GlyphSatin(stroke, 1.0).line_string_rails
         return make_valid(Polygon([*rails[0].coords, *reversed(rails[1].coords)]))
@@ -641,18 +680,17 @@ def _stroke_shape(stroke: Stroke) -> BaseGeometry:
             if len(line) > 2:
                 shape = shape.symmetric_difference(make_valid(Polygon(line)))
         return shape
-    width = 0.5
     if stroke.params.get('stroke_method') == 'zigzag_stitch':
-        width = max(stroke.width / PIXELS_PER_MM, width)
-    return _union([LineString(line).buffer(width * PIXELS_PER_MM / 2, quad_segs=3) for line in lines])
+        line_width = max(stroke.width / PIXELS_PER_MM, line_width)
+    return _union([LineString(line).buffer(line_width * PIXELS_PER_MM / 2, quad_segs=3) for line in lines])
 
 
-def _letter_shape(source: str, glyph: Glyph) -> BaseGeometry:
-    key = (source, glyph.name)
+def _letter_shape(letter: Letter) -> BaseGeometry:
+    key = _shape_key(letter)
     known = _unions.get(key)
     if known is not None:
         return known
-    return _keep(_unions, key, _union([make_valid(shape) for _stroke, shape in _stroke_shapes(source, glyph)]).simplify(0.4))
+    return _keep(_unions, key, _union([make_valid(shape) for _stroke, shape in _stroke_shapes(letter)]).simplify(0.4))
 
 
 def _longer(path: List[List[float]], length: float) -> List[List[float]]:
@@ -687,6 +725,8 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
     result = StitchedText(notes=notes)
     if not letters:
         return result
+    if any(letter.info.bold for letter in letters) and is_rough(fabric):
+        notes.append(f"The loops or the pile of this fabric ({fabric.name}) hide a part of the line. Fonts with thick letters are easier to see.")
     shapes = [letter.shape for letter in letters]
     left, top, right, bottom = _union([shape.envelope for shape in shapes]).bounds
     result.width, result.height = (right - left) / PIXELS_PER_MM, (bottom - top) / PIXELS_PER_MM
@@ -734,13 +774,13 @@ class Part:
     groups: List[StitchGroup]
 
 
-_stitched: "OrderedDict[Tuple[str, str, float, str, Optional[Position], Optional[Position]], List[Part]]" = OrderedDict()
+_stitched: "OrderedDict[Tuple[str, str, bool, float, str, Optional[Position], Optional[Position]], List[Part]]" = OrderedDict()
 _lock = RLock()
 
 
 def _joint(letter: Letter, following: Letter) -> Optional[Position]:
     """Where the thread goes from one letter to the next one."""
-    strokes, next_strokes = (_stroke_shapes(neighbour.source, neighbour.glyph) for neighbour in (letter, following))
+    strokes, next_strokes = _stroke_shapes(letter), _stroke_shapes(following)
     if not strokes or not next_strokes or letter.frame or following.frame:
         return None
     stroke, shape = next_strokes[0]
@@ -760,7 +800,7 @@ def _seen_from(letter: Letter, position: Optional[Position]) -> Optional[Positio
 
 
 def _stitched_letter(letter: Letter, fabric: Fabric, start: Optional[Position], end: Optional[Position]) -> List[Part]:
-    key = (letter.source, letter.glyph.name, round(letter.scale, 4), fabric.id, start, end)
+    key = (letter.source, letter.glyph.name, letter.info.bold, round(letter.scale, 4), fabric.id, start, end)
     with _lock:
         parts = _stitched.pop(key, None)
     if parts is None:
@@ -774,7 +814,7 @@ def _stitched_letter(letter: Letter, fabric: Fabric, start: Optional[Position], 
 
 def _stitch_letter(letter: Letter, fabric: Fabric, start: Optional[Position], end: Optional[Position]) -> List[Part]:
     by_thread: Dict[Tuple[int, str], List[Tuple[Stroke, BaseGeometry]]] = {}
-    for stroke, shape in _stroke_shapes(letter.source, letter.glyph):
+    for stroke, shape in _stroke_shapes(letter):
         order = 10 ** 6 if letter.frame else stroke.order if letter.info.main_color else 0
         shape = affine_transform(shape, [letter.scale, 0, 0, letter.scale, 0, 0])
         by_thread.setdefault((order, letter.color(stroke)), []).append((stroke, shape))
@@ -787,8 +827,9 @@ def _stitch_letter(letter: Letter, fabric: Fabric, start: Optional[Position], en
         targets: List[Optional[BaseGeometry]] = [shape if stroke.starts_anywhere else Point(stroke.start * letter.scale)
                                                  for stroke, shape in strokes[1:]]
         targets.append(Point(end) if end else None)
+        thick_lines = _thick_lines([stroke for stroke, _shape in strokes], letter) if letter.info.bold else {}
         for index, ((stroke, shape), target) in enumerate(zip(strokes, targets)):
-            new_groups = _stitch_stroke(stroke, shape, letter.scale, fabric, last_group, target)
+            new_groups = thick_lines.get(index) or _stitch_stroke(stroke, shape, letter.scale, fabric, last_group, target)
             # also inside of a stroke: the line below an i and its dot can be one
             for group, next_group in zip([*groups[-1:], *new_groups], new_groups if groups else new_groups[1:]):
                 _connect(group, next_group, [later for _stroke, later in strokes[index:]])
@@ -828,16 +869,39 @@ def _stitch_stroke(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fa
         # one broken stroke of a rare character is no reason to stitch nothing
         logger.warning("stroke of a letter: %s", error)
         return []
-    shortest = float(params.get('min_stitch_length_mm', 0.3)) * PIXELS_PER_MM
+    return _finished(groups, stroke, float(params.get('min_stitch_length_mm', 0.3)))
+
+
+LOCK_STITCHES = (LockStitch('start', 'half_stitch', 100, 0.7), LockStitch('end', 'half_stitch', 100, 0.7))
+
+
+def _finished(groups: List[StitchGroup], stroke: Stroke, shortest: float) -> List[StitchGroup]:
     for group in groups:
         group.lock_stitches = LOCK_STITCHES
         group.force_lock_stitches = False
         group.trim_after = stroke.params.get('trim_after') == "True"
-        group.set_minimum_stitch_length(shortest)
+        group.set_minimum_stitch_length(shortest * PIXELS_PER_MM)
     return groups
 
 
-LOCK_STITCHES = (LockStitch('start', 'half_stitch', 100, 0.7), LockStitch('end', 'half_stitch', 100, 0.7))
+def _thick_lines(strokes: Sequence[Stroke], letter: Letter) -> Dict[int, List[StitchGroup]]:
+    """The strokes which are lines, stitched as if by hand: {index of the stroke: groups}."""
+    lines: List[np.ndarray] = []
+    indices: List[int] = []
+    for index, stroke in enumerate(strokes):
+        if stroke.is_satin or stroke.filled:
+            continue
+        for curves in stroke.curves:
+            line = np.array(_flatten(curves, letter.scale)) / PIXELS_PER_MM
+            # with an even number of repeats the line ends where it started, and the letter goes on from there
+            ways = [line, line[::-1]] if _number(stroke.params, 'repeats', 1) % 2 == 0 else [line]
+            lines += ways
+            indices += [index] * len(ways)
+    result: Dict[int, List[StitchGroup]] = {}
+    if lines:
+        for index, parts in zip(indices, hand_stitches(lines, letter.scale * letter.info.capital)):
+            result.setdefault(index, []).extend(StitchGroup(stitches=[Stitch(x, y) for x, y in (part * PIXELS_PER_MM).tolist()]) for part in parts)
+    return {index: _finished(groups, strokes[index], 0.3) for index, groups in result.items()}
 
 
 def _params(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric) -> Dict[str, str]:
@@ -1047,9 +1111,10 @@ SAMPLE_SUPERSAMPLING = 4
 SAMPLE_COLOR = "#333333"
 
 
-def sample(font_id: str, text: str, height_px: int = 120, color: str = "", max_width_px: int = 1600) -> bytes:
+def sample(font_id: str, text: str, height_px: int = 120, color: str = "", max_width_px: int = 1600, line: str = "thin") -> bytes:
     """A PNG with transparent background which is exactly height_px high.  Ask for twice the size on the page for a Retina display."""
-    settings = TextSettings(text=" ".join(text.split()) or "Abc", font=font_id, height=get_font(font_id).size)
+    settings = TextSettings(text=" ".join(text.split()) or "Abc", font=font_id, line=line)
+    settings.height = _font_of(settings).size
     return draw(settings, height_px, color, max_width_px)
 
 
@@ -1077,14 +1142,20 @@ def draw(settings: TextSettings, height_px: int, color: str = "", max_width_px: 
     image = np.zeros((height_px, width_px, 4), dtype=np.float32)
     layers: Dict[Tuple[int, str], np.ndarray] = {}
     for letter in letters:
-        matrix = letter.full_matrix * fine
+        matrix, threads_matrix = letter.full_matrix * fine, letter.matrix * fine
         matrix[:, 2] += offset
-        for stroke, shape in _stroke_shapes(letter.source, letter.glyph):
+        threads_matrix[:, 2] += offset
+        shapes = _stroke_shapes(letter)
+        thick_lines = _thick_lines([stroke for stroke, _shape in shapes], letter) if letter.info.bold else {}
+        for index, (stroke, shape) in enumerate(shapes):
             own_color = letter.color(stroke)
             key = (stroke.order if letter.info.main_color else 0, own_color)
             if key not in layers:
                 layers[key] = np.zeros(size, dtype=np.uint8)
-            _fill(layers[key], shape, matrix, max(1, round(0.3 * PIXELS_PER_MM * fine)) if stroke.is_satin else 0)
+            if index in thick_lines:
+                _draw_threads(layers[key], thick_lines[index], threads_matrix, max(1, round(THREAD_MM * PIXELS_PER_MM * fine)))
+            else:
+                _fill(layers[key], shape, matrix, max(1, round(0.3 * PIXELS_PER_MM * fine)) if stroke.is_satin else 0)
     for (_order, own_color), mask in sorted(layers.items(), key=lambda item: item[0][0]):
         alpha = cv2.resize(mask, (width_px, height_px), interpolation=cv2.INTER_AREA).astype(np.float32)[..., None] / 255
         shown = color if own_color in (TEXT_COLOR, FRAME_COLOR) else own_color
@@ -1104,6 +1175,11 @@ def _fill(mask: np.ndarray, shape: BaseGeometry, matrix: Matrix, outline: int) -
         if outline:
             # satin gets a bit wider than its shape
             cv2.polylines(mask, rings, True, 255, outline, cv2.LINE_8, 4)
+
+
+def _draw_threads(mask: np.ndarray, groups: Sequence[StitchGroup], matrix: Matrix, width: int) -> None:
+    lines = [np.array([(stitch.x, stitch.y) for stitch in group.stitches]) @ matrix[:, :2].T + matrix[:, 2] for group in groups]
+    cv2.polylines(mask, [np.round(line * 16).astype(np.int32) for line in lines], False, 255, width, cv2.LINE_8, 4)
 
 
 def _polygons(shape: BaseGeometry) -> Iterable[Polygon]:

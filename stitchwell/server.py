@@ -241,7 +241,8 @@ def _add_page(app: Flask, server: Backend) -> None:
 
     @app.get("/api/fonts/<font>/sample")
     def font_sample(font: str) -> Response:
-        response = Response(lettering.sample(font, request.args.get("text", "")[:60]), mimetype="image/png")
+        picture = lettering.sample(font, request.args.get("text", "")[:60], line=request.args.get("line", "thin"))
+        response = Response(picture, mimetype="image/png")
         response.headers["Cache-Control"] = "private, max-age=86400"
         return response
 

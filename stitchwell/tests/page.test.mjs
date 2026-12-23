@@ -785,6 +785,88 @@ test('the fonts show the beginning of a text with emoji', async () => {
   assert.equal(image.props['data-source'], api.fontSampleUrl('script', `${'a'.repeat(17)}👶`));
 });
 
+const PEN = {...FONT, id: 'pen', name: 'Pen', min: 9, max: 40, monogram: true, note: 'It sinks into towels.', bold: {min: 14, max: 60, size: 16, note: ''}};
+const CAPITALS = {...FONT, id: 'college', name: 'College', monogram: true, capitals_only: true};
+const lettering = () => app.dialog.content();
+const chosen = (label) => all(lettering(), ({props}) => props['aria-label'] === label && props.role === 'radiogroup').map((group) => textOf(all(group, ({props}) => props['aria-checked'] === 'true')))[0];
+const fontButton = (name) => byClass(lettering(), 'font').find(({props}) => props['aria-label'].startsWith(name));
+const draftOf = () => sent('POST /api/stitch').at(-1).body.items[0].settings;
+const showText = (settings) => {
+  const editor = open();
+  openLettering({item: {...editor.project.items[0], settings: {text: 'Emma', height: 20, ...settings}}});
+};
+
+test('only fonts of single lines have a choice for the line', async () => {
+  app.fonts = [FONT, PEN];
+  showText({font: 'script'});
+  assert.equal(chosen('Line'), undefined);
+
+  fontButton('Pen').props.onClick();
+  assert.equal(chosen('Line'), 'Hand-stitched');
+  assert.equal(fontButton('Pen').props['aria-label'], 'Pen, 0.55–2.36 in');
+  await until(() => sent('POST /api/stitch').length && draftOf().font === 'pen');
+  // the height was chosen on purpose
+  assert.deepEqual([draftOf().line, draftOf().height], ['bold', 20]);
+
+  click(lettering(), 'Thin');
+  assert.equal(chosen('Line'), 'Thin');
+  assert.equal(fontButton('Pen').props['aria-label'], 'Pen, 0.35–1.57 in');
+  assert.match(textOf(lettering()), /It sinks into towels/);
+  fontButton('Script').props.onClick();
+  assert.equal(chosen('Line'), undefined);
+  // what was chosen stays
+  fontButton('Pen').props.onClick();
+  assert.equal(chosen('Line'), 'Thin');
+});
+
+test('the pictures of the fonts show the line which is chosen', () => {
+  app.fonts = [FONT, PEN];
+  showText({font: 'pen', line: 'bold'});
+  const pictures = () => all(lettering(), ({type}) => type === 'img').map(({props}) => props['data-source']);
+  assert.deepEqual(pictures(), [api.fontSampleUrl('script', 'Emma'), api.fontSampleUrl('pen', 'Emma', 'bold')]);
+  click(lettering(), 'Thin');
+  assert.deepEqual(pictures(), [api.fontSampleUrl('script', 'Emma'), api.fontSampleUrl('pen', 'Emma')]);
+});
+
+test('a text keeps its line, and a new one has the line which was used last', async () => {
+  app.fonts = [PEN];
+  Object.assign(app.settings, {font: 'pen', line: 'bold'});
+  // a project from before there was a choice
+  showText({font: 'pen', height: 10});
+  assert.equal(chosen('Line'), 'Thin');
+  click(lettering(), 'Done');
+  await until(() => !app.dialog);
+  assert.deepEqual([app.settings.line, app.editor.project.items[0].settings.height], ['thin', 10]);
+
+  openLettering();
+  assert.equal(chosen('Line'), 'Thin');
+  closeDialog();
+  delete app.settings.line;
+  openLettering();
+  assert.equal(chosen('Line'), 'Hand-stitched');
+  // the size which looks good with it
+  assert.match(textOf(lettering()), /Letter height 0.63 in/);
+});
+
+test('a monogram can have small letters', async () => {
+  app.fonts = [PEN, CAPITALS];
+  showText({text: 'KEL', font: 'pen', monogram: 'same'});
+  const shown = () => all(byClass(lettering(), 'monogram'), ({type}) => type === 'input').map(({props}) => props.value).join('');
+  assert.deepEqual([chosen('Letters'), shown()], ['ABC', 'KEL']);
+  click(lettering(), 'abc');
+  assert.equal(shown(), 'kel');
+  await until(() => sent('POST /api/stitch').length && draftOf().small_letters);
+  assert.equal(draftOf().text, 'kel');
+
+  // there are no small ones
+  fontButton('College').props.onClick();
+  assert.deepEqual([chosen('Letters'), shown()], [undefined, 'KEL']);
+  fontButton('Pen').props.onClick();
+  assert.deepEqual([chosen('Letters'), shown()], ['abc', 'kel']);
+  button(lettering(), 'Three letters in a circle').props.onClick();
+  assert.deepEqual([chosen('Letters'), chosen('Line')], [undefined, undefined]);
+});
+
 test('a file does not throw away what is typed just now', async () => {
   open();
   openLettering();

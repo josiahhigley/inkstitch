@@ -152,7 +152,8 @@
 .lettering { width: 980px; height: 680px; }
 .dialog-head { padding: 18px 22px 0; }
 .lettering-body { flex: 1; display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 22px; min-height: 0; padding: 14px 22px 0; }
-.lettering-form { display: grid; align-content: start; gap: 16px; padding: 2px 3px 16px; margin: -2px -3px 0; overflow-y: auto; }
+/* rows which are too many scroll, without this they would lie on top of each other */
+.lettering-form { display: grid; grid-auto-rows: max-content; align-content: start; gap: 16px; padding: 2px 3px 16px; margin: -2px -3px 0; overflow-y: auto; }
 .lettering-view { display: flex; flex-direction: column; min-height: 0; }
 .lettering-preview { position: relative; flex: none; display: grid; place-items: center; height: 188px; border-radius: 14px; overflow: hidden; background: var(--fabric); box-shadow: inset 0 0 0 0.5px var(--line-strong); }
 .lettering-preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; }

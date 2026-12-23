@@ -35,6 +35,9 @@ const FRAMES = {none: 'No frame', circle: 'Circle', double: 'Double circle', dia
 const FRAME_COLOR = '#000001';
 // The letters of the circle are not in the list of fonts
 const CIRCLE_SIZE = {min: 25, max: 120, size: 50};
+// For fonts which are made of single lines.  The thick line is what makes them easy to see, so it is the one to start with.
+const LINES = [['thin', 'Thin'], ['bold', 'Hand-stitched']];
+const usualLine = () => app.settings.line || 'bold';
 let draft = null;
 
 export async function loadFonts() {
@@ -50,18 +53,18 @@ export async function loadFonts() {
 export function openLettering({item = null, at = null} = {}) {
   loadFonts();
   const isNew = !item;
-  const start = item ? copy(item) : newItem('text', {settings: {text: '', font: app.settings.font || '', height: 20, letter_spacing: 0, curve: 'straight', monogram: 'none'}});
+  const start = item ? copy(item) : newItem('text', {settings: {text: '', font: app.settings.font || '', height: 20, letter_spacing: 0, curve: 'straight', monogram: 'none', line: usualLine()}});
   const base = app.editor?.project || newProject(app.settings.defaults);
   const settings = textSettings(start);
   start.settings = settings;
   const project = {...copy(base), id: `text-${newId()}`, share_threads: 'exact', items: [{...start, x: 0, y: 0, rotation: 0, mirrored: false, hidden: false}]};
   const monogram = settings.monogram !== 'none';
   const letters = {first: '', middle: '', last: ''};
-  if (monogram) MONOGRAMS[settings.monogram]?.roles.forEach((role, index) => { letters[role] = [...settings.text][index]?.trim() || ''; });
+  if (monogram) MONOGRAMS[settings.monogram]?.roles.forEach((role, index) => { letters[role] = [...settings.text][index]?.trim().toUpperCase() || ''; });
   const {[FRAME_COLOR]: frameThread = null, ...letterThreads} = start.colors || {};
   draft = {
     // what was chosen on purpose
-    height: item ? settings.height : 0, fonts: {},
+    height: item ? settings.height : 0, line: '', fonts: {},
     isNew, at, original: item, filter: 'all', search: '', sample: settings.text, waiting: false,
     // threads in the order of the colors of the font, so they stay when another font is chosen
     threads: Object.values(letterThreads).filter(Boolean),
@@ -75,6 +78,9 @@ export function openLettering({item = null, at = null} = {}) {
     }, {colors: {[FRAME_COLOR]: FRAME_COLOR}}),
   };
   if (isNew && app.settings.text_thread) draft.threads = [app.settings.text_thread];
+  // a thick line has another size which looks good
+  const font = isNew && fontOf(settings.font);
+  if (font?.bold) letter().settings.height = heightFor(withLine(font, settings.line));
   if (settings.text) draft.session.stitch();
   openDialog({label: isNew ? 'Add a name or monogram' : 'Edit the text', class: 'lettering', stays: true, content: Lettering, onClose: () => {
     draft?.session.close();
@@ -84,6 +90,24 @@ export function openLettering({item = null, at = null} = {}) {
 }
 
 const letter = () => draft.session.project.items[0];
+const fontOf = (id) => app.fonts?.find((font) => font.id === id);
+// A thick line needs other sizes
+const withLine = (font, line) => (line === 'bold' && font?.bold ? {...font, ...font.bold} : font);
+
+// The line for fonts of single lines: the one of this text, or the one which was used last as long as the text has another kind of font
+function chosenLine() {
+  const {font, line} = textSettings(letter());
+  return draft.line || (fontOf(font)?.bold ? line : usualLine());
+}
+
+const hasSmallLetters = ({font, monogram}) => !fontOf(font)?.capitals_only && !MONOGRAMS[monogram]?.own;
+
+// The letters of a monogram in the order in which they are shown, as they will be stitched
+function lettersOf(settings) {
+  const isSmall = settings.small_letters && hasSmallLetters(settings);
+  return (MONOGRAMS[settings.monogram] || MONOGRAMS.classic).roles.map((role) => (isSmall ? draft.letters[role].toLowerCase() : draft.letters[role]));
+}
+
 // Some letters are in no font, for example Russian ones
 const hasNothing = () => draft.session.current && !draft.session.preview.blocks.length;
 
@@ -129,9 +153,12 @@ const showSamples = debounce(() => {
 
 function set(values, when = 'later') {
   const project = copy(draft.session.project);
-  Object.assign(project.items[0].settings, values);
+  const {settings} = project.items[0];
+  const {text} = settings;
+  Object.assign(settings, values);
+  if (draft.mode === 'monogram') settings.text = lettersOf(settings).join('');
   draft.session.setProject(project, when);
-  if ('text' in values) showSamples();
+  if (settings.text !== text) showSamples();
 }
 
 // The original colors, the one of the frame comes last
@@ -161,7 +188,15 @@ const heightFor = (font) => round(clamp(draft.height || font.size || textSetting
 
 function useFont(font) {
   draft.fonts[draft.mode] = font.id;
-  set({font: font.id, height: heightFor(font)}, 'now');
+  draft.line = chosenLine();
+  set({font: font.id, height: heightFor(withLine(font, draft.line)), ...(font.bold && {line: draft.line})}, 'now');
+}
+
+function changeLine(line) {
+  const {font, height} = textSettings(letter());
+  const {min, max} = withLine(fontOf(font), line);
+  draft.line = line;
+  set({line, height: clamp(height, min, max)}, 'now');
 }
 
 async function finish() {
@@ -181,6 +216,7 @@ async function finish() {
   paintThreads();
   const {settings, colors, id} = letter();
   setSetting('font', settings.font);
+  if (fontOf(settings.font)?.bold) setSetting('line', textSettings(letter()).line);
   setSetting('text_thread', draft.threads[0] || null);
   const known = session.problem ? null : session.scene.known.get(id);
   closeDialog();
@@ -212,8 +248,8 @@ function findPlace(editor, item) {
   const box = editor.scene.around([item]);
   const room = bestArea(freeAreas(hoop, there), box);
   const factor = room ? factorFor(box, room) : 0;
-  const {height, font: id} = item.settings;
-  const smallest = Math.max(app.fonts?.find((font) => font.id === id)?.min || 0, fabricOf(editor.project).min_letter_height || 0, height / 2);
+  const {height, font, line} = item.settings;
+  const smallest = Math.max(withLine(fontOf(font), line)?.min || 0, fabricOf(editor.project).min_letter_height || 0, height / 2);
   if (factor < 1 && height * factor < smallest) {
     // at least at the edge of the hoop
     const [area] = freeAreas(hoop, null);
@@ -243,7 +279,7 @@ function Lettering() {
     settings.height = letter().settings.height = heightFor(fonts[0]);
   }
   const own = mode === 'monogram' && MONOGRAMS[settings.monogram]?.own;
-  const font = own ? CIRCLE_SIZE : fonts.find((entry) => entry.id === settings.font);
+  const font = own ? CIRCLE_SIZE : withLine(fontOf(settings.font), settings.line);
   const info = session.preview?.items[letter().id];
   const size = info && session.preview.blocks.length && settings.text.trim() ? session.scene.box(letter()) : null;
   const {hoop} = session.project;
@@ -255,6 +291,7 @@ function Lettering() {
       h('div', {class: 'lettering-form'},
         Segmented({label: 'Kind', value: mode, options: [['name', 'Name'], ['monogram', 'Monogram']], onChange: changeMode}),
         mode === 'name' ? NameInput(settings) : MonogramInput(settings),
+        font?.bold && h('div', {class: 'row'}, h('span', null, 'Line'), Segmented({label: 'Line', value: settings.line, compact: true, options: LINES, onChange: changeLine})),
         Slider({
           label: 'Letter height', value: settings.height, min: font?.min || 5, max: font?.max || 60, step: 0.5, text: unit() === 'mm' ? `${settings.height} mm` : `${inches(settings.height)} in`,
           onInput: (height) => { draft.height = height; set({height}, 'no'); }, onChange: (height) => set({height}, 'now'),
@@ -292,7 +329,10 @@ function changeMode(mode) {
   draft.mode = mode;
   // most fonts for names don't look good as a monogram
   const font = app.fonts?.find((entry) => (draft.fonts[mode] ? entry.id === draft.fonts[mode] : mode === 'name' || entry.monogram));
-  if (font) Object.assign(letter().settings, {font: font.id, height: heightFor(font)});
+  if (font) {
+    draft.line = chosenLine();
+    Object.assign(letter().settings, {font: font.id, height: heightFor(withLine(font, draft.line)), ...(font.bold && {line: draft.line})});
+  }
   draft.filter = mode === 'monogram' && app.fonts?.some((font) => font.monogram) ? 'monogram' : 'all';
   if (mode === 'monogram') {
     const {text} = textSettings(letter());
@@ -322,9 +362,9 @@ function changeMonogram(kind) {
   const {letters} = draft;
   // one big letter: whatever there is
   if (kind === 'single') letters.last ||= letters.first;
-  const {font} = textSettings(letter());
-  const height = heightFor(MONOGRAMS[kind].own ? CIRCLE_SIZE : app.fonts?.find((entry) => entry.id === font) || CIRCLE_SIZE);
-  set({text: MONOGRAMS[kind].roles.map((role) => letters[role]).join(''), monogram: kind, curve: 'straight', letter_spacing: 0, height}, 'now');
+  const {font, line} = textSettings(letter());
+  const height = heightFor(MONOGRAMS[kind].own ? CIRCLE_SIZE : withLine(fontOf(font), line) || CIRCLE_SIZE);
+  set({monogram: kind, curve: 'straight', letter_spacing: 0, height}, 'now');
 }
 
 function NameInput(settings) {
@@ -347,14 +387,15 @@ function MonogramInput(settings) {
   const {letters} = draft;
   const type = (role, index) => (event) => {
     const value = [...event.target.value].pop()?.toUpperCase().trim() || '';
-    event.target.value = value;
     letters[role] = value;
-    set({text: kind.roles.map((other) => letters[other]).join('')});
+    event.target.value = lettersOf(settings)[index];
+    set({});
     if (value) event.target.closest('.monogram').querySelectorAll('input')[index + 1]?.select();
   };
+  const shown = lettersOf(settings);
   const inputs = kind.roles.map((role, index) => h('label', {key: `${role} ${index}`, class: classes('monogram-letter', kind.middle && index === 1 && 'middle')},
     h('input', {
-      type: 'text', value: letters[role], 'data-first': index === 0 ? true : undefined, autocomplete: 'off', spellcheck: 'false', onInput: type(role, index),
+      type: 'text', value: shown[index], 'data-first': index === 0 ? true : undefined, autocomplete: 'off', spellcheck: 'false', onInput: type(role, index),
       onKeydown: (event) => event.key === 'Enter' && finish(), onFocus: (event) => event.target.select(),
     }), h('span', null, kind.labels[index])));
   return h('div', {class: 'monogram-form', key: 'monogram'},
@@ -362,6 +403,9 @@ function MonogramInput(settings) {
       type: 'button', key: id, role: 'radio', title: name, 'aria-label': name, 'aria-checked': String(id === settings.monogram), tabindex: id === settings.monogram ? 0 : -1, onClick: () => { changeMonogram(id); focusText(); },
     }, MonogramPicture(id)))),
     h('div', {class: classes('monogram', `letters-${kind.roles.length}`)}, settings.monogram === 'pair' ? [inputs[0], h('b', {key: 'and'}, '&'), inputs[1]] : inputs),
+    hasSmallLetters(settings) && h('div', {class: 'row'}, h('span', null, 'Letters'), Segmented({
+      label: 'Letters', value: settings.small_letters ? 'small' : 'capital', compact: true, options: [['capital', 'ABC'], ['small', 'abc']], onChange: (size) => set({small_letters: size === 'small'}, 'now'),
+    })),
     h('div', {class: 'row stacked'}, h('span', null, 'Frame'), h('div', {class: 'frames', role: 'radiogroup', 'aria-label': 'Frame', onKeydown: arrowKeys}, Object.entries(FRAMES).map(([id, name]) => h('button', {
       type: 'button', key: id, role: 'radio', title: name, 'aria-label': name, 'aria-checked': String(id === settings.frame), tabindex: id === settings.frame ? 0 : -1, onClick: () => set({frame: id}, 'now'),
     }, FramePicture(id))))));
@@ -444,7 +488,8 @@ function usedThreads() {
 function FontList(fonts, settings) {
   const styles = [...new Set(fonts.flatMap((font) => font.styles || []))].filter((style) => style !== 'monogram');
   const chips = [['all', 'All'], ...(fonts.some((font) => font.monogram) ? [['monogram', 'Monogram']] : []), ...styles.map((style) => [style, STYLE_NAMES[style] || style[0].toUpperCase() + style.slice(1)])];
-  const text = shorten(draft.sample.split('\n')[0].trim() || (draft.mode === 'monogram' ? 'ABC' : 'Emma'), 18);
+  const text = shorten(draft.sample.split('\n')[0].trim() || (draft.mode === 'name' ? 'Emma' : settings.small_letters ? 'abc' : 'ABC'), 18);
+  const line = chosenLine();
   const words = draft.search.trim().toLowerCase();
   const shown = fonts.filter((font) => (draft.filter === 'all' || (draft.filter === 'monogram' ? font.monogram : font.styles?.includes(draft.filter))) && font.name.toLowerCase().includes(words));
   const range = (font) => (unit() === 'mm' ? `${Math.round(font.min)}–${Math.round(font.max)} mm` : `${inches(font.min)}–${inches(font.max)} in`);
@@ -460,12 +505,12 @@ function FontList(fonts, settings) {
       !fonts.length && h('p', {class: 'nothing'}, 'Loading the fonts…'),
       fonts.length > 0 && !shown.length && h('p', {class: 'nothing'}, 'No font like this'),
       shown.map((font) => h('button', {
-        type: 'button', key: font.id, role: 'radio', class: 'font', 'aria-checked': String(font.id === settings.font), 'aria-label': `${font.name}, ${range(font)}`,
+        type: 'button', key: font.id, role: 'radio', class: 'font', 'aria-checked': String(font.id === settings.font), 'aria-label': `${font.name}, ${range(withLine(font, line))}`,
         tabindex: font.id === settings.font || (font === shown[0] && !shown.some((other) => other.id === settings.font)) ? 0 : -1,
         onClick: () => useFont(font), onDblclick: finish,
       }, h('span', {class: 'font-sample'}, h('img', {
-        key: text, 'data-source': api.fontSampleUrl(font.id, text), ref: watchImage, alt: '', draggable: 'false', onLoad: (event) => event.target.classList.add('ready'), onError: (event) => event.target.classList.add('failed'),
-      })), h('span', {class: 'font-name'}, h('b', null, font.name), h('span', null, range(font))))))];
+        key: font.bold ? `${line} ${text}` : text, 'data-source': api.fontSampleUrl(font.id, text, font.bold ? line : 'thin'), ref: watchImage, alt: '', draggable: 'false', onLoad: (event) => event.target.classList.add('ready'), onError: (event) => event.target.classList.add('failed'),
+      })), h('span', {class: 'font-name'}, h('b', null, font.name), h('span', null, range(withLine(font, line)))))))];
 }
 
 function fontKeys(event) {

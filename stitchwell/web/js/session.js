@@ -35,7 +35,7 @@ export function newItem(type, values = {}) {
 
 // The style is always saved: the page starts photos in another one, see setUpPictures
 export const pictureSettings = (item) => ({style: 'filled', color_count: 6, background: 'auto', detail: 0.5, crop: null, border: false, angles: {}, ...item.settings});
-export const textSettings = (item) => ({text: '', font: '', height: 20, letter_spacing: 0, line_spacing: 1, align: 'center', curve: 'straight', curve_amount: 0.5, monogram: 'none', frame: 'none', ...item.settings});
+export const textSettings = (item) => ({text: '', font: '', height: 20, letter_spacing: 0, line_spacing: 1, align: 'center', curve: 'straight', curve_amount: 0.5, monogram: 'none', frame: 'none', small_letters: false, line: 'thin', ...item.settings});
 export const itemName = (item) => item.name || (item.type === 'text' ? textSettings(item).text.replace(/\s+/g, ' ') : '') || {picture: 'Picture', design: 'Design', text: 'Name'}[item.type];
 
 // A project is called like the first thing in it, until somebody gives it another name

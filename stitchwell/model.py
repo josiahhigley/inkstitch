@@ -101,6 +101,10 @@ class TextSettings:
     monogram: str = "none"
     # "none", "circle", "double", "diamond", "laurel" or "scallop"
     frame: str = "none"
+    # a monogram of small letters, if the font has some
+    small_letters: bool = False
+    # "thin", or "bold": thick stitches as if made by hand.  Only for fonts of single lines, see bold_sizes in fonts.py.
+    line: str = "thin"
 
 
 @dataclass

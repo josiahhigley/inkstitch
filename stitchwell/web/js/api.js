@@ -77,5 +77,5 @@ export const api = {
   thumbnailUrl: (file) => withToken(`/api/files/${part(file)}/thumbnail`),
   pictureUrl: (file) => withToken(`/api/files/${part(file)}/picture`),
   projectThumbnailUrl: (project) => withToken(`/api/projects/${part(project.id)}/thumbnail?changed=${part(project.changed || '')}`),
-  fontSampleUrl: (font, text) => withToken(`/api/fonts/${part(font)}/sample?text=${part(text)}`),
+  fontSampleUrl: (font, text, line = 'thin') => withToken(`/api/fonts/${part(font)}/sample?text=${part(text)}${line === 'thin' ? '' : `&line=${part(line)}`}`),
 };

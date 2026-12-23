@@ -255,6 +255,12 @@ class ContractTest(ServerTest):
         image = Image.open(BytesIO(answer.content))
         self.assertIn("A", image.getbands())
 
+        by_id = {font["id"]: font for font in fonts}
+        self.assertIsNone(by_id["magnolia_KOR"]["bold"])
+        self.assertEqual({"size", "min", "max", "note"}, set(by_id["learning_curve"]["bold"]))
+        thin, bold = (self.call("GET", f"/api/fonts/learning_curve/sample?text=Emma{line}&token={self.token}").content for line in ("", "&line=bold"))
+        self.assertNotEqual(thin, bold)
+
     def test_projects(self) -> None:
         project = self.design(project_id="contract")
         self.ok("POST", "/api/stitch", project)

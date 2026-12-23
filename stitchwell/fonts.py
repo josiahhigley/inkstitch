@@ -8,7 +8,7 @@
 This module needs only the standard library, because the installer reads the list of folders too.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Tuple
 
 
@@ -41,15 +41,33 @@ class FontInfo:
     # better threads than the colors in the font: pairs of old and new color
     threads: Tuple[Tuple[str, str], ...] = ()
     note: str = ""
+    # Only fonts which are made of nothing but single lines have this: the smallest, a good and the largest height with thick lines
+    bold_sizes: Tuple[float, ...] = ()
+    # the lines are thick and look as if they were stitched by hand, see hand_stitches.py
+    bold: bool = False
+    # punctuation and accents which the font doesn't have come from this one, "" for a usual one
+    companion: str = ""
 
+    def with_bold_lines(self) -> "FontInfo":
+        """The same font with thick lines.  Other fonts stay as they are.  What thin lines need to be seen is not true for these."""
+        if not self.bold_sizes:
+            return self
+        smallest, size, largest = self.bold_sizes
+        return replace(self, min=smallest, size=size, max=largest, note="", bold=True, companion=LINE_COMPANION)
+
+
+THIN_NOTE = "Single lines like fine handwriting. Pretty on smooth fabric, but it sinks into towels."
+# has every sign and accent, all of them as single lines
+LINE_COMPANION = "allegria20"
 
 FONTS: List[FontInfo] = [
     FontInfo("auberge_marif", "Auberge", "script", 12, 75, 33.8, 20, script=True, monogram=True),
     FontInfo("montecarlo", "Monte Carlo", "script", 16, 100, 29.0, 24, script=True, monogram=True),
     FontInfo("magnolia_KOR", "Magnolia", "script bold", 12, 60, 19.8, 20, script=True, monogram=True),
     FontInfo("stebor_AGS", "Bistro", "script bold", 11, 45, 19.8, 20, script=True, monogram=True),
-    FontInfo("sacramarif", "Sacramento", "script line", 12, 40, 16.4, 24, script=True,
-             note="Single lines like fine handwriting. Pretty on smooth fabric, but it sinks into towels."),
+    FontInfo("sacramarif", "Sacramento", "script line", 12, 40, 16.4, 24, script=True, monogram=True, note=THIN_NOTE, bold_sizes=(14, 20, 60)),
+    FontInfo("nick_ainley", "Handwriting", "script line", 9, 40, 6.2, 20, script=True, monogram=True, note=THIN_NOTE, bold_sizes=(9, 14, 60),
+             companion=LINE_COMPANION),
     FontInfo("monicha", "Monicha", "script", 14, 55, 20.7, 22, script=True, monogram=True),
     FontInfo("pacificlo", "Pacific", "script bold", 13, 55, 17.1, 20, script=True),
     FontInfo("chopin", "Chopin", "script", 20, 100, 40.2, 26, script=True, monogram=True),
@@ -59,10 +77,9 @@ FONTS: List[FontInfo] = [
     FontInfo("mam_script", "Brush", "script", 12, 60, 22.7, 20, script=True),
     FontInfo("marifenda", "Marifenda", "script bold", 9, 55, 48.4, 20, script=True),
     FontInfo("digory_doodles_bean", "Doodles", "script", 13, 85, 18.3, 22, script=True),
-    FontInfo("learning_curve", "School script", "script line kids", 14, 30, 16.7, 20, script=True,
-             note="Single lines like the handwriting in school. It sinks into towels."),
-    FontInfo("allegria20", "Allegria line", "script line", 12, 34, 16.9, 20, script=True,
-             note="Single lines like fine handwriting. Pretty on smooth fabric, but it sinks into towels."),
+    FontInfo("learning_curve", "School script", "script line kids", 14, 30, 16.7, 20, script=True, monogram=True,
+             note="Single lines like the handwriting in school. It sinks into towels.", bold_sizes=(12, 16, 60)),
+    FontInfo("allegria20", "Allegria line", "script line", 12, 34, 16.9, 20, script=True, monogram=True, note=THIN_NOTE, bold_sizes=(11, 16, 60)),
     FontInfo("ags_garamond_latin_grec", "Garamond italic", "serif classic", 11, 55, 19.2, 20, monogram=True),
     FontInfo("apex_simple_AGS", "Book", "serif classic", 10, 75, 32.8, 20, monogram=True),
     FontInfo("dejavufont", "Classic serif", "serif classic", 10, 65, 16.8, 20, monogram=True),

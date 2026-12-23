@@ -15,9 +15,10 @@ from unittest import TestCase
 
 import cv2
 import numpy as np
+from lib.stitch_plan.stitch_group import StitchGroup
 from lib.svg import PIXELS_PER_MM
 from shapely.affinity import scale as scaled
-from shapely.geometry import MultiPolygon, box
+from shapely.geometry import MultiLineString, MultiPolygon, box
 from stitchwell import lettering
 from stitchwell.artwork import Artwork
 from stitchwell.engine import Engine
@@ -28,6 +29,7 @@ from stitchwell.lettering import Letter, StitchedText, initials, layout, sample,
 from stitchwell.model import Item, Project, TextSettings
 
 SCRIPT, SERIF, BLOCK = "magnolia_KOR", "venezia", "cyrillic"
+LINES = [font.id for font in FONTS if font.bold_sizes]
 
 
 def stitched(text: str, font: str = SCRIPT, fabric: str = "cotton", **settings: object) -> StitchedText:
@@ -55,13 +57,18 @@ def points(text: StitchedText) -> np.ndarray:
     return np.array([(stitch.x, stitch.y) for layer in text.layers for group in layer.groups for stitch in group.stitches]) / PIXELS_PER_MM
 
 
+def lengths(group: StitchGroup) -> np.ndarray:
+    """Of the stitches in mm."""
+    return np.hypot(*np.diff([(stitch.x, stitch.y) for stitch in group.stitches], axis=0).T) / PIXELS_PER_MM
+
+
 def no_pictures(item: Item, fabric: Fabric) -> Artwork:
     raise AssertionError("There are only letters")
 
 
 class CatalogueTest(TestCase):
     def test_choice(self) -> None:
-        self.assertTrue(40 <= len(FONTS) <= 60, len(FONTS))
+        self.assertTrue(40 <= len(FONTS) <= 61, len(FONTS))
         self.assertEqual(len(FONTS), len({font.id for font in FONTS}))
         self.assertEqual(len(FONTS), len({font.name for font in FONTS}))
         # scripts and classic letters for names come first
@@ -215,6 +222,108 @@ class TextTest(TestCase):
         self.assertLess(process_time() - start, 1.5)
 
 
+class HandStitchedTest(TestCase):
+    """Fonts of single lines can have thick ones, which look as if they were stitched by hand."""
+
+    def test_fonts(self) -> None:
+        for font in FONTS:
+            file = font_file(font.id)
+            glyphs = [glyph for glyph in map(file.glyph, "ABCMRSabcegmrsx") if glyph]
+            only_lines = all(not stroke.is_satin and not stroke.filled for glyph in glyphs for stroke in glyph.strokes)
+            # the flowers of this one are lines too
+            self.assertEqual(only_lines and font.id != "paquerette", bool(font.bold_sizes), font.id)
+            if font.bold_sizes:
+                smallest, size, largest = font.bold_sizes
+                self.assertTrue(8 < smallest < size < largest)
+        page = {font["id"]: font["bold"] for font in lettering.catalogue()}
+        self.assertEqual(LINES, [font for font in page if page[font]])
+        self.assertEqual({"size", "min", "max", "note"}, set(page["learning_curve"]))
+        self.assertIsNone(page[SCRIPT])
+
+    def test_thin_lines_stay_as_they_are(self) -> None:
+        """Nothing may change in the projects which are there already."""
+        for font, stitches, thread in (("sacramarif", 172, 236.2), ("learning_curve", 514, 754.1), ("allegria20", 613, 822.7)):
+            text = stitched("Emma", font=font)
+            groups = [group for layer in text.layers for group in layer.groups]
+            self.assertEqual(stitches, sum(len(group.stitches) for group in groups))
+            self.assertAlmostEqual(thread, float(sum(lengths(group).sum() for group in groups)), delta=0.1)
+            np.testing.assert_array_equal(points(text), points(stitched("Emma", font=font, line="thin")))
+
+    def test_other_fonts_ignore_it(self) -> None:
+        for font in (SCRIPT, "digory_doodles_bean", "paquerette"):
+            np.testing.assert_array_equal(points(stitched("Emma", font=font)), points(stitched("Emma", font=font, line="bold")))
+
+    def test_width(self) -> None:
+        for font in LINES:
+            for height in (14, 40):
+                text = stitched("l", font=font, height=height, line="bold")
+                line = box(*text.layers[0].shape.bounds)
+                needle = points(text) * PIXELS_PER_MM
+                # the threads fill the line: this much thread for each mm² of it
+                density = sum(lengths(group).sum() for group in text.layers[0].groups) / (text.layers[0].shape.area / PIXELS_PER_MM ** 2)
+                self.assertTrue(3.5 < density < 7, (font, height, density))
+                self.assertTrue(line.buffer(2).contains(box(*needle.min(axis=0), *needle.max(axis=0))))
+
+    def test_the_machine_can_stitch_it(self) -> None:
+        for font in LINES:
+            info = lettering.get_font(font).with_bold_lines()
+            for height in (info.min, 24, info.max):
+                for character in "ABGKQWaegikmswz&!?.,-éöñ27":
+                    [letter] = lettering._letters(info, character, height, lettering.Remarks())
+                    with self.subTest(font=font, height=height, character=character):
+                        for groups in lettering._thick_lines(letter.glyph.strokes, letter).values():
+                            for group in groups:
+                                self.assertGreater(lengths(group).min(), 0.4)
+                                self.assertLess(lengths(group).max(), 3)
+                                needle = np.array([(stitch.x, stitch.y) for stitch in group.stitches]) / PIXELS_PER_MM
+                                same_hole = np.hypot(*(needle[:, None] - needle).transpose(2, 0, 1)) < 0.05
+                                self.assertLessEqual(same_hole.sum(axis=1).max(), 5)
+
+    def test_small_letters_are_easy_to_read(self) -> None:
+        """The threads stay near the line of the font, also in curves."""
+        for font in LINES:
+            info = lettering.get_font(font).with_bold_lines()
+            for character in "aeosg":
+                [letter] = lettering._letters(info, character, info.min, lettering.Remarks())
+                thread = MultiLineString([[(stitch.x, stitch.y) for stitch in group.stitches]
+                                          for groups in lettering._thick_lines(letter.glyph.strokes, letter).values() for group in groups])
+                self.assertTrue(letter.shape.buffer(0.4 * PIXELS_PER_MM).contains(thread), (font, character))
+
+    def test_dots(self) -> None:
+        for font in LINES:
+            for height in (14, 40):
+                text = stitched("i", font=font, height=height, line="bold")
+                _stem, *dot = sorted((np.ptp(np.array([(stitch.x, stitch.y) for stitch in group.stitches]), axis=0).max() / PIXELS_PER_MM
+                                      for group in text.layers[0].groups), reverse=True)
+                self.assertTrue(dot and 0.9 < dot[-1] < 6, (font, height, dot))
+        # signs which are as small as dots stay what they are
+        plus = points(stitched("+", font="sacramarif", height=14, line="bold"))
+        self.assertGreater(np.ptp(plus, axis=0).min(), 4.5)
+
+    def test_signs_of_another_font_have_the_same_line(self) -> None:
+        for font in ("nick_ainley", "sacramarif"):
+            for character in '"-.ñå':
+                [letter] = placed(character, font=font, line="bold")
+                self.assertTrue(letter.info.bold)
+                self.assertFalse(any(stroke.is_satin or stroke.filled for stroke in letter.glyph.strokes), (font, character))
+
+    def test_smallest_height(self) -> None:
+        cotton = get_fabric("cotton")
+        for font in LINES:
+            info = lettering.get_font(font)
+            self.assertEqual(info.bold_sizes[0], lettering.smallest_height(TextSettings("Emma", font, line="bold"), cotton))
+            self.assertEqual(info.min, lettering.smallest_height(TextSettings("Emma", font), cotton))
+
+    def test_only_rough_fabric_hides_it(self) -> None:
+        self.assertEqual([], stitched("Emma", font="learning_curve", line="bold").notes)
+        self.assertRegex(stitched("Emma", font="learning_curve", line="bold", fabric="towel").notes[0], "Towel.*hide a part of the line")
+        self.assertEqual([], stitched("Emma", font="learning_curve", fabric="towel").notes)
+
+    def test_joined_letters_are_not_cut(self) -> None:
+        for font in ("learning_curve", "sacramarif"):
+            self.assertEqual(0, trims(stitched("mama", font=font, line="bold")), font)
+
+
 class FabricTest(TestCase):
     def test_wider_on_stretchy_fabric(self) -> None:
         """A tall letter I is one satin column."""
@@ -311,6 +420,22 @@ class MonogramTest(TestCase):
     def test_pair(self) -> None:
         self.assertEqual(["E", "&", "L"], names(placed("Emma Liam", font=SERIF, monogram="pair")))
 
+    def test_small_letters(self) -> None:
+        for monogram, expected in (("classic", "esm"), ("same", "esm"), ("single", "e"), ("pair", "e&s")):
+            letters = placed("ESM", font="learning_curve", monogram=monogram, small_letters=True)
+            self.assertEqual(list(expected), names(letters))
+            # they stand on a line like in a word
+            self.assertEqual(1, len({round(letter.matrix[1, 2], 3) for letter in letters}))
+        self.assertEqual(list("ESM"), names(placed("esm", font="learning_curve", monogram="same")))
+        np.testing.assert_allclose(points(stitched("ems", font="learning_curve", line="bold")),
+                                   points(stitched("EMS", font="learning_curve", line="bold", monogram="same", small_letters=True)))
+
+    def test_no_small_letters(self) -> None:
+        """Some fonts and the circle only have capital letters."""
+        for settings in ({"font": "emilio_20", "monogram": "classic"}, {"monogram": "circle"}):
+            capitals, small = (points(stitched("ESM", height=60, small_letters=small, **settings)) for small in (False, True))
+            np.testing.assert_array_equal(capitals, small)
+
     def test_circle_letters(self) -> None:
         letters = placed("WAO", monogram="circle", height=50)
         self.assertEqual(["W.init", "A.medi", "O.fina"], names(letters))
@@ -364,6 +489,13 @@ class SampleTest(TestCase):
         solid = image[image[..., 3] == 255]
         self.assertGreater(len(solid), 1000)
         np.testing.assert_allclose(np.median(solid[:, :3], axis=0), (0x55, 0x33, 0xaa), atol=1)
+
+    def test_line(self) -> None:
+        """The pictures show the line which will be stitched."""
+        for font in LINES:
+            thin, bold = (self.read(sample(font, "Emma", 88, line=line))[..., 3].sum() / 255 for line in ("thin", "bold"))
+            self.assertGreater(bold, 1.25 * thin, font)
+        self.assertEqual(sample(SCRIPT, "Emma", 88), sample(SCRIPT, "Emma", 88, line="bold"))
 
     def test_widest(self) -> None:
         self.assertLessEqual(self.read(sample(SCRIPT, "Happy Birthday Charlotte", 88, max_width_px=400)).shape[1], 401)

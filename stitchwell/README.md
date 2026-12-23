@@ -24,6 +24,7 @@ If Terminal says "Possible malware, Paste blocked", click Paste Anyway. macOS 26
 | `digitize/` | picture → `Artwork` (shapes which can be stitched, see `artwork.py`) |
 | `designs.py` | embroidery files |
 | `lettering.py`, `fonts.py`, `glyphs.py` | names and monograms, the fonts which are offered, reading the font files |
+| `hand_stitches.py` | fonts of single lines as thick lines which look like stitched by hand |
 | `fabrics.py` | settings for each fabric |
 | `engine.py` | project → stitches in the order with the fewest thread changes |
 | `machine.py` | thread colors, limits and files of the machine |
@@ -159,7 +160,12 @@ styles after the preview.
 The converter tells its stage with `progress.stage("Finding the colors of {name}", 0.3)`.
 
 `GET /api/fonts` → `{"fonts": [{"id", "name", "size", "min", "max" (capital letter height in mm), "styles": ["script", "bold", ...],
-"monogram": bool, "script": bool, "capitals_only": bool, "colors": number of threads, "note": ""}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
+"monogram": bool, "script": bool, "capitals_only": bool, "colors": number of threads, "note": "",
+"bold": null | {"size", "min", "max", "note"}}]}`, the best ones first. `GET /api/fonts/<id>/sample?text=Emma` → PNG with transparent background.
+
+Fonts which are made of single lines have `bold`: with `"line": "bold"` in the settings of a text ("thin" without it) the line is about 1 mm
+wide, with long stitches like made by hand, and these sizes are used. Other fonts ignore it. `sample?text=Emma&line=bold` shows it.
+A monogram has capital letters, and with `"small_letters": true` small ones, but not in a circle and not with a font which is `capitals_only`.
 
 `GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}], "problem": ""}`, `GET|PUT|DELETE /api/projects/<id>`,
 `GET /api/projects/<id>/thumbnail`. The page saves after every change (PUT), there is no save button. Deleted projects go to the trash
