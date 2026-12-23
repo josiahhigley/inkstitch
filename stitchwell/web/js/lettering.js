@@ -35,6 +35,11 @@ const FRAMES = {none: 'No frame', circle: 'Circle', double: 'Double circle', dia
 const FRAME_COLOR = '#000001';
 // The letters of the circle are not in the list of fonts
 const CIRCLE_SIZE = {min: 25, max: 120, size: 50};
+// Like in lettering.py: the letters next to the big one, compared to it, and the height which is readable on every fabric
+const SIDE_LETTERS = 0.66;
+const BIG_LETTERS = 30;
+// A monogram with a big letter is about so many times as wide as it is high
+const CLASSIC_WIDTH = 2.5;
 // For fonts which are made of single lines.  The thick line is what makes them easy to see, so it is the one to start with.
 const LINES = [['thin', 'Thin'], ['bold', 'Hand-stitched']];
 const usualLine = () => app.settings.line || 'bold';
@@ -78,9 +83,9 @@ export function openLettering({item = null, at = null} = {}) {
     }, {colors: {[FRAME_COLOR]: FRAME_COLOR}}),
   };
   if (isNew && app.settings.text_thread) draft.threads = [app.settings.text_thread];
-  // a thick line has another size which looks good
   const font = isNew && fontOf(settings.font);
-  if (font?.bold) letter().settings.height = heightFor(withLine(font, settings.line));
+  // a thick line has another size which looks good
+  if (font) letter().settings.height = heightFor(font.bold ? withLine(font, settings.line) : {...font, size: settings.height});
   if (settings.text) draft.session.stitch();
   openDialog({label: isNew ? 'Add a name or monogram' : 'Edit the text', class: 'lettering', stays: true, content: Lettering, onClose: () => {
     draft?.session.close();
@@ -192,8 +197,21 @@ function keptNotes({id, notes = {}}) {
   return Object.fromEntries(places.map(([place, source, note]) => [place || source, note]));
 }
 
-// The height is the best one for the font, until another one was chosen
-const heightFor = (font) => round(clamp(draft.height || font.size || textSettings(letter()).height, font.min, font.max), 1);
+// The smallest height which the checks don't call very small.  smallest_height in lettering.py has the same rule.
+function readableHeight({min}, monogram, {fabric, hoop}) {
+  const isClassic = monogram === 'classic';
+  const onCotton = min / (isClassic ? SIDE_LETTERS : 1);
+  const [here, cotton] = [fabric, 'cotton'].map((id) => fabricOf({fabric: id}).min_letter_height);
+  const height = Math.round(Math.max(onCotton, Math.min(onCotton * here / cotton, BIG_LETTERS)));
+  // some fonts are made for one very big letter: three of them which are too large for the hoop are worse than small ones
+  return isClassic && height * CLASSIC_WIDTH > Math.max(hoop.width, hoop.height) ? min : height;
+}
+
+// The height is the best one for the font which is easy to read, until another one was chosen
+function heightFor(font, monogram = textSettings(letter()).monogram) {
+  const readable = readableHeight(font, monogram, draft.session.project);
+  return clamp(draft.height || Math.max(font.size || textSettings(letter()).height, readable), font.min, Math.max(font.max, readable));
+}
 
 function useFont(font) {
   draft.fonts[draft.mode] = font.id;
@@ -203,10 +221,9 @@ function useFont(font) {
 
 function changeLine(line) {
   const {font, height} = textSettings(letter());
-  const {min, max} = withLine(fontOf(font), line);
   draft.line = line;
   // the height which was chosen comes back with the line it was chosen for
-  set({line, height: clamp(draft.height || height, min, max)}, 'now');
+  set({line, height: heightFor({...withLine(fontOf(font), line), size: height})}, 'now');
 }
 
 async function finish() {
@@ -264,8 +281,11 @@ function findPlace(editor, item) {
   const box = editor.scene.around([item]);
   const room = bestArea(freeAreas(hoop, there), box);
   const factor = room ? factorFor(box, room) : 0;
-  const {height, font, line} = item.settings;
-  const smallest = Math.max(withLine(fontOf(font), line)?.min || 0, fabricOf(editor.project).min_letter_height || 0, height / 2);
+  const {height, font, line, monogram} = item.settings;
+  const sizes = MONOGRAMS[monogram]?.own ? CIRCLE_SIZE : withLine(fontOf(font), line);
+  // the letters at the sides of a monogram are smaller, so it can't get as small as a name
+  const readable = sizes && monogram !== 'none' ? readableHeight(sizes, monogram, editor.project) : sizes?.min || 0;
+  const smallest = Math.max(readable, fabricOf(editor.project).min_letter_height, height / 2);
   if (factor < 1 && height * factor < smallest) {
     // at least at the edge of the hoop
     const [area] = freeAreas(hoop, null);
@@ -296,6 +316,8 @@ function Lettering() {
   }
   const own = mode === 'monogram' && MONOGRAMS[settings.monogram]?.own;
   const font = own ? CIRCLE_SIZE : withLine(fontOf(settings.font), settings.line);
+  // on a towel some letters have to be higher than usual
+  const highest = font && Math.max(font.max, readableHeight(font, settings.monogram, session.project));
   const info = session.preview?.items[letter().id];
   const size = info && session.preview.blocks.length && settings.text.trim() ? session.scene.box(letter()) : null;
   const {hoop} = session.project;
@@ -309,7 +331,7 @@ function Lettering() {
         mode === 'name' ? NameInput(settings) : MonogramInput(settings),
         font?.bold && h('div', {class: 'row'}, h('span', null, 'Stitches'), Segmented({label: 'Stitches', value: settings.line, compact: true, options: LINES, onChange: changeLine})),
         Slider({
-          label: 'Letter height', value: settings.height, min: font?.min || 5, max: font?.max || 60, step: 0.5, text: unit() === 'mm' ? `${settings.height} mm` : `${inches(settings.height)} in`,
+          label: 'Letter height', value: settings.height, min: font?.min || 5, max: highest || 60, step: 0.5, text: unit() === 'mm' ? `${settings.height} mm` : `${inches(settings.height)} in`,
           onInput: (height) => { draft.height = height; set({height}, 'no'); }, onChange: (height) => set({height}, 'now'),
         }),
         mode === 'name' && h('div', {class: 'row stacked'}, h('span', null, 'Shape'), Segmented({
@@ -345,11 +367,11 @@ function changeMode(mode) {
   draft.fonts[draft.mode] = current;
   draft.mode = mode;
   // most fonts for names don't look good as a monogram, the other ones stay
-  const wanted = draft.fonts[mode] || (mode === 'monogram' && fontOf(current)?.monogram && current);
+  const wanted = draft.fonts[mode] || ((mode === 'name' || fontOf(current)?.monogram) && fontOf(current)?.id);
   const font = app.fonts?.find((entry) => (wanted ? entry.id === wanted : mode === 'name' || entry.monogram));
   if (font) {
     draft.line = chosenLine();
-    Object.assign(letter().settings, {font: font.id, height: heightFor(withLine(font, draft.line)), ...(font.bold && {line: draft.line})});
+    Object.assign(letter().settings, {font: font.id, height: heightFor(withLine(font, draft.line), 'none'), ...(font.bold && {line: draft.line})});
   }
   draft.filter = mode === 'monogram' && app.fonts?.some((font) => font.monogram) ? 'monogram' : 'all';
   if (mode === 'monogram') {
@@ -381,7 +403,7 @@ function changeMonogram(kind) {
   // one big letter: whatever there is
   if (kind === 'single') letters.last ||= letters.first;
   const {font, line} = textSettings(letter());
-  const height = heightFor(MONOGRAMS[kind].own ? CIRCLE_SIZE : withLine(fontOf(font), line) || CIRCLE_SIZE);
+  const height = heightFor(MONOGRAMS[kind].own ? CIRCLE_SIZE : withLine(fontOf(font), line) || CIRCLE_SIZE, kind);
   set({monogram: kind, curve: 'straight', letter_spacing: 0, height}, 'now');
 }
 

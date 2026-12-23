@@ -7,7 +7,7 @@
 // the result will be.
 
 import {app, threadOf} from './state.js';
-import {capital, colorDistance, noteOf} from './util.js';
+import {capital, colorDistance, listed, noteOf} from './util.js';
 
 // The steps of an applique from Brother's software have names of their own, even if something else has the same color,
 // and nobody can look for a thread with such a name
@@ -37,35 +37,36 @@ export function threadSteps(session) {
     const color = changed.length && changed.every((entry) => entry !== undefined && entry === changed[0]) ? changed[0] : block.color;
     // null: it isn't stitched any more
     if (!uses.length || color === null) return [];
+    // A row with the step of a tag is about this step.  A motif on the tag only has the same thread, and it can get another one.
+    const main = applique ? uses.filter(({item}) => appliqueStep(preview, item, index)) : uses;
     const first = preview.blocks.findIndex((other) => sameThread(other, block));
     return {
-      index, block, uses, applique, color, hint: block.hint, sameAs: first < index ? first : undefined,
+      index, block, uses, main, applique, color, hint: block.hint, sameAs: first < index ? first : undefined,
       name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
       // looks: what it is called instead, see threadName
       shade: color === block.color ? block.shade || '' : '',
       looks: color === block.color ? capital(block.looks || '') : '',
-      notes: notesAbout(uses, present, preview),
+      notes: notesAbout(uses, main, present, preview),
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
   });
   return steps;
 }
 
-// What somebody has written about the things in a row, each note once.  about: which of them it is for if it isn't for all, because the wrong
-// fabric on a tag ruins it.  service.notes_of does the same for the sheet.
-function notesAbout(uses, items, preview) {
+// What somebody has written about the things in a row, each note once.  about: which of them it is for if it isn't for the whole row, because
+// the wrong fabric on a tag ruins it.  service.notes_of does the same for the sheet.
+function notesAbout(uses, main, items, preview) {
   const owners = new Map();
-  const place = ({item}) => items.get(item);
   // Copies take turns, so that the way is short.  The notes have the same order at every stop.
-  for (const {item, source} of [...uses].sort((a, b) => place(a).y - place(b).y || place(a).x - place(b).x)) {
+  for (const {item, source} of [...uses].sort((a, b) => byPlace(items.get(a.item), items.get(b.item)))) {
     const text = noteOf(items.get(item), source);
-    if (text) owners.set(text, (owners.get(text) || new Set()).add(item));
+    if (text) owners.set(text, (owners.get(text) || new Set()).add(items.get(item)));
   }
-  return [...owners].map(([text, some]) => ({text, about: some.size < countItems(uses) ? calledIn(preview, some) : ''}));
+  return [...owners].map(([text, some]) => ({text, about: main.every(({item}) => some.has(items.get(item))) ? '' : calledIn(preview, [...some])}));
 }
 
-export const countItems = (uses) => new Set(uses.map(({item}) => item)).size;
-export const calledIn = (preview, ids) => [...ids].map((id) => preview.items[id].called).join(' and ');
+const byPlace = (one, other) => one.y - other.y || one.x - other.x;
+export const calledIn = (preview, items) => listed([...items].sort(byPlace).map(({id}) => preview.items[id].called));
 
 // Which step of an applique is stitched in this block.  The machine stops between them, so there is only one.
 function appliqueStep(preview, id, index) {

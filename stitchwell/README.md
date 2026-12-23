@@ -142,8 +142,9 @@ has a name of its own, for example "#ffffff/2" for the third step. An entry for 
 a note belongs to the step of the design and not to its place in the list, and copies have it, too. It changes nothing about the stitches: the
 page doesn't ask for new ones, and it isn't in the file for the machine. The page (`threadSteps` in `threads.js`) and the printed sheet
 (`service.notes_of`) find out in the same way which notes belong to a block. If a note isn't for everything in the block, both say what it is
-for (`called`): with two copies in the hoop the wrong fabric could go on the wrong one. The `notes` in the answer above are something else:
-remarks of the converter about a picture.
+for (`called`): with two copies in the hoop the wrong fabric could go on the wrong one. A block with the step of an applique is about this step:
+a motif with the same thread doesn't get the note, because it would keep it if it gets another thread. The `notes` in the answer above are
+something else: remarks of the converter about a picture.
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.
@@ -157,7 +158,7 @@ project before its settings are chosen. The style is always saved: without one i
 
 "Make several" (`copies.js`) puts so many of the same thing in the hoop as somebody wants, for example four tags with their motifs and names.
 What lies on a thing always goes along with it. Things of the same file or text and the same size count as copies which are there already,
-whatever lies on them, and stay as they are. If there is nothing else in the hoop, all of them get equal places in rows in its middle, and they
+whatever lies on them, and stay as they are. What is left of a deleted tag is a thing of its own. If there is nothing else in the hoop, all of them get equal places in rows in its middle, and they
 are turned by 90° if there is no room without it. Otherwise nothing which is there moves, and the new ones go to free places. The pictures in
 the popover show the stitches which are known already, so nothing is asked from the server until a number is chosen.
 
@@ -183,6 +184,8 @@ The converter tells its stage with `progress.stage("Finding the colors of {name}
 
 Fonts which are made of single lines have `bold`: with `"line": "bold"` in the settings of a text ("thin" without it) the line is about 1 mm
 wide, with long stitches like made by hand, and these sizes are used. Other fonts ignore it. `sample?text=Emma&line=bold` shows it.
+The page starts with `size`, or with the smallest height which is easy to read on the fabric if this is larger (`readableHeight` in
+`lettering.js` has the same rule as `lettering.smallest_height`, and a test compares them for all fonts).
 A monogram has capital letters, and with `"small_letters": true` small ones, but not in a circle and not with a font which is `capitals_only`.
 
 `GET /api/projects` → `{"projects": [{"id", "name", "changed" (ISO time), "width", "height"}], "problem": ""}`, `GET|PUT|DELETE /api/projects/<id>`,
@@ -190,6 +193,7 @@ A monogram has capital letters, and with `"small_letters": true` small ones, but
 of the app and `POST /api/projects/<id>/restore` brings them back.  `GET /api/projects?trash=1` lists what is in there.
 `problem` tells once that a damaged project was put aside.  The setting `not_used` is a list of at most 500 project ids which the page doesn't
 show as deleted projects.  PUT → `{"id", "changed"}`.  A project with things only a newer version knows is refused by GET, because it couldn't be saved again.
+A font which isn't in `fonts.py` is such a thing: its letters would be stitched in another one. So no font may ever be taken out of the list.
 
 `GET /api/drives` → `{"drives": [{"id", "name", "free_mb", "ok": bool, "problem": "sentence" | ""}]}`.
 

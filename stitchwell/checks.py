@@ -30,7 +30,7 @@ from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, Project, text_settings
 from .thread_words import OTHER_THREAD, thread_words
-from .units import duration
+from .units import duration, listed
 
 
 @dataclass
@@ -320,9 +320,8 @@ def _has_room(stitched: Stitched, bounds: Dict[str, np.ndarray], item: Item, fac
     if item.id not in bounds:
         return True
     project, size = stitched.project, factor * _size_of(stitched, item)[1]
-    # they have the same check, and its button is for all of them
-    copies = [other for other in project.items
-              if other.id in bounds and (other.type, other.file, name_of(other)) == (item.type, item.file, name_of(item))]
+    about = _about(item, project)
+    copies = [other for other in project.items if other.id in bounds and _about(other, project) == about]
     resized = dict(bounds)
     for copy in copies:
         center = np.array([copy.x, copy.y])
@@ -333,6 +332,13 @@ def _has_room(stitched: Stitched, bounds: Dict[str, np.ndarray], item: Item, fac
     width, height = np.max([box[1] for box in resized.values()], axis=0) - np.min([box[0] for box in resized.values()], axis=0)
     fits = _fits(width, height, project.hoop) or _fits(height, width, project.hoop)
     return fits and _height_on_cap(project, width, height) <= CAP_HEIGHT_MM + SIZE_TOLERANCE_MM
+
+
+def _about(item: Item, project: Project) -> Tuple[str, str, str, float]:
+    """What the check about the size of an item is about.  Copies share one, and its button is for all of them.  The same word in another
+    font has its own, unless the same height is easy to read."""
+    smallest = smallest_height(text_settings(item), get_fabric(project.fabric)) if item.type == "text" else 0.0
+    return item.type, item.file, name_of(item), smallest
 
 
 def _gaps(boxes: np.ndarray) -> np.ndarray:
@@ -438,7 +444,7 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
         return []
     lower, upper = found[0]
     others = [item for item in items if any(item in pair for pair in found[1:]) and item not in found[0]]
-    more = f" The same happens to {_listed([name_of(item) for item in others])}." if others else ""
+    more = f" The same happens to {listed([f'“{name_of(item)}”' for item in others])}." if others else ""
     return [Check("covered", "warning", f"“{name_of(upper)}” lies on top of “{name_of(lower)}”",
                   "The machine stitches both, one over the other: it gets thick and stiff, and what is below is hidden or hard to recognize. "
                   f"Move one of them, or put it into a project of its own.{more}", upper.id)]
@@ -468,11 +474,6 @@ def _without_holes(canvas: np.ndarray) -> np.ndarray:
 
 def _disk(size: float) -> np.ndarray:
     return np.asarray(cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (round(size),) * 2))
-
-
-def _listed(names: Sequence[str]) -> str:
-    quoted = [f"“{name}”" for name in names]
-    return " and ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
 
 
 def _is_inside(bounds: Sequence[float], hoop: Hoop) -> bool:

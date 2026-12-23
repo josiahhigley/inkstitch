@@ -7,9 +7,12 @@
 // h() makes plain descriptions of the elements, so what is on the screen can be read and clicked without drawing it.
 
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {afterEach, beforeEach, test} from 'node:test';
 
 const {PAGE} = process.env;
+// see from_python in test_page.py
+const PYTHON = JSON.parse(readFileSync(`${PAGE}/../python.json`, 'utf8'));
 const nothing = () => {};
 const element = () => ({focus: nothing, setAttribute: nothing, classList: {contains: () => false}});
 // The page paints the fabrics itself
@@ -35,7 +38,7 @@ const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
 const {openDetails} = await load('details');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicate, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder, placeFreely} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicate, duplicateProject, finishSetup, goHome, leave, loadProjects, openFiles, openFromFinder, openProject, placeFreely} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -52,8 +55,8 @@ const {Scene} = await load('scene');
 
 // ------------------------------------------------------------------------------------------------------------ helpers
 
-const FABRICS = [{id: 'cotton', name: 'Cotton (woven)', color: '#e6e2d9', stabilizer: 'Tear-away, medium', topping: '', needle: '75/11 embroidery', hooping: 'Hoop it.', tip: ''},
-  {id: 'tshirt', name: 'T-shirt', color: '#c9ccd1', stabilizer: 'Cut-away, two layers', topping: '', needle: '75/11 ballpoint', hooping: 'Hoop it.', tip: ''}];
+const FABRICS = [{id: 'cotton', name: 'Cotton (woven)', color: '#e6e2d9', stabilizer: 'Tear-away, medium', topping: '', needle: '75/11 embroidery', hooping: 'Hoop it.', tip: '', min_letter_height: 6},
+  {id: 'tshirt', name: 'T-shirt', color: '#c9ccd1', stabilizer: 'Cut-away, two layers', topping: '', needle: '75/11 ballpoint', hooping: 'Hoop it.', tip: '', min_letter_height: 7}];
 const THREADS = [['Black', '#000000', '900'], ['Red', '#ed171f', '800'], ['Teal Green', '#008777', '534']].map(([name, color, number]) => ({name, color, number}));
 const FONT = {id: 'script', name: 'Script', min: 10, max: 80, size: 20, styles: ['script'], colors: 1};
 
@@ -166,6 +169,19 @@ test('changes which can not be saved are not lost on the way to the projects', a
   click(dialog(), 'Try again');
   await until(() => app.screen === 'start');
   assert.equal(sent('PUT /api/projects').at(-1).body.items[0].x, 7);
+});
+
+test('a project of a newer version is left alone, and the page shows the other ones', async () => {
+  const message = 'This project was made with a newer Stitchwell. Update the app to open it.';
+  answers['GET /api/projects'] = () => ({projects: [{id: 'later', name: 'Later'}]});
+  answers['GET /api/projects/later'] = () => new Error(message);
+  Object.assign(app, {screen: 'loading', settings: {unit: 'in', last_project: 'later'}});
+  await openProject('later');
+  await until(() => app.screen === 'start' && app.projects.length);
+  assert.deepEqual([app.editor, app.opening, app.settings.last_project], [null, null, null]);
+  assert.equal(app.toasts.at(-1).text, message);
+  assert.match(textOf(StartScreen()), /Later/);
+  assert.deepEqual(sent('PUT /api/projects'), []);
 });
 
 test('whoever leaves without the last changes is not asked again', async () => {
@@ -505,6 +521,18 @@ test('what is left out has a name if a row is about several things', () => {
   assert.deepEqual(['Everywhere', 'Only here', '“Scissors”'].map(label), ['Don’t stitch this color', 'Don’t stitch this step', 'Don’t stitch “Scissors”']);
 });
 
+test('the button in the list of threads says the name of copies once', () => {
+  const editor = openRow(['Scissors', -60], ['Scissors', 0], ['Scissors', 60], ['Rose', 30]);
+  for (const {id} of editor.project.items) editor.preview.items[id].colors = ['#000000', '#ed171f'];
+  const label = (...places) => {
+    editor.select(places.map((place) => editor.project.items[place].id));
+    byClass(Panel(), 'thread-main')[0].props.onClick({currentTarget: element()});
+    return all(app.popover.content(), (node) => node.type === 'button' && /^Don’t stitch/.test(textOf(node))).map(textOf);
+  };
+  assert.deepEqual(label(0, 1, 2), ['Don’t stitch this color of “Scissors”']);
+  assert.deepEqual(label(0, 2, 3), ['Don’t stitch this color of “Scissors” and “Rose”']);
+});
+
 test('copies share an entry in the menu, and only a color of something is not all of it', () => {
   const {editor, tag} = openTag();
   const {preview} = editor;
@@ -730,6 +758,32 @@ test('two tags at the same place become several tags beside each other', () => {
   assertTagsApart(places(), 4, 56, 80);
 });
 
+test('what is left of a deleted tag is not a part of the next one', () => {
+  // the tag is gone, but not the motif on it
+  const deleteTag = (size, count, select) => {
+    const {editor, tag} = openTagOf(...size);
+    editor.select([tag.id]);
+    click(Panel(), 'Make several');
+    click(several(), count);
+    const [motif] = editor.project.items.slice(-1);
+    editor.change('Delete', (project) => { project.items.splice(-2, 1); });
+    editor.select(editor.project.items.filter(select).map(({id}) => id));
+    click(Panel(), 'Make several');
+    return {editor, motif};
+  };
+  for (const select of [() => true, ({name}) => name === 'Tag', ({name}) => name !== 'Tag']) {
+    deleteTag([80, 56], '4 fills the hoop', select);
+    assert.match(textOf(several()), /There are 3 already, and there is no free place for another one\. Without the other things there is room for 4\.$/, String(select));
+
+    const {editor, motif} = deleteTag([100, 40], '2', select);
+    assert.match(textOf(several()), /^How many “Tag” in this hoop\?.*Everything else stays where it is\.$/, String(select));
+    click(several(), '2');
+    const {items} = editor.project;
+    assert.deepEqual(items.find(({id}) => id === motif.id), motif);
+    assertTagsApart(items.filter(({id}) => id !== motif.id).map(({name, x, y}) => [name, x, y]), 2, 100, 40);
+  }
+});
+
 test('motifs belong to their tags in every order of the list', () => {
   const {editor, places} = openTagOf(80, 56);
   editor.select([editor.project.items[0].id]);
@@ -933,6 +987,14 @@ function typeNote(text, key = 'Enter') {
   if (key === 'Escape') cancelPopover();
 }
 
+// Different designs in one color, so they are in the same row
+function openRow(...names) {
+  const items = names.map(([name, y]) => newItem('design', {name, y, file: `${name}.pes`}));
+  const editor = open({items}, {blocks: [block('#000000', 'Black', items[0].id, {runs: items.map(({id}) => ({item: id, points: [0, 0, 5, 5]}))})]});
+  for (const {id, name} of items) editor.preview.items[id].called = `“${name}”`;
+  return editor;
+}
+
 // Two copies of the tag, which are made step by step at the same time
 function openTwins() {
   const {editor, tag} = openTag();
@@ -1065,16 +1127,89 @@ test('a note which is corrected stays where it was', () => {
   const {editor, tag, motif} = openTag();
   const {preview, project} = editor;
   Object.assign(preview.items[tag.id], {called: '“Tag”'});
-  project.items[0].notes = {'#222222': 'gingam'};
   // the motif has got the thread of the tag
   preview.blocks[1] = {...preview.blocks[1], runs: [...preview.blocks[1].runs, {item: motif.id, points: [0, 0, 9, 0]}]};
   project.items[1].colors = {'#c8a030': '#f0f0f0'};
   editor.scene.load(preview, project);
-  assert.deepEqual(notesInRow(1), ['“Tag”: gingam']);
+  // whoever has selected the motif, too, corrects the same note
+  for (const [selected, text] of [[[], 'gingham'], [[tag.id, motif.id], 'checked'], [[motif.id], 'blue']]) {
+    editor.change('Note', ({items}) => { items[0].notes = {'#222222': 'gingam'}; });
+    editor.select(selected);
+    assert.deepEqual(notesInRow(1), ['gingam']);
+    assert.equal(openNoteOf(1), 'Change the note…');
+    if (placesOfNote().length) all(app.popover.content(), ({props}) => props.role === 'radio')[0].props.onClick();
+    typeNote(text);
+    assert.deepEqual(notesOf(editor), [{'#222222': text}, {}]);
+  }
+});
+
+test('a note for the step of a tag is not for the motif which has the same thread', () => {
+  const {editor, tag, motif} = openTag();
+  const {preview, project} = editor;
+  Object.assign(preview.items[tag.id], {called: '“Tag”'});
+  Object.assign(preview.items[motif.id], {called: '“Scissors”'});
+  const apart = preview.blocks;
+  // the motif has the thread of the second step, so the machine doesn't stop between them
+  const together = [apart[0], {...apart[1], runs: [...apart[1].runs, ...apart[2].runs]}, apart[3]];
+  const show = (blocks, color) => {
+    preview.blocks = blocks;
+    editor.project.items[1].colors = {'#c8a030': color};
+    editor.scene.load(preview, editor.project);
+    editor.scene.sync(editor.project);
+  };
+  show(together, '#f0f0f0');
+  editor.select([]);
   openNoteOf(1);
-  assert.match(formOfNote(), /Only for “Tag”/);
-  typeNote('gingham');
+  assert.doesNotMatch(formOfNote(), /Only for/);
+  typeNote('lay the felt here');
+  assert.deepEqual(notesOf(editor), [{'#222222': 'lay the felt here'}, {}]);
+  assert.deepEqual(notesInRow(1), ['lay the felt here'], 'it is for the step, so nothing has to say what it is for');
+  // the motif gets another thread, and nobody has to lay felt for it
+  show(apart, '#c8a030');
+  assert.deepEqual([0, 1, 2, 3].map(notesInRow), [[], ['lay the felt here'], [], []]);
+
+  // a note of its own says what it is for
+  show(together, '#f0f0f0');
+  editor.select([motif.id]);
+  openNoteOf(1);
+  all(app.popover.content(), ({props}) => props.role === 'radio')[1].props.onClick();
+  typeNote('shiny');
+  assert.deepEqual(notesOf(editor), [{'#222222': 'lay the felt here'}, {'#c8a030': 'shiny'}]);
+  assert.deepEqual(notesInRow(1), ['lay the felt here', '“Scissors”: shiny']);
+});
+
+test('three things in a row are listed like in a sentence', () => {
+  const editor = openRow(['Heart', -40], ['Rose', 0], ['Star', 40], ['Bear', 60]);
+  for (const item of editor.project.items.slice(0, 3)) item.notes = {'#000000': 'the old spool'};
+  assert.deepEqual(notesInRow(0), ['“Heart”, “Rose” and “Star”: the old spool']);
+  openNoteOf(0);
+  assert.match(formOfNote(), /Only for “Heart”, “Rose” and “Star”/);
+});
+
+test('what is just being typed into a note is kept when the window is closed', async () => {
+  const {editor, tag} = openTag();
+  openNoteOf(1);
+  noteField().props.onInput({target: {value: 'gingham'}});
+  leave();
   assert.deepEqual(notesOf(editor), [{'#222222': 'gingham'}, {}]);
+  await until(() => sent('PUT /api/projects').length);
+  assert.deepEqual(sent('PUT /api/projects').at(-1).body.items.find(({id}) => id === tag.id).notes, {'#222222': 'gingham'});
+});
+
+test('the app waits for a note which is being typed when its window is closed', () => {
+  const {editor} = openTag();
+  editor.saved = 'saved';
+  const globals = {dispatchEvent: leave, PageTransitionEvent: class {}, stitchwell: {app}};
+  Object.assign(globalThis, globals);
+  try {
+    new Function(PYTHON.script)();
+    assert.equal(window.stitchwellApp.leave(), false);
+    openNoteOf(1);
+    noteField().props.onInput({target: {value: 'gingham'}});
+    assert.equal(window.stitchwellApp.leave(), true);
+  } finally {
+    for (const name of [...Object.keys(globals), 'stitchwellApp']) delete globalThis[name];
+  }
 });
 
 test('the note for a color which comes back says that it is for all of its stops', () => {
@@ -1181,6 +1316,9 @@ test('the notes are among the steps at the machine', async () => {
   assert.equal(await stops(), undefined);
   other.project.items[0].notes = {'#000000': 'the thin one'};
   assert.equal(await stops(), 'Your notes: Thread 2 the thin one');
+  // the same at several stops is there once
+  openWithThreads(['#ed171f', 'Red'], ['#000000', 'Black'], ['#ed171f', 'Red']).project.items[0].notes = {'#ed171f': 'the old spool'};
+  assert.equal(await stops(), 'Your notes: Threads 1 and 3 the old spool');
 });
 
 test('a note stays with its thread if the text gets another font', async () => {
@@ -1333,6 +1471,7 @@ const CAPITALS = {...FONT, id: 'college', name: 'College', monogram: true, capit
 const lettering = () => app.dialog.content();
 const chosen = (label) => all(lettering(), ({props}) => props['aria-label'] === label && props.role === 'radiogroup').map((group) => textOf(all(group, ({props}) => props['aria-checked'] === 'true')))[0];
 const fontButton = (name) => byClass(lettering(), 'font').find(({props}) => props['aria-label'].startsWith(name));
+const heightOf = () => all(lettering(), ({type, props}) => type === 'input' && props.type === 'range')[0].props.value;
 const draftOf = () => sent('POST /api/stitch').at(-1).body.items[0].settings;
 const showText = (settings) => {
   const editor = open();
@@ -1414,11 +1553,10 @@ test('the height comes back with the line it was chosen for', () => {
   app.fonts = [PEN];
   for (const [settings, other, same, meanwhile] of [[{height: 10}, 'Hand-stitched', 'Thin', 14], [{height: 50.8, line: 'bold'}, 'Thin', 'Hand-stitched', 40]]) {
     showText({font: 'pen', ...settings});
-    const height = () => all(lettering(), ({type, props}) => type === 'input' && props.type === 'range')[0].props.value;
     click(lettering(), other);
-    assert.equal(height(), meanwhile);
+    assert.equal(heightOf(), meanwhile);
     click(lettering(), same);
-    assert.equal(height(), settings.height);
+    assert.equal(heightOf(), settings.height);
     closeDialog();
   }
 });
@@ -1435,6 +1573,75 @@ test('a monogram keeps a font which is good for it', () => {
     assert.equal(chosen('Stitches'), name === 'Pen' ? 'Hand-stitched' : undefined);
     closeDialog();
   }
+});
+
+test('a name keeps the font of the monogram it was', () => {
+  app.fonts = [{...CAPITALS, id: 'first', name: 'First'}, FONT, PEN];
+  showText({text: 'KEL', font: 'pen', monogram: 'same', line: 'bold', height: 18});
+  const font = () => byClass(lettering(), 'font').find(({props}) => props['aria-checked'] === 'true')?.props['aria-label'].split(',')[0];
+  click(lettering(), 'Name');
+  assert.deepEqual([font(), chosen('Stitches'), heightOf()], ['Pen', 'Hand-stitched', 18]);
+  // each of them has its own as soon as somebody chooses one
+  fontButton('Script').props.onClick();
+  click(lettering(), 'Monogram');
+  assert.equal(font(), 'Pen');
+  click(lettering(), 'Name');
+  assert.equal(font(), 'Script');
+});
+
+test('the first size of a text is easy to read', () => {
+  const kinds = {classic: 'Big last name in the middle', same: 'Three letters, same size', single: 'One letter', pair: 'Two letters with &', circle: 'Three letters in a circle'};
+  const fabrics = [...new Map(PYTHON.fabrics.map((fabric) => [fabric.min_letter_height, fabric])).values(), PYTHON.fabrics.find(({id}) => id === 'cotton')];
+  const smallest = new Map(PYTHON.sizes.map(([font, line, kind, fabric, height]) => [[font, line, kind, fabric].join(), height]));
+  app.info = {...app.info, fabrics: PYTHON.fabrics};
+  const tooLarge = new Set();
+  for (const font of PYTHON.fonts) {
+    app.fonts = [font];
+    for (const line of font.bold ? ['thin', 'bold'] : ['thin']) {
+      for (const {id: fabric} of fabrics) {
+        const readable = (kind) => smallest.get([font.id, line, kind, fabric].join());
+        const about = (kind) => `${font.id}, ${line}, ${kind} on ${fabric}: ${heightOf()} instead of ${readable(kind)}`;
+        app.settings = {unit: 'mm', font: font.id, line};
+        open({fabric});
+        openLettering();
+        assert.ok(heightOf() >= readable('none'), about('none'));
+        click(lettering(), 'Monogram');
+        for (const [kind, name] of Object.entries(kinds)) {
+          button(lettering(), name).props.onClick();
+          const usual = kind === 'circle' ? 50 : (line === 'bold' ? font.bold : font).size;
+          if (kind === 'classic' && heightOf() < readable(kind)) {
+            tooLarge.add(font.id);
+            assert.equal(heightOf(), usual);
+          } else {
+            // not larger than it has to be
+            assert.ok(heightOf() >= readable(kind) && heightOf() <= Math.max(usual, readable(kind) + 1), about(kind));
+          }
+          const [{props}] = all(lettering(), ({type, props}) => type === 'input' && props.type === 'range');
+          assert.ok(props.min <= props.value && props.value <= props.max, about(kind));
+        }
+        // a name doesn't need the height of the monogram it was
+        button(lettering(), kinds.classic).props.onClick();
+        click(lettering(), 'Name');
+        assert.ok(heightOf() >= readable('none') && heightOf() <= Math.max((line === 'bold' ? font.bold : font).size, readable('none') + 1), about('none'));
+        closeDialog();
+        app.editor.close({giveUp: true});
+      }
+    }
+  }
+  // three letters with these flowers and animals would not fit into the hoop
+  assert.deepEqual([...tooLarge], ['animals', 'mai_en_fleur', 'decadent_flowers_monogram']);
+});
+
+test('a size which somebody has chosen stays, also if it is small', () => {
+  app.fonts = [PEN];
+  showText({text: 'KEL', font: 'pen', monogram: 'classic', line: 'bold', height: 15});
+  assert.equal(heightOf(), 15);
+  for (const kind of ['One letter', 'Big last name in the middle']) {
+    button(lettering(), kind).props.onClick();
+    assert.equal(heightOf(), 15);
+  }
+  click(lettering(), 'Name');
+  assert.equal(heightOf(), 15);
 });
 
 test('the next monogram is like the last one', async () => {
@@ -1984,6 +2191,24 @@ test('a name is never put on top of a picture, and gets smaller if there is only
     assert.ok(settings.height <= height && y - half > side / 2 && y + half <= 90, `${side}: ${settings.height} ${y}`);
     editor.close({giveUp: true});
   }
+});
+
+test('a monogram beside something stays easy to read', async () => {
+  app.fonts = [PEN];
+  Object.assign(app.settings, {font: 'pen', line: 'bold'});
+  // there is room for 80 % of it
+  const editor = openWithPicture(136);
+  const box = [-30, -11, 30, 11];
+  answers['POST /api/stitch'] = (project) => stitchesFor(project, {bounds: box, blocks: [thread(project.items.at(-1), '#000000', 'Black', {runs: [{item: project.items.at(-1).id, points: box}]})]});
+  openLettering();
+  click(lettering(), 'Monogram');
+  for (const index of [0, 1, 2]) {
+    all(byClass(lettering(), 'monogram'), ({type}) => type === 'input')[index].props.onInput({target: {value: 'KEL'[index], closest: () => ({querySelectorAll: () => []})}});
+  }
+  await until(() => !button(dialog(), 'Add to the hoop').props.disabled);
+  click(dialog(), 'Add to the hoop');
+  await until(() => editor.project.items.length === 2);
+  assert.equal(editor.project.items[1].settings.height, 21);
 });
 
 test('letters which no font has are not added', async () => {

@@ -17,6 +17,7 @@ from PIL import Image
 from stitchwell import library as library_module
 from stitchwell import native
 from stitchwell.designs import load_design
+from stitchwell.fonts import FONTS
 from stitchwell.library import Export, InTrash, Library, LibraryError, NotFound, export, read_project
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
@@ -102,6 +103,33 @@ class ProjectsTest(LibraryTest):
             self.library.load("p1")
         # it is still there for the newer version
         self.assertEqual((self.names(), self.file_of("p1").read_text()), (["Later"], content))
+
+    def test_font_of_a_newer_version(self) -> None:
+        """Somebody goes back to the version before.  The letters must not be stitched in another font without a word."""
+        self.save("p1", items=[{"id": "a", "type": "text", "settings": {"text": "Leo", "font": "nick_ainley"}}])
+        self.library.save_settings({"last_project": "p1"})
+        with patch.object(library_module, "KNOWN_FONTS", library_module.KNOWN_FONTS - {"nick_ainley"}):
+            content = self.file_of("p1").read_text()
+            with self.assertRaisesRegex(LibraryError, "newer Stitchwell"):
+                self.library.load("p1")
+            with self.assertRaisesRegex(LibraryError, "newer Stitchwell"):
+                read_project(json.loads(content))
+            # everything else works as if it were not there
+            self.save("p2", name="Emma’s bib")
+            self.assertEqual(sorted(self.names()), ["Bib", "Emma’s bib"])
+            self.library.draw_pictures()
+            self.library.delete("p1")
+            self.library.restore("p1")
+            self.assertEqual(self.file_of("p1").read_text(), content)
+        self.assertEqual(self.library.load("p1")["items"][0]["settings"]["font"], "nick_ainley")
+
+    def test_every_font_can_be_opened(self) -> None:
+        for font in ("", *(font.id for font in FONTS)):
+            self.save("p1", items=[{"id": "a", "type": "text", "settings": {"text": "Leo", "font": font}}])
+            self.assertEqual(self.library.load("p1")["items"][0]["settings"]["font"], font)
+        # nobody has chosen a font for a picture
+        self.save("p1", items=[{"id": "a", "type": "picture", "file": f"{'0' * 32}.png", "settings": {"font": "later"}}])
+        self.assertEqual(len(self.library.load("p1")["items"]), 1)
 
     def test_what_can_not_be_saved_again_is_not_opened(self) -> None:
         for content in ('{"name": "Bib", "items": null}', '{"name": "Bib"}'):
@@ -491,7 +519,7 @@ class ExportTest(LibraryTest):
 
 class ReadProjectTest(FolderTest):
     def test_real_project(self) -> None:
-        settings = {"text": "Emma", "font": "x", "height": 12.5, "curve": "arch", "crop": None, "angles": {"#ff0000": 45}}
+        settings = {"text": "Emma", "font": "venezia", "height": 12.5, "curve": "arch", "crop": None, "angles": {"#ff0000": 45}}
         project = Project(name="Emma", items=[Item(type="text", settings=settings, colors={"#ff0000": None})])
         self.assertEqual(read_project(json.loads(json.dumps(project.to_dict()))), project)
 

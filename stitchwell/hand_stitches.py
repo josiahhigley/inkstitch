@@ -47,6 +47,12 @@ DOT_SPACING_MM = 0.22
 # Fonts draw dots as scribbles, sometimes two of them in one go.  Their size compared to a capital letter: larger ones are signs like +.
 DOT_SIZE = 0.3
 TWO_DOTS_SIZE = (0.2, 0.38)
+# The least room between the lines of two such dots.  If they were closer, the thread between them would not be cut.
+DOTS_APART_MM = 1.2
+# Some fonts draw a dot as a star, but a star which is larger than this is the sign *
+STAR_SIZE = 0.2
+# A round ring which is larger than this is the one of å, smaller ones are dots
+RING_SIZE = 0.1
 
 
 def hand_stitches(lines: Sequence[Line], height: float) -> List[List[Line]]:
@@ -98,23 +104,30 @@ def _drawn_again(lines: Sequence[Line]) -> List[Tuple[np.ndarray, Line]]:
 
 
 def _dots(line: Line, height: float) -> List[Line]:
-    """The dots which are drawn with this line: a scribble, or a ring without room for a hole.  [] if it is something else."""
+    """The dots which are drawn with this line: a scribble, a star or a ring.  [] if it is something else, which is stitched as a line."""
     left, top = line.min(axis=0)
     right, bottom = line.max(axis=0)
-    size = max(right - left, bottom - top)
+    size, length = max(right - left, bottom - top), _lengths(line)[-1]
+    long, short = np.linalg.svd(line - line.mean(axis=0), compute_uv=False)
+    middle = (top + bottom) / 2
+    if size < STAR_SIZE * height and length > 5.5 * size and short > 0.6 * long:
+        return [_dot((left + right) / 2, middle, size)]
     if _distance(line[0], line[-1]) > 0.2 * size:
         return []
     # there and back a few times, a star has more lines
-    is_scribble = 3.3 * size < _lengths(line)[-1] < 5.5 * size
-    long, short = np.linalg.svd(line - line.mean(axis=0), compute_uv=False)
-    middle = (top + bottom) / 2
+    is_scribble = 3.3 * size < length < 5.5 * size
     if is_scribble and TWO_DOTS_SIZE[0] * height < size < TWO_DOTS_SIZE[1] * height and short < 0.66 * long:
         # like the ones of ë
         each = min(bottom - top, size / 2)
-        return [_dot(x, middle, each) for x in (left + each / 2, right - each / 2)]
+        apart = max(size - each, each + DOTS_APART_MM)
+        return [_dot((left + right + side * apart) / 2, middle, each) for side in (-1, 1)]
     center = np.array([(left + right) / 2, middle])
+    free = np.hypot(*(line - center).T).min() / size
+    if free > 0.4 and RING_SIZE * height < size < DOT_MM[1]:
+        # large enough for a hole
+        return [np.array(_thick(_needle_points(center + (line - center) * DOT_MM[1] / size)))]
     # an accent like the one of â goes there and back too, but not through its middle
-    is_accent = is_scribble and np.hypot(*(line - center).T).min() > 0.1 * size
+    is_accent = is_scribble and free > 0.1
     if size < (DOT_SIZE * height if is_scribble else DOT_MM[1]) and short > 0.6 * long and not is_accent:
         return [_dot(*center, size)]
     return []

@@ -89,7 +89,7 @@ class PictureSettings:
 @dataclass
 class TextSettings:
     text: str = ""
-    # see fonts.py, an unknown font is replaced by the first one
+    # see fonts.py, "" is the first one.  A project with a font which isn't there is not opened.
     font: str = ""
     # height of a capital letter, of the biggest one in a monogram
     height: float = 20.0

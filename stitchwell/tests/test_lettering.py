@@ -19,7 +19,7 @@ import numpy as np
 from lib.stitch_plan.stitch_group import StitchGroup
 from lib.svg import PIXELS_PER_MM
 from shapely.affinity import scale as scaled
-from shapely.geometry import MultiLineString, MultiPolygon, box
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, box
 from stitchwell import lettering
 from stitchwell.artwork import Artwork
 from stitchwell.engine import Engine
@@ -56,6 +56,11 @@ def trims(text: StitchedText) -> int:
 def points(text: StitchedText) -> np.ndarray:
     """All needle points in mm."""
     return np.array([(stitch.x, stitch.y) for layer in text.layers for group in layer.groups for stitch in group.stitches]) / PIXELS_PER_MM
+
+
+def needle_points(text: StitchedText) -> List[np.ndarray]:
+    """The same for each group: a line or a dot."""
+    return [np.array([(stitch.x, stitch.y) for stitch in group.stitches]) / PIXELS_PER_MM for layer in text.layers for group in layer.groups]
 
 
 def lengths(group: StitchGroup) -> np.ndarray:
@@ -249,6 +254,10 @@ class HandStitchedTest(TestCase):
             self.assertEqual(stitches, sum(len(group.stitches) for group in groups))
             self.assertAlmostEqual(thread, float(sum(lengths(group).sum() for group in groups)), delta=0.1)
             np.testing.assert_array_equal(points(text), points(stitched("Emma", font=font, line="thin")))
+        # dots and signs
+        for font, stitches, cuts in (("sacramarif", 419, 11), ("learning_curve", 932, 11), ("allegria20", 839, 16)):
+            text = stitched("Jöri, å?!", font=font)
+            self.assertEqual((stitches, cuts), (len(points(text)), sum(group.trim_after for layer in text.layers for group in layer.groups)))
 
     def test_other_fonts_ignore_it(self) -> None:
         for font in (SCRIPT, "digory_doodles_bean", "paquerette"):
@@ -304,8 +313,7 @@ class HandStitchedTest(TestCase):
     def test_dots_and_accents_of_sacramento(self) -> None:
         """Dots which are drawn in one go with the letter would be a scribble, and the roof of â is not a dot."""
         def parts(character: str) -> List[np.ndarray]:
-            text = stitched(character, font="sacramarif", height=20, line="bold")
-            return [np.array([(stitch.x, stitch.y) for stitch in group.stitches]) / PIXELS_PER_MM for group in text.layers[0].groups]
+            return needle_points(stitched(character, font="sacramarif", height=20, line="bold"))
 
         for character in "ëöäü":
             above = [part for part in parts(character) if part[:, 1].max() < -2]
@@ -317,6 +325,41 @@ class HandStitchedTest(TestCase):
             # the lower ends are far from each other, a dot is round
             low = roof[roof[:, 1] > np.quantile(roof[:, 1], 0.7), 0]
             self.assertGreater(np.ptp(low), 0.7 * np.ptp(roof[:, 0]), character)
+
+    def test_the_thread_to_a_dot_is_cut(self) -> None:
+        """It is as thick as the letter, so an i would look like an l.  Large letters have the most room, so there all of them are cut."""
+        for font in LINES:
+            info = lettering.get_font(font).with_bold_lines()
+            for character in "ij?!äöü":
+                expected = trims(stitched(character, font=font, height=40, line="bold"))
+                # both dots are away from the letter and from each other
+                self.assertGreaterEqual(expected, 2 if character in "äöü" else 1, (font, character))
+                for height in (info.min, info.min + 1, info.size):
+                    self.assertEqual(expected, trims(stitched(character, font=font, height=height, line="bold")), (font, character, height))
+
+    def test_stars_and_rings(self) -> None:
+        """School script draws the dots of some signs as stars, and there is a ring on an å which has to be more than a dot."""
+        for height in (12, 16, 24):
+            for sign in "?!:.":
+                parts = needle_points(stitched(sign, font="learning_curve", height=height, line="bold"))
+                dot = min(parts, key=lambda part: np.ptp(part, axis=0).max())
+                self.assertTrue(len(dot) < 15 and np.ptp(dot, axis=0).max() < 2.5, (sign, height, len(dot)))
+        self.assertGreater(len(points(stitched("*", font="learning_curve", line="bold"))), 40)
+        for font in LINES:
+            info = lettering.get_font(font).with_bold_lines()
+            for height in (info.min, info.size, 24):
+                ring = min(needle_points(stitched("å", font=font, height=height, line="bold")), key=lambda part: part[:, 1].mean())
+                middle = (ring.min(axis=0) + ring.max(axis=0)) / 2
+                self.assertGreater(LineString(ring).distance(Point(middle)), 0.5, (font, height))
+
+    def test_signs_do_not_touch_letters(self) -> None:
+        for font in LINES:
+            info = lettering.get_font(font).with_bold_lines()
+            for height in (info.min, info.size, 24):
+                for text in ("r.", "f!", "K?", "g,", "o:", "d'", "’M", "‘N", "“E", "l”", "1.2", "7:8"):
+                    letters = placed(text, font=font, height=height, line="bold")
+                    for letter, following in zip(letters, letters[1:]):
+                        self.assertGreater(letter.shape.distance(following.shape) / PIXELS_PER_MM, 0.45, (font, height, text))
 
     def test_signs_of_another_font_have_the_same_line(self) -> None:
         for font in ("nick_ainley", "sacramarif"):

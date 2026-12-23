@@ -250,9 +250,13 @@ class ChecksTest(FolderTest):
         check = self.check("small-text", *names, fabric="towel")
         self.assertIsNone(check["fix"])
         self.assertIn("There is no room for that", check["detail"])
-        # another name has a check of its own
+        # another name has a check of its own, and so has the same one in a font with another size
         names[1].settings["text"] = "Emma"
         self.assertIsNotNone(self.check("small-text", *names, fabric="towel")["fix"])
+        roses = [Item(type="text", y=y, settings={"text": "Rose", "font": font, "height": 16})
+                 for y, font in ((0, "montecarlo"), (28, "auberge_marif"))]
+        self.assertEqual(self.ids(*roses, fabric="towel").count("small-text"), 2)
+        self.assertEqual([change["item"] for change in self.check("small-text", *roses, fabric="towel")["fix"]["changes"]], [roses[0].id])
 
     def test_position(self) -> None:
         check = self.check("off-center", self.design(30, 20, item={"x": -20, "y": -75}))

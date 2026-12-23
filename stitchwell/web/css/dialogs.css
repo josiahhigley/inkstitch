@@ -110,7 +110,7 @@
 .thread-name { display: flex; align-items: center; gap: 8px; min-height: 20px; }
 .thread-name > span:last-child { color: var(--text-2); }
 .thread-extra { display: grid; justify-items: start; gap: 6px; padding-top: 10px; border-top: 0.5px solid var(--line); }
-.thread-extra .button { margin-left: -8px; }
+.thread-extra .button { max-width: calc(100% + 16px); min-height: 24px; margin: 0 -8px; padding-block: 3px; text-align: left; white-space: normal; }
 .note-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .note-form .segmented { justify-self: start; max-width: 100%; }
 .note-form .segmented button { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

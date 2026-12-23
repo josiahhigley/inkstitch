@@ -152,6 +152,23 @@ class SheetTest(FolderTest):
         # the note belongs to the color of the design, also with another thread
         self.assertEqual(self.notes(items=[replace(first, colors={"#0a55a3": "#ed171f", "#878787": None})]), [["gingham"], [], [], [gold], []])
 
+    def test_a_note_for_a_step_with_the_thread_of_a_motif(self) -> None:
+        """The machine doesn't stop between them.  The row is about the step of the tag, so its note doesn't have to say what it is for."""
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        (self.folder / "scissors.pes").write_bytes(steps_bytes([("#878787", [circle(8)])]))
+        tag = Item(type="design", file="tag.pes", name="Tag", notes={"#878787": "lay the felt here"})
+        motif = Item(type="design", file="scissors.pes", name="Scissors")
+        self.assertEqual(self.notes(items=[tag, motif]), [[], [], ["lay the felt here"], [], [], []])
+        shiny = replace(motif, notes={"#878787": "shiny"})
+        self.assertEqual(self.notes(items=[tag, shiny])[2], ["lay the felt here", "“Scissors”: shiny"])
+        self.assertEqual(self.notes(items=[replace(tag, notes={}), shiny])[2], ["“Scissors”: shiny"])
+
+    def test_notes_for_three_things(self) -> None:
+        (self.folder / "dot.pes").write_bytes(steps_bytes([("#878787", [circle(8)])]))
+        items = [Item(type="design", file="dot.pes", name=name, y=y, notes={"#878787": "the old spool"} if y < 50 else {})
+                 for name, y in (("Heart", -60), ("Rose", -20), ("Star", 20), ("Bear", 60))]
+        self.assertEqual(self.notes(items=items), [["“Heart”, “Rose” and “Star”: the old spool"]])
+
     def test_notes_about_steps_with_the_same_color(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes([("#ffffff", lines) for _color, lines in TAG]))
         tag = Item(type="design", file="tag.pes", notes={"#ffffff": "white", "#ffffff/2": "gingham", "#ffffff/3": ""})

@@ -6,7 +6,7 @@
 // Several of the same in one hoop: the popover which asks how many, and where all of them go
 
 import {h} from './dom.js';
-import {others, whatBelongsTo} from './flow.js';
+import {isMadeInSteps, others, whatBelongsTo} from './flow.js';
 import {factorForTwo, gapsFor, mostInRows, rowsInTheMiddle} from './place.js';
 import {Scene} from './scene.js';
 import {itemName, turnItem} from './session.js';
@@ -56,7 +56,16 @@ function groupsOf(editor, chosen) {
     return {main, items: all.filter((item) => item === main || own.includes(item))};
   });
   const isComplete = chosen.every((item) => groups.filter(({items}) => items.includes(item)).length === 1);
-  return isComplete ? groups : sideBySide(editor, chosen);
+  if (isComplete) return groups;
+  const beside = sideBySide(editor, chosen);
+  return isMadeInSteps(editor, largest) && hasLeftOvers(scene, groups, chosen, beside[0].items) ? groups : beside;
+}
+
+// Whether a tag was deleted, but not what was on it.  Then somebody wants to have the next tag and not everything once more.
+function hasLeftOvers(scene, groups, chosen, together) {
+  const onTags = groups.flatMap(({items}) => items);
+  return groups.filter(({main}) => together.includes(main)).length > 1
+    || chosen.some((item) => !onTags.includes(item) && onTags.some((other) => isSame(scene, item, other)));
 }
 
 // Things which lie beside each other are one group.  Its copies have the same things at the same places.

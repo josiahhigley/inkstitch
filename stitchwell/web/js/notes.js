@@ -10,7 +10,7 @@ import {h} from './dom.js';
 import {icon} from './icons.js';
 import {itemName} from './session.js';
 import {app} from './state.js';
-import {calledIn, countItems} from './threads.js';
+import {calledIn} from './threads.js';
 import {Button, closePopover, openPopover, Segmented} from './ui.js';
 import {capital, listed, noteOf, plainColor, shorten} from './util.js';
 
@@ -42,11 +42,14 @@ export function writeNote(editor, uses, text) {
 const isSelected = ({item}) => app.editor.selection.has(item);
 const textOf = ({item, source}) => noteOf(app.editor.item(item) || {}, source);
 
+// A motif in the row with the step of a tag has the note of this step as long as it has none of its own
+const textIn = (step, use) => textOf(use) || (step.main.includes(use) ? '' : step.notes.find(({about}) => !about)?.text || '');
+
 // For the menu of a row, which is about what is selected, like the thread picker.  With several notes, for example the ones of two copies,
 // each of them is changed for itself.
 export function noteEntries(step, open) {
   const some = step.uses.filter(isSelected);
-  const texts = step.notes.map(({text}) => text).filter((text) => !some.length || some.some((use) => textOf(use) === text));
+  const texts = step.notes.map(({text}) => text).filter((text) => !some.length || some.some((use) => textIn(step, use) === text));
   if (texts.length > 1) return texts.map((text) => ({label: `Change the note “${inMenu(text)}”…`, action: () => open(text)}));
   return [{label: texts.length ? 'Change the note…' : 'Write a note…', action: () => open(texts[0])}];
 }
@@ -54,13 +57,15 @@ export function noteEntries(step, open) {
 // before: the note which is changed.  Whatever has another one in this row keeps it.
 export function openNote(anchor, steps, step, before = '') {
   const {editor} = app;
-  const same = step.uses.filter((use) => textOf(use) === before);
+  const same = step.uses.filter((use) => textIn(step, use) === before);
   const some = same.filter(isSelected);
-  const isPart = (uses) => countItems(uses) < countItems(step.uses);
-  const hasChoice = some.length > 0 && isPart(some) && !isPart(same);
+  // The motif on a tag doesn't get a note for the whole row, because later it would have it at a stop of its own, too
+  const all = same.filter((use) => step.main.includes(use) || textOf(use));
+  const isForRow = (uses) => step.main.every(({item}) => uses.some((use) => use.item === item));
+  const hasChoice = some.length > 0 && !isForRow(some) && isForRow(all);
   // like in the thread picker
-  let uses = some.length ? some : same;
-  const places = [['same', countItems(same) === 2 ? 'Both' : 'All of them'], ['some', `Only ${nameOf(some, same)}`]];
+  let uses = some.length && !isForRow(some) ? some : all;
+  const places = [['all', new Set(same.map(({item}) => item)).size === 2 ? 'Both' : 'All of them'], ['some', `Only ${nameOf(some, same)}`]];
   const threads = () => {
     // outside of an applique a color which comes back has the same note at each of its stops
     const numbers = steps.flatMap((other, index) => (other.uses.some((use) => uses.some(({item, source}) => item === use.item && source === use.source)) ? index + 1 : []));
@@ -75,8 +80,8 @@ export function openNote(anchor, steps, step, before = '') {
     content: () => h('div', {class: 'note-form'},
       h('h3', null, `Your note for ${threads()}`),
       hasChoice ? Segmented({
-        label: 'Where', value: uses === some ? 'some' : 'same', compact: true, options: places, onChange: (value) => { uses = value === 'some' ? some : same; isChanged = true; app.update(); },
-      }) : isPart(uses) && h('p', {class: 'hint'}, `Only for ${calledIn(editor.preview, new Set(uses.map(({item}) => item)))}`),
+        label: 'Where', value: uses === some ? 'some' : 'all', compact: true, options: places, onChange: (value) => { uses = value === 'some' ? some : all; isChanged = true; app.update(); },
+      }) : !isForRow(uses) && h('p', {class: 'hint'}, `Only for ${calledIn(editor.preview, editor.project.items.filter(({id}) => uses.some(({item}) => item === id)))}`),
       h('label', {class: 'field'}, h('textarea', {
         rows: 3, value: text, maxlength: LONGEST, placeholder: 'gingham, not the cream', 'aria-label': 'Note', 'data-first': true, autocomplete: 'off', spellcheck: 'false',
         onInput: (event) => { text = event.target.value; isChanged = true; },

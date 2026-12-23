@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator, Tuple
 from unittest import TestCase
 
-from stitchwell.units import duration, in_unit
+from stitchwell.units import duration, in_unit, listed
 
 PACKAGE = Path(__file__).parents[1]
 
@@ -32,6 +32,10 @@ class UnitsTest(TestCase):
                     with self.subTest(f"{path.name}:{line}", text=text):
                         self.assertNotRegex(in_unit(text, "in"), r"mm\b|\bcm\b|millimeter")
         self.assertGreater(seen, 5)
+
+    def test_listed(self) -> None:
+        for words, text in ((["a"], "a"), (["a", "b"], "a and b"), (["a", "b", "c"], "a, b and c")):
+            self.assertEqual(listed(words), text)
 
     def test_duration(self) -> None:
         for minutes, text in ((1, "1 minute"), (59, "59 minutes"), (62, "1 hour"), (104, "1 hour 45 minutes"), (120, "2 hours")):

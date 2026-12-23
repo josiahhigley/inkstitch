@@ -341,10 +341,14 @@ class StrangeProjectTest(ServerTest):
         self.assertEqual(self.ok("POST", "/api/export", {"project": project, "name": project["name"], "to": "mac"})["file"], "Bib.pes")
 
     def test_project_of_a_newer_version(self) -> None:
-        project = {**Project(id="later").to_dict(), "items": [{"id": "a", "type": "applique"}]}
-        (self.folder / "library" / "projects" / "later.json").write_text(json.dumps(project))
-        self.assert_error(self.call("GET", "/api/projects/later"), 400, "newer Stitchwell")
-        self.assert_error(self.call("POST", "/api/stitch", project), 400, "newer Stitchwell")
+        for item in ({"type": "applique"}, {"type": "text", "settings": {"text": "Leo", "font": "later"}}):
+            project = {**Project(id="later", name="Later").to_dict(), "items": [{"id": "a", **item}]}
+            (self.folder / "library" / "projects" / "later.json").write_text(json.dumps(project))
+            self.assert_error(self.call("GET", "/api/projects/later"), 400, "newer Stitchwell")
+            self.assert_error(self.call("POST", "/api/stitch", project), 400, "newer Stitchwell")
+            # the app starts with it, and all projects are in the list
+            self.assertEqual(self.call("GET", "/api/app").status, 200)
+            self.assertIn("Later", [entry["name"] for entry in self.ok("GET", "/api/projects")["projects"]])
 
 
 class BusyTest(ServerTest):

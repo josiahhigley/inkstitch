@@ -102,6 +102,14 @@ export async function goHome({then} = {}) {
   await then?.();
 }
 
+// The window closes or the page is loaded again
+export function leave() {
+  // it keeps what was typed, for example a note
+  closePopover(false);
+  app.editor?.leave();
+  if (app.info) api.saveSettings(app.settings).catch(() => {});
+}
+
 function showStart() {
   if (app.player.active) app.player.close();
   if (app.setup) closeSetup();
@@ -578,7 +586,7 @@ function besideTheRest(editor, items, rest, patience) {
 }
 
 // The steps of a copy are the same, also before its own stitches are there
-const isMadeInSteps = (editor, {file}) => Boolean(file) && editor.project.items.some((item) => (
+export const isMadeInSteps = (editor, {file}) => Boolean(file) && editor.project.items.some((item) => (
   item.file === file && Boolean(editor.preview?.items[item.id]?.steps?.length)));
 
 const isCopy = (one, other) => one.type === other.type && one.file === other.file && one.settings.text === other.settings.text;

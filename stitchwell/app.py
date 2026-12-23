@@ -430,8 +430,9 @@ PAGE_SCRIPT = """
     },
     // true: there is something to save, and the request for it is on its way
     leave() {
-      const saved = window.stitchwell?.app.editor?.saved;
+      // the page also keeps what is just being typed, so only then it knows whether there is something to save
       window.dispatchEvent(new PageTransitionEvent('pagehide'));
+      const saved = window.stitchwell?.app.editor?.saved;
       return saved !== undefined && saved !== 'saved';
     },
     // Back to the projects.  If the last changes can't be saved, the page asks what to do.  false: she stays in her project

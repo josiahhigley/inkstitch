@@ -6,7 +6,7 @@
 import {api} from './api.js';
 import {h, render} from './dom.js';
 import {dropped} from './drop.js';
-import {duplicate, goHome, loadProjects, openFiles, openFromFinder, openProject, showHoop} from './flow.js';
+import {duplicate, goHome, leave, loadProjects, openFiles, openFromFinder, openProject, showHoop} from './flow.js';
 import {copyItems, editItem, HoopScreen, itemMenu, pasteItems, resizeHint, selectAll} from './hoop.js';
 import {loadFonts, onLetteringDone, openLettering} from './lettering.js';
 import {Player} from './player.js';
@@ -307,10 +307,6 @@ window.addEventListener('copy', (event) => {
 
 // ------------------------------------------------------------------------------------------------------------- start
 
-const leave = () => {
-  app.editor?.leave();
-  if (app.info) api.saveSettings(app.settings).catch(() => {});
-};
 window.addEventListener('pagehide', leave);
 document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && app.editor?.leave());
 

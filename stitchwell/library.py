@@ -31,6 +31,7 @@ import numpy as np
 
 from . import checks, native
 from .designs import load_design
+from .fonts import FONTS
 from .machine import MachineBlock, bounds, file_name, pes_bytes
 from .model import Item, Project
 from .render import render_stitches
@@ -47,6 +48,8 @@ COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 # an original color, or one of several steps with this color, see Item.key_of
 SOURCE_COLOR = re.compile(r"#[0-9a-fA-F]{6}(/\d{1,3})?")
 MAX_ITEMS = 300
+# "": nobody has chosen one, then it is the first one
+KNOWN_FONTS = {"", *(font.id for font in FONTS)}
 MAX_SETTINGS_BYTES = 1_000_000
 # More than the page allows
 MAX_NOTE_LENGTH = 500
@@ -114,6 +117,9 @@ def _check_item(item: Item) -> None:
         _expect(_is_number(settings.get(name, low), low, high))
     for name in ("text", "font", "align", "curve", "monogram", "frame", "style", "background"):
         _expect(isinstance(settings.get(name, ""), str) and len(settings.get(name, "")) <= 1000)
+    if item.type == "text" and settings.get("font", "") not in KNOWN_FONTS:
+        # its letters would be stitched in another font
+        raise LibraryError(NEWER)
     crop = settings.get("crop")
     _expect(crop is None or len(crop) == 4 and all(_is_number(value, 0, 1) for value in crop) and crop[0] < crop[2] and crop[1] < crop[3])
     _expect(all(COLOR.fullmatch(color) and _is_number(angle, -3600, 3600) for color, angle in (settings.get("angles") or {}).items()))

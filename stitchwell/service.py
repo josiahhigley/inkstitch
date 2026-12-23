@@ -28,6 +28,7 @@ from .machine import BOBBIN_M, UNITS_PER_MM, MachineBlock, block_threads, bounds
 from .miniature import miniature
 from .model import Item, PictureSettings, Project, picture_settings, text_settings
 from .thread_words import thread_words
+from .units import listed
 from .uploads import png, prepared_picture
 
 T = TypeVar("T")
@@ -626,10 +627,12 @@ def notes_of(result: Result) -> List[List[Tuple[str, str]]]:
     notes = []
     for block in result.blocks:
         sources: List[Tuple[str, str]] = []
+        tags = set()
         for item_id in dict.fromkeys(owner for run in block.runs for owner, _points in run.pieces() if owner):
             if steps[item_id]:
                 # the machine stops between the steps of an applique, so each block has only one of them
                 sources.append((item_id, steps[item_id].pop(0)))
+                tags.add(item_id)
             else:
                 sources += [(item_id, source) for source in stitched.items[item_id].colors if threads[item_id].get(source) == block.color]
         about: Dict[str, List[str]] = {}
@@ -637,8 +640,9 @@ def notes_of(result: Result) -> List[List[Tuple[str, str]]]:
         for item_id, source in sorted(sources, key=lambda use: (items[use[0]].y, items[use[0]].x)):
             if note := items[item_id].note_of(source):
                 about.setdefault(note, []).append(item_id)
-        everything = {item_id for item_id, _source in sources}
-        notes.append([("" if set(owners) == everything else " and ".join(called[item_id] for item_id in dict.fromkeys(owners)), note)
+        # a block with the step of a tag is about this step, a motif on the tag only has the same thread
+        main = tags or {item_id for item_id, _source in sources}
+        notes.append([("" if main <= set(owners) else listed([called[item_id] for item_id in dict.fromkeys(owners)]), note)
                       for note, owners in about.items()])
     return notes
 

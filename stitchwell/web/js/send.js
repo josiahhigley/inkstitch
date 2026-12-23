@@ -245,7 +245,7 @@ function StopHints(steps) {
     const key = JSON.stringify([hint, notes]);
     lines.set(key, {hint, notes, threads: [...(lines.get(key)?.threads || []), index + 1]});
   }
-  return h('ul', {class: 'stops'}, [...lines].map(([key, {hint, notes, threads}]) => h('li', {key}, h('span', null, `Thread ${listed(threads)}`),
+  return h('ul', {class: 'stops'}, [...lines].map(([key, {hint, notes, threads}]) => h('li', {key}, h('span', null, `${threads.length > 1 ? 'Threads' : 'Thread'} ${listed(threads)}`),
     h('div', null, hint && h('span', null, hint), notes.map((note) => Note(note))))));
 }
 

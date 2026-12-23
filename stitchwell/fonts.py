@@ -60,6 +60,7 @@ THIN_NOTE = "Single lines like fine handwriting. Pretty on smooth fabric, but it
 # has every sign and accent, all of them as single lines
 LINE_COMPANION = "allegria20"
 
+# None of them may ever go: a project with a font which isn't here can't be opened, see KNOWN_FONTS in library.py
 FONTS: List[FontInfo] = [
     FontInfo("auberge_marif", "Auberge", "script", 12, 75, 33.8, 20, script=True, monogram=True),
     FontInfo("montecarlo", "Monte Carlo", "script", 16, 100, 29.0, 24, script=True, monogram=True),

@@ -44,6 +44,7 @@ from .fonts import CIRCLE_FONT, FONTS, FontInfo
 from .glyphs import Curves, Glyph, Stroke, font_file, sample_curves
 from .hand_stitches import THREAD_MM, WIDTH_MM, hand_stitches
 from .model import TextSettings
+from .units import listed
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,9 @@ KEPT_LETTERS = 250
 # punctuation which a font doesn't have comes from these
 COMPANIONS = {True: "montecarlo", False: "venezia"}
 PUNCTUATION = "&.,-'!?()/@+#:;\"*%="
+# Letters with thick lines would run into these signs, because the font only has room for thin ones
+SEPARATE_SIGNS = ".,!?:;'\"…’‘´`“”„"
+SIGN_GAP_MM = 0.5
 
 REPLACEMENTS = {"ß": "ss", "ẞ": "SS", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
                 "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i", "’": "'", "‘": "'", "´": "'", "`": "'", "“": '"', "”": '"', "„": '"',
@@ -228,16 +232,12 @@ class Remarks:
             them = "them" if len(elsewhere) > 1 else "it"
             other = next((info.name for info in FONTS if all(_has(info, character) for character in elsewhere)), "")
             advice = f"The font “{other}” has {them}." if other else f"Please choose another font if you need {them}."
-            result.append(f"This font has no {_listed(elsewhere)}. {advice}")
+            result.append(f"This font has no {listed(elsewhere)}. {advice}")
         if nowhere:
             other_script = any(character.isalpha() for character in nowhere)
-            result.append(f"None of the fonts has {_listed(nowhere)}, so {'they are' if len(nowhere) > 1 else 'it is'} left out."
+            result.append(f"None of the fonts has {listed(nowhere)}, so {'they are' if len(nowhere) > 1 else 'it is'} left out."
                           + (" Please write it with the letters A to Z." if other_script else ""))
         return result
-
-
-def _listed(characters: Sequence[str]) -> str:
-    return ", ".join(characters[:-1]) + " and " + characters[-1] if len(characters) > 1 else characters[0]
 
 
 def _has(info: FontInfo, character: str) -> bool:
@@ -290,6 +290,7 @@ def _line(info: FontInfo, text: str, height: float, spacing: float, remarks: Rem
     letters: List[Letter] = []
     position = 0.0
     last: Optional[Letter] = None
+    is_after_sign = False
     word_spacing = font_file(info.id).word_spacing * height / info.capital
     for character in normalize('NFC', text):
         if character.isspace():
@@ -301,10 +302,24 @@ def _line(info: FontInfo, text: str, height: float, spacing: float, remarks: Rem
             if last is not None:
                 kerning = file.kerning(last.glyph.spacing_name, letter.glyph.spacing_name) if last.source == letter.source else 0.0
                 position += (letter.glyph.min_x - kerning) * letter.scale + spacing
+            is_sign = character in SEPARATE_SIGNS
+            if info.bold and last is not None and (is_sign or is_after_sign):
+                position = _clear_of(last, letter, position)
+            is_after_sign = is_sign
             last = _moved(letter, position, 0)
             letters.append(last)
             position += file.advance(letter.glyph) * letter.scale
     return letters
+
+
+def _clear_of(last: Letter, letter: Letter, position: float) -> float:
+    """The position of the letter, further to the right if it would touch the one before it."""
+    for _repeat in range(12):
+        missing = SIGN_GAP_MM * PIXELS_PER_MM - last.shape.distance(_moved(letter, position, 0).shape)
+        if missing <= 0:
+            break
+        position += missing
+    return position
 
 
 def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) -> List[Letter]:
@@ -833,11 +848,13 @@ def _stitch_letter(letter: Letter, fabric: Fabric, start: Optional[Position], en
                                                  for stroke, shape in strokes[1:]]
         targets.append(Point(end) if end else None)
         thick_lines = _thick_lines([stroke for stroke, _shape in strokes], letter) if letter.info.bold else {}
+        # The shape of a thick line is longer than its stitches, and it can have a bar where only two dots are stitched
+        covered = [_threads(thick_lines[index]) if index in thick_lines else shape for index, (_stroke, shape) in enumerate(strokes)]
         for index, ((stroke, shape), target) in enumerate(zip(strokes, targets)):
             new_groups = thick_lines.get(index) or _stitch_stroke(stroke, shape, letter.scale, fabric, last_group, target)
             # also inside of a stroke: the line below an i and its dot can be one
             for group, next_group in zip([*groups[-1:], *new_groups], new_groups if groups else new_groups[1:]):
-                _connect(group, next_group, [later for _stroke, later in strokes[index:]])
+                _connect(group, next_group, covered[index:], 0.0 if letter.info.bold else 0.2)
             groups += new_groups
             last_group = groups[-1] if groups else last_group
         parts.append(Part(order, color, _union([shape for _stroke, shape in strokes]), groups))
@@ -909,6 +926,12 @@ def _thick_lines(strokes: Sequence[Stroke], letter: Letter) -> Dict[int, List[St
     return {index: _finished(groups, strokes[index], 0.3) for index, groups in result.items()}
 
 
+def _threads(groups: Sequence[StitchGroup]) -> BaseGeometry:
+    """The area which these stitches cover."""
+    lines = [LineString([(stitch.x, stitch.y) for stitch in group.stitches]) for group in groups]
+    return _union([line.buffer(THREAD_MM * PIXELS_PER_MM / 2, quad_segs=2) for line in lines])
+
+
 def _params(stroke: Stroke, shape: BaseGeometry, scale: float, fabric: Fabric) -> Dict[str, str]:
     """The settings of the font, adapted to the fabric and to the size of the letters."""
     params = {name: value for name, value in stroke.params.items() if name in INKSTITCH_ATTRIBS}
@@ -968,8 +991,8 @@ def _number(params: Dict[str, str], name: str, default: float) -> float:
         return default
 
 
-def _connect(group: StitchGroup, next_group: StitchGroup, covered: Sequence[BaseGeometry]) -> None:
-    """Decide how the thread gets to the next stitches: cut it, unless it is short or will be covered."""
+def _connect(group: StitchGroup, next_group: StitchGroup, covered: Sequence[BaseGeometry], margin_mm: float = 0.2) -> None:
+    """Decide how the thread gets to the next stitches: cut it, unless it is short or will be covered.  margin_mm: how exact these areas are"""
     if group.trim_after:
         return
     start, end = group.stitches[-1], next_group.stitches[0]
@@ -977,7 +1000,7 @@ def _connect(group: StitchGroup, next_group: StitchGroup, covered: Sequence[Base
     if distance < 0.5 * PIXELS_PER_MM:
         return
     line = LineString([(start.x, start.y), (end.x, end.y)])
-    margin = 0.2 * PIXELS_PER_MM
+    margin = margin_mm * PIXELS_PER_MM
     near = _union([shape for shape in covered if shape.distance(line) <= margin])
     if line.difference(near.buffer(margin, quad_segs=1)).length > VISIBLE_THREAD_MM * PIXELS_PER_MM:
         group.trim_after = True

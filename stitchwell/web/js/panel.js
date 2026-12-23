@@ -21,7 +21,7 @@ import {app, fabricOf, said, setSetting, stabilizerOf, toppingOf, unit} from './
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, isThread, nearestThread, ownUses, stepBlocks, stiffness, threadName, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
-import {capital, chosenThread, debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plainColor, plural, sizeText} from './util.js';
+import {capital, chosenThread, debounce, duration, inUnit, listed, MM_PER_INCH, number, parseLength, plainColor, plural, sizeText} from './util.js';
 
 const FABRIC_COLORS = [
   ['#ffffff', 'White'], ['#e6e2d9', 'Natural'], ['#c9ccd1', 'Gray'], ['#4a4d52', 'Charcoal'], ['#1d1d20', 'Black'], ['#22304d', 'Navy'], ['#5b708d', 'Denim blue'],
@@ -444,7 +444,8 @@ function openThread(anchor, steps, step, notes) {
     const chosen = items.filter((id) => editor.selection.has(id));
     const some = chosen.length ? chosen : [items[0]];
     const uses = {all, here: own, one: own.filter((use) => some.includes(use.item))}[where];
-    const names = some.map((id) => `“${itemName(editor.item(id) || {type: 'design'})}”`).join(', ');
+    // copies have the same name
+    const names = listed([...new Set(some.map((id) => `“${itemName(editor.item(id) || {type: 'design'})}”`))]);
     const places = [['all', 'Everywhere'], isElsewhere && ['here', 'Only here'], items.length > 1 && ['one', isElsewhere ? names : `Only ${names}`]].filter(Boolean);
     return ThreadPicker({
       title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
