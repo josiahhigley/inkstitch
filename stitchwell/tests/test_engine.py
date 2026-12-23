@@ -216,6 +216,27 @@ class EngineTest(TestCase):
         name.settings["height"] = 16
         self.assertEqual(self.order(tag, name)[-1], "name")
 
+    def test_name_which_is_too_large_for_a_tag(self) -> None:
+        def place(*items: Item) -> Any:
+            return self.service.preview(Project(items=list(items), fabric="film"))["items"][name.id]["on_applique"]
+
+        tag, name = self.tag(), Item(type="text", name="name", settings={"text": "Leonora", "font": "venezia", "height": 24})
+        for items in ((tag, name), (name, tag)):
+            # it is never hidden below the fabric
+            self.assertEqual(self.order(*items, fabric="film")[-1], "name")
+            self.assertEqual((place(*items)["applique"], place(*items)["before_step"], place(*items)["over_edge"]), (tag.id, None, True))
+        # what somebody has chosen counts
+        name.before_step = 3
+        self.assertEqual(self.order(tag, name, fabric="film")[3], "name")
+        # also if it was chosen when it was on the tag, but now it is beside it
+        name.y = 45
+        self.assertIsNone(place(tag, name))
+
+    def test_what_looks_out_behind_a_tag_stays_there(self) -> None:
+        bow = self.motif(radius=12, x=40)
+        self.assertEqual(self.order(bow, self.tag(), fabric="film")[0], "motif")
+        self.assertEqual(self.order(self.tag(), bow, fabric="film")[-1], "motif")
+
     def test_name_on_a_normal_applique_is_on_top(self) -> None:
         """There is no back, and nothing of the design should cover it"""
         bear = [("#000000", [circle(35)]), ("#0a55a3", [circle(35)]), ("#c8a030", [satin_circle(3)]), ("#f64a8a", [satin_circle(35)]),
@@ -267,7 +288,8 @@ class EngineTest(TestCase):
         tag, motif = self.tag(steps=blank), self.motif()
         self.assertEqual(self.order(tag, motif)[-1], "motif")
         place = self.service.preview(Project(items=[tag, motif]))["items"][motif.id]["on_applique"]
-        self.assertEqual(place, {"applique": tag.id, "before_step": None, "chosen": False, "first_step": 2, "back_step": 2, "is_unclear": False})
+        self.assertEqual(place, {"applique": tag.id, "before_step": None, "chosen": False, "first_step": 2, "back_step": 2, "is_unclear": False,
+                                 "over_edge": False})
         # satin around the edge is for shirts, but not if there is only film in the hoop
         blank[-2:] = [("#ffd911", [satin_circle(35) * [1, 23 / 35]])]
         tag = self.tag(steps=blank)

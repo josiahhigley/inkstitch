@@ -951,6 +951,37 @@ test('when something on an applique is stitched can be seen and changed', () => 
   assert.equal(textOf(byClass(Panel(), 'when-stitched')), 'Stitched after the design below it');
   editor.preview.items[motif.id].on_applique.is_unclear = true;
   assert.equal(textOf(byClass(Panel(), 'when-stitched')), 'Stitched after the design below it If the design gets a back, choose the step which holds it.');
+  // over the edge no step is right
+  Object.assign(editor.preview.items[motif.id].on_applique, {is_unclear: false, back_step: 2, over_edge: true});
+  assert.equal(textOf(byClass(Panel(), 'when-stitched')), 'Stitched after the design below it');
+});
+
+test('a free place for a tag and for what is on it, if there is nothing else in the hoop', () => {
+  const {editor, tag, motif, places} = openTagOf(60, 40);
+  const check = (id, item) => { editor.preview.checks = [{id, level: 'warning', title: 'On top', detail: '', item, fix: null}]; };
+  const undone = () => { editor.undo(); assert.deepEqual(places().map(([, x, y]) => [x, y]), [[0, 0], [0, 0]]); };
+  editor.project.items.reverse();
+  check('covered', tag.id);
+  click(Panel(), 'Find a free place');
+  assertSideBySide(editor.project.items, editor.project.hoop);
+  undone();
+  // a motif which is too large for the tag can be beside it, but letters fall apart there
+  check('over-edge', motif.id);
+  click(Panel(), 'Find a free place');
+  assertSideBySide(editor.project.items, editor.project.hoop);
+  undone();
+  Object.assign(editor.item(motif.id), {type: 'text'});
+  assert.ok(!textOf(Panel()).includes('Find a free place'));
+});
+
+test('what is on a tag stays in the hoop if the tag is deleted', () => {
+  // like it stays where it is if only the tag is dragged: it can be for another tag
+  const {editor, tag, places} = openTagOf(60, 40);
+  const before = places();
+  editor.remove([editor.item(tag.id)]);
+  assert.deepEqual(places().map(([name]) => name), ['Scissors']);
+  editor.undo();
+  assert.deepEqual(places(), before);
 });
 
 test('the steps at the machine say what to do with the fabric', async () => {

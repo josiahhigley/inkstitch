@@ -67,6 +67,12 @@ class Piece:
         return self.steps[0]
 
 
+def is_tag(pieces: Sequence[Piece], is_film: bool) -> bool:
+    """Whether a design is made in the hoop.  With only film in it (is_film) that is everything with a step which holds the fabric, without one
+    it is lace."""
+    return any(piece.finish_before is not None or is_film and len(piece.steps) > 2 for piece in pieces)
+
+
 def pieces_of(blocks: Sequence[DesignBlock]) -> List[Piece]:
     """The pieces of fabric of a design which is made in steps"""
     steps = [[run.points for run in block.runs if len(run.points) > 1] for block in blocks]

@@ -36,7 +36,7 @@ from shapely.affinity import affine_transform, translate
 from shapely.geometry.base import BaseGeometry
 
 from . import lettering
-from .applique import Piece, pieces_of
+from .applique import Piece, is_tag, pieces_of
 from .artwork import ArtShape, Artwork
 from .designs import Design, load_design
 from .fabrics import Fabric, get_fabric
@@ -52,6 +52,12 @@ TRIM_DISTANCE_MM = 3.0
 ITEM_TAG = "item:"
 # So much of something on an applique may be covered by its edge, for example the tip of a leaf
 MAX_BELOW_EDGE = 0.15
+# With so much of itself on the fabric of a tag something is meant to be on it, even if it reaches over the edge
+ON_FABRIC = 0.1
+# Something lies on two tags if the second one has more than this share of what the first one has
+ON_SECOND_TAG = 0.25
+# What comes before a tag and has less than this on it looks out behind it on purpose
+MOSTLY_ON_IT = 0.5
 
 LEFT_OUT = "A small part could not be stitched and has been left out."
 
@@ -99,6 +105,8 @@ class OnApplique:
     back_step: Optional[int] = None
     # several steps could hold a back
     is_unclear: bool = False
+    # It lies on a tag, but not all of it.  So it is stitched at the end, over the edge and through the back, unless somebody chooses a step.
+    over_edge: bool = False
 
 
 @dataclass
@@ -277,6 +285,11 @@ def _moved(area: BaseGeometry, item: Item) -> BaseGeometry:
     return translate(area, item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)
 
 
+def fabric_of(applique: StitchedItem, item: Item) -> BaseGeometry:
+    """Where the pieces of fabric of an applique lie, without their edge"""
+    return _moved(shapely.union_all([piece.area for piece in applique.pieces]), item)
+
+
 def _placed_groups(unit: Unit) -> List[StitchGroup]:
     offset = Point(unit.item.x * PIXELS_PER_MM, unit.item.y * PIXELS_PER_MM)
     groups = []
@@ -397,18 +410,21 @@ def _share_threads(units: List[Unit], max_distance: float) -> None:
 def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], is_film: bool, on_applique: Dict[str, OnApplique]) -> List[Unit]:
     """What is stitched inside of an applique before it is made disappears below the piece of fabric.  So it comes after the applique,
     even if it is further down in the project.  But a back of the applique must not be stitched on, so sometimes it comes in between."""
+    over_edge = _over_the_edge(units, items, is_film)
     for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None):
         numbers = [number for number, unit in enumerate(units) if unit.item.id == item_id]
         steps = [units[number] for number in numbers]
         first, last = numbers[0], numbers[-1]
         # all of an item or nothing: it must not be torn apart, and the steps of another applique have to stay in their order
-        outside = {unit.item.id for unit in units[:first] if not any(step.geometry.contains(unit.geometry) for step in steps)}
+        outside = {unit.item.id for unit in units[:first]
+                   if over_edge.get(unit.item.id) != item_id and not any(step.geometry.contains(unit.geometry) for step in steps)}
         hidden = {number for number in range(first) if units[number].item.id not in outside}
         waiting = [*sorted(hidden), *range(last + 1, len(units))]
         early: Dict[int, int] = {}
         for other_id in dict.fromkeys(units[number].item.id for number in waiting):
             others = [number for number, unit in enumerate(units) if unit.item.id == other_id]
-            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces, is_film)
+            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces, is_film,
+                                       over_edge.get(other_id) == item_id)
             if place is None or not set(others) <= set(waiting):
                 continue
             if other_id in on_applique and (place.before_step is None or on_applique[other_id].before_step is not None):
@@ -432,23 +448,60 @@ def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], is_film:
     return units
 
 
-def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece], is_film: bool) -> Optional[OnApplique]:
+def _over_the_edge(units: List[Unit], items: Mapping[str, StitchedItem], is_film: bool) -> Dict[str, str]:
+    """The items which lie on a tag and reach over its edge, and this tag"""
+    tags = {unit.item.id: unit.item for unit in units if is_tag(items[unit.item.id].pieces, is_film)}
+    if not tags:
+        return {}
+    areas = {item_id: shapely.union_all([unit.geometry for unit in units if unit.item.id == item_id])
+             for item_id in dict.fromkeys(unit.item.id for unit in units)}
+    appliques = {unit.item.id: areas[unit.item.id].convex_hull for unit in units if unit.covered is not None}
+    inside = {item_id for item_id, area in areas.items()
+              if any(other_id != item_id and applique.contains(area) for other_id, applique in appliques.items())}
+    # a small applique on a tag belongs to the tag
+    fabrics = {item_id: fabric_of(items[item_id], tag) for item_id, tag in tags.items() if item_id not in inside}
+    order = list(areas)
+    result = {}
+    for item_id, area in areas.items():
+        tag_id = None if item_id in appliques or item_id in inside else _tag_below(area, fabrics)
+        if tag_id and (order.index(tag_id) < order.index(item_id) or _is_mostly_on(area, appliques[tag_id])):
+            result[item_id] = tag_id
+    return result
+
+
+def _tag_below(area: BaseGeometry, fabrics: Mapping[str, BaseGeometry]) -> Optional[str]:
+    """The tag something lies on.  None for what only touches its edge of lace, and for what lies across two tags on purpose."""
+    shares = sorted(((fabric.intersection(area).area, tag_id) for tag_id, fabric in fabrics.items()), reverse=True)
+    if not shares or shares[0][0] <= ON_FABRIC * area.area or len(shares) > 1 and shares[1][0] > ON_SECOND_TAG * shares[0][0]:
+        return None
+    return shares[0][1]
+
+
+def _is_mostly_on(area: BaseGeometry, tag: BaseGeometry) -> bool:
+    """Not if the tag is a small part of something larger"""
+    return tag.intersection(area).area >= MOSTLY_ON_IT * area.area and not area.convex_hull.contains(tag)
+
+
+def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece], is_film: bool, over_edge: bool = False) -> Optional[OnApplique]:
     """When an item has to be stitched which lies on an applique.  None: it doesn't.
 
     is_film: the design is made in the hoop, so it could have a back even if it looks like an applique on a shirt
+    over_edge: see _over_the_edge
     """
     applique = steps[0].item
     everything = shapely.union_all([unit.geometry for unit in units])
-    if not shapely.union_all([step.geometry for step in steps]).convex_hull.contains(everything):
+    if not over_edge and not shapely.union_all([step.geometry for step in steps]).convex_hull.contains(everything):
         return None
     below = [piece for piece in (replace(piece, area=_moved(piece.area, applique)) for piece in pieces) if piece.area.intersects(everything)]
     backs = [piece.maybe_before if piece.finish_before is None else piece.finish_before for piece in below if is_film or not piece.has_satin_edge]
     place = OnApplique(applique.id, first_step=min((piece.steps[1] + 1 for piece in below), default=1),
                        back_step=min((step for step in backs if step is not None), default=None),
-                       is_unclear=any(piece.is_unclear for piece in below if is_film or not piece.has_satin_edge))
+                       is_unclear=any(piece.is_unclear for piece in below if is_film or not piece.has_satin_edge), over_edge=over_edge)
     chosen = units[0].item.before_step
     if chosen is not None:
         place.before_step, place.chosen = chosen if chosen <= steps[-1].step else None, True
+        return place
+    if over_edge:
         return place
     allowed = MAX_BELOW_EDGE * everything.area
     before = min((piece.finish_before for piece in below if piece.finish_before is not None and everything.difference(piece.area).area <= allowed),
