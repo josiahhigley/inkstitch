@@ -2,7 +2,7 @@ import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest import TestCase
 
 import numpy as np
@@ -343,6 +343,22 @@ class EngineTest(TestCase):
         second.colors = {**white, TAG[4][0]: "#ed171f"}
         self.assertEqual(self.order(first, second)[:4], together[:4])
         self.assertEqual(self.order(first, second, sort_colors=False)[0], "tagA1")
+
+    def test_a_full_hoop_has_as_many_stops_as_one_tag(self) -> None:
+        """Like copies.js puts them there: all are turned, and each has its own motif and name, which can be different."""
+        def tag_at(x: float, y: float, text: str) -> List[Item]:
+            place: Dict[str, Any] = {"x": x, "y": y, "rotation": 90.0}
+            name = Item(type="text", name="name", settings={"text": text, "font": "venezia", "height": 12}, **{**place, "x": x - 10})
+            return [self.tag(**place), self.motif(**{**place, "x": x + 10}), name]
+
+        one = self.service.preview(Project(items=tag_at(0, 0, "Leo"), fabric="film"))
+        width, height = one["stats"]["width"] + 4, one["stats"]["height"] + 4
+        places = [(across * width / 2, down * height / 2) for down in (-1, 1) for across in (-1, 1)]
+        items = [item for place, text in zip(places, ("Leo", "Emma", "Leo", "Leo")) for item in tag_at(*place, text)]
+        full = self.service.preview(Project(items=items, fabric="film"))
+        self.assertEqual(full["stats"]["thread_changes"], one["stats"]["thread_changes"])
+        self.assertEqual([block["hint"] for block in full["blocks"]], [block["hint"] for block in one["blocks"]])
+        self.assertEqual(full["checks"], one["checks"])
 
     def test_copies_which_can_not_be_made_at_the_same_time(self) -> None:
         white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in TAG}

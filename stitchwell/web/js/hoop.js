@@ -6,6 +6,7 @@
 // The main screen: list of items, the hoop and the toolbar.  What is on the right is in panel.js
 
 import {BusyNote, PlayerBar, StageBox, Tools, ZoomControls} from './canvas.js';
+import {openCopies} from './copies.js';
 import {classes, h} from './dom.js';
 import {adjustPicture, duplicate, goHome} from './flow.js';
 import {openLettering} from './lettering.js';
@@ -153,7 +154,8 @@ function Layer(item, index, count) {
     onContextmenu: (event) => {
       event.preventDefault();
       if (!selected) editor.select([item.id]);
-      openMenu({x: event.clientX, y: event.clientY}, itemMenu(editor.selected), name);
+      const at = {x: event.clientX, y: event.clientY};
+      openMenu(at, itemMenu(editor.selected, at), name);
     },
   },
   renaming === item.id ? h('div', {class: 'layer-main'}, h('span', {class: 'layer-picture', style: {'background-color': editor.project.fabric_color}, mount: thumbnail(item)}), h('input', {
@@ -242,7 +244,8 @@ export function editItem(item) {
   else app.stage.focusOn(app.editor.scene.box(item));
 }
 
-export function itemMenu(items) {
+// at: where the menu is
+export function itemMenu(items, at = null) {
   const {editor, stage} = app;
   if (!items.length) {
     return [
@@ -264,6 +267,7 @@ export function itemMenu(items) {
     {label: 'Copy', shortcut: `${keys.command}C`, action: () => copyItems(items)},
     ...(clipboard.length ? [{label: 'Paste', shortcut: `${keys.command}V`, action: () => pasteItems()}] : []),
     {label: 'Duplicate', shortcut: `${keys.command}D`, action: () => duplicate(items)},
+    {label: 'Make several…', disabled: items.every((entry) => entry.hidden), action: () => openCopies(items, at)},
     ...(single ? [{label: 'Rename', action: () => renameItem(item)}] : []),
     {label: items.every((entry) => entry.hidden) ? 'Show' : 'Hide', action: () => editor.hide(items, !items.every((entry) => entry.hidden))},
     '-',

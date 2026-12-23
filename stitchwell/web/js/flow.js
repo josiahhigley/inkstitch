@@ -270,7 +270,7 @@ function addDesigns(files, {at = null, then, count, anyway = false}) {
 }
 
 // What can be seen in the hoop, without some items
-const others = (editor, ids = []) => editor.project.items.filter((item) => !item.hidden && !ids.includes(item.id));
+export const others = (editor, ids = []) => editor.project.items.filter((item) => !item.hidden && !ids.includes(item.id));
 
 // Something which is much smaller than what is below it is probably meant to be there, like a flower in a wreath
 const SMALL_PART = 0.4;
@@ -581,30 +581,37 @@ function besideTheRest(editor, items, rest, patience) {
 const isMadeInSteps = (editor, {file}) => Boolean(file) && editor.project.items.some((item) => (
   item.file === file && Boolean(editor.preview?.items[item.id]?.steps?.length)));
 
-// What lies on a tag: also what is hidden or reaches a little over its edge
-function whatIsOn(editor, tag) {
-  const around = editor.scene.around([tag]);
+const isCopy = (one, other) => one.type === other.type && one.file === other.file && one.settings.text === other.settings.text;
+const liesOn = (editor, one, other) => overlap(editor.scene.around([one]), editor.scene.around([other]));
+
+// What lies on something, for example on a tag: also what is hidden or reaches a little over its edge
+function whatIsOn(editor, below) {
+  const around = editor.scene.around([below]);
   const all = editor.project.items;
   const isOn = (item) => {
     const box = editor.scene.around([item]);
     return box.width * box.height < SMALL_PART * around.width * around.height && overlap(box, around);
   };
-  const later = all.slice(all.indexOf(tag) + 1);
+  const later = all.slice(all.indexOf(below) + 1);
   // copies which are on top of each other: what follows the next one belongs to it
-  const next = later.findIndex((item) => item.file === tag.file);
+  const next = later.findIndex((item) => isCopy(item, below) && liesOn(editor, item, below));
   return (next < 0 ? later : later.slice(0, next)).filter(isOn);
+}
+
+// The same, and what has to be stitched on a tag because it doesn't fit beside its edge
+export function whatBelongsTo(editor, below) {
+  const {items} = editor.project;
+  const onIt = new Set(whatIsOn(editor, below));
+  const hasTwin = items.some((other) => other !== below && isCopy(other, below) && liesOn(editor, other, below));
+  return items.filter((other) => onIt.has(other) || !hasTwin && editor.preview?.items[other.id]?.on_applique?.applique === below.id);
 }
 
 // To where nothing else is, for something which lies on top of other things
 export function placeFreely(item) {
   const {editor} = app;
-  const {items: known} = editor.preview;
   const isTag = isMadeInSteps(editor, item);
   // a tag takes along what is stitched on it, and its size is right for the fabric
-  const onIt = new Set(isTag ? whatIsOn(editor, item) : []);
-  const around = editor.scene.around([item]);
-  const hasTwin = editor.project.items.some((other) => other !== item && other.file === item.file && overlap(editor.scene.around([other]), around));
-  const items = editor.project.items.filter((other) => other === item || onIt.has(other) || !hasTwin && known[other.id]?.on_applique?.applique === item.id);
+  const items = [item, ...(isTag ? whatBelongsTo(editor, item) : [])];
   const rest = others(editor, items.map(({id}) => id));
   // rather a little smaller than everything somewhere else
   const {factor, isMoved, move} = besideTheRest(editor, items, rest, isTag ? 0 : 0.1);

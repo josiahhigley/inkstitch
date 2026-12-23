@@ -118,6 +118,8 @@ A name means another color if the plain words for the thread and for the machine
 the page knows where there is room, so it adds the button "Find a free place" itself. "covered" compares whole shapes: a sketch counts with
 everything between its lines, but not a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
 "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
+What is the same for several copies of a thing is one check with the first of them as its `item`, and its fix changes all of them.
+It has none if they would grow into each other.
 
 The machine stops between the steps of an applique, so each of them has its own block: the first entry of `steps` belongs to the first block with
 stitches of this item. Tags and other things which are made in the hoop often get a back: when the front is finished, a piece of fabric is taped
@@ -142,6 +144,12 @@ chosen (at first inches): the page with `said()` in `state.js`, the sheet with `
 A new picture starts with the style "sketch" if it is a photo and "filled" if not (`setUpPictures` in `flow.js`). It is a part of the saved
 project before its settings are chosen. The style is always saved: without one it is "filled", as in projects of the first version.
 `place.js` decides where new things go in the hoop, and `drop.js` reads folders which are dropped.
+
+"Make several" (`copies.js`) puts so many of the same thing in the hoop as somebody wants, for example four tags with their motifs and names.
+What lies on a thing always goes along with it. Things of the same file or text and the same size count as copies which are there already,
+whatever lies on them, and stay as they are. If there is nothing else in the hoop, all of them get equal places in rows in its middle, and they
+are turned by 90° if there is no room without it. Otherwise nothing which is there moves, and the new ones go to free places. The pictures in
+the popover show the stitches which are known already, so nothing is asked from the server until a number is chosen.
 
 An item with an impossible size (see `min_size` and `max_size`, for text it is the height of its capital letters) only has an error in
 `items`. The other items are stitched, and the project can be saved.

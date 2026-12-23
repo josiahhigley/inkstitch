@@ -134,6 +134,8 @@ BURIED = 0.8
 THIN_MM, WIDE_SHARE = 1.2, 0.3
 # Gaps between stitches which are smaller than this belong to a thing (mm)
 GAP_MM = 8
+# Copies which get larger together still need this gap between them (mm)
+COPIES_APART_MM = 2.0
 # Two things only cover each other if both have stitches near this share of what they have in common.  A wreath around a picture has not.
 TOUCHING = 0.4
 # Lace has holes up to this size (mm).  It holds a letter which has this much of itself on the lace.
@@ -150,14 +152,14 @@ ABOUT_THE_PICTURE = ("too-many-stitches", "too-many-colors", "density", "long-st
 NO_COLORS = "This file has no colors, only the places where the thread changes. The colors you see are made up: choose your own."
 
 
-# whether everything has room in the hoop if this item gets larger by this factor
+# whether everything has room in the hoop if this item gets larger by this factor, and its copies as large as it is then
 HasRoom = Callable[[Item, float], bool]
 
 
 def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock]) -> List[Check]:
     checks: List[Check] = []
     fabric = get_fabric(stitched.project.fabric)
-    has_room = partial(_has_room, stitched.project, _item_bounds(blocks))
+    has_room = partial(_has_room, stitched, _item_bounds(blocks))
     for item in stitched.project.items:
         if item.id in stitched.items:
             checks += _item_checks(stitched, item, fabric, has_room)
@@ -175,7 +177,21 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
         checks += _color_checks(stitched, blocks)
         checks += _name_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
-    return sorted(checks, key=lambda check: order[check.level])
+    return sorted(_once(checks), key=lambda check: order[check.level])
+
+
+def _once(checks: Sequence[Check]) -> List[Check]:
+    """What is the same for several copies is only said for the first one, and its button changes all of them."""
+    found: Dict[Tuple[str, str, str], Check] = {}
+    result = []
+    for check in checks:
+        first = found.setdefault((check.id, check.title, check.detail), check)
+        # the list of what is in the hoop marks each one with an error
+        if first is check or check.level == "error":
+            result.append(check)
+        elif first.fix and check.fix:
+            first.fix.changes += check.fix.changes
+    return result
 
 
 def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Optional[Verdict]:
@@ -300,14 +316,29 @@ def _item_bounds(blocks: Sequence[MachineBlock]) -> Dict[str, np.ndarray]:
             / UNITS_PER_MM for owner, pieces in points.items()}
 
 
-def _has_room(project: Project, bounds: Dict[str, np.ndarray], item: Item, factor: float) -> bool:
+def _has_room(stitched: Stitched, bounds: Dict[str, np.ndarray], item: Item, factor: float) -> bool:
     if item.id not in bounds:
         return True
-    center = np.array([item.x, item.y])
-    resized = {**bounds, item.id: center + (bounds[item.id] - center) * factor}
+    project, size = stitched.project, factor * _size_of(stitched, item)[1]
+    # they have the same check, and its button is for all of them
+    copies = [other for other in project.items
+              if other.id in bounds and (other.type, other.file, name_of(other)) == (item.type, item.file, name_of(item))]
+    resized = dict(bounds)
+    for copy in copies:
+        center = np.array([copy.x, copy.y])
+        resized[copy.id] = center + (bounds[copy.id] - center) * max(1, size / _size_of(stitched, copy)[1])
+    before, after = (_gaps(np.array([boxes[copy.id] for copy in copies])) for boxes in (bounds, resized))
+    if np.any((before > 0) & (after < COPIES_APART_MM)):
+        return False
     width, height = np.max([box[1] for box in resized.values()], axis=0) - np.min([box[0] for box in resized.values()], axis=0)
     fits = _fits(width, height, project.hoop) or _fits(height, width, project.hoop)
     return fits and _height_on_cap(project, width, height) <= CAP_HEIGHT_MM + SIZE_TOLERANCE_MM
+
+
+def _gaps(boxes: np.ndarray) -> np.ndarray:
+    """How far each of them is from each other one.  Less than 0: they overlap, like each one with itself."""
+    first, last = boxes[:, 0], boxes[:, 1]
+    return np.maximum(first[:, None] - last, first - last[:, None]).max(axis=2)
 
 
 def _height_on_cap(project: Project, width: float, height: float) -> float:

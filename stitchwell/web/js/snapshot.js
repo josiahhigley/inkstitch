@@ -42,14 +42,14 @@ export function paintBlocks(target, blocks, fabric, {zoom, x = 0, y = 0}) {
 
 let pending = new Map();
 
-// A canvas for h() which always shows the stitches of the session
-export function sessionCanvas(session, {below = 0, ...props} = {}) {
+// A canvas for h() which always shows the stitches of the session.  hoop: the canvas is this hoop, and not only as large as the stitches
+export function sessionCanvas(session, {below = 0, hoop = null, ...props} = {}) {
   return ['canvas', {
     ...props, 'aria-hidden': 'true',
     ref: (canvas) => {
       if (!canvas) return;
       canvas.session = session;
-      canvas.below = below;
+      Object.assign(canvas, {below, hoop});
       refresh(canvas);
     },
     'data-version': `${session.scene.version} ${JSON.stringify(session.project.items.map((item) => [item.x, item.y, item.width, item.rotation, item.hidden, item.settings.height]))} ${session.project.fabric}${session.project.fabric_color}`,
@@ -70,5 +70,5 @@ function refresh(canvas) {
   pending = new Map([...pending].filter(([other]) => other.isConnected));
   pending.set(canvas, signature);
   [canvas.width, canvas.height] = [width, height];
-  paintSession(canvas, session, {below: canvas.below * ratio});
+  paintSession(canvas, session, canvas.hoop ? {bounds: {...canvas.hoop, center: [0, 0]}, margin: 0} : {below: canvas.below * ratio});
 }

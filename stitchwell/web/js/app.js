@@ -324,7 +324,10 @@ async function begin() {
     edit: editItem,
     hint: resizeHint,
     text: (at) => openLettering({at}),
-    menu: (item, event) => openMenu({x: event.clientX, y: event.clientY}, itemMenu(item ? app.editor.selected : []), 'Item'),
+    menu: (item, event) => {
+      const at = {x: event.clientX, y: event.clientY};
+      openMenu(at, itemMenu(item ? app.editor.selected : [], at), 'Item');
+    },
   });
   // how long pictures take on this computer
   Session.onconversion = (seconds) => {
