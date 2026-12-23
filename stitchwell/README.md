@@ -118,6 +118,7 @@ the page knows where there is room, so it adds the button "Find a free place" it
 everything between its lines, but not a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
 "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
 What is the same for several copies of a thing is one check with the first of them as its `item`, and its fix changes all of them.
+It has none if they would grow into each other.
 
 The machine stops between the steps of an applique, so each of them has its own block: the first entry of `steps` belongs to the first block with
 stitches of this item. Tags and other things which are made in the hoop often get a back: when the front is finished, a piece of fabric is taped

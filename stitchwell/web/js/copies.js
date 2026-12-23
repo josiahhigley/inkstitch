@@ -27,17 +27,19 @@ const LABEL = 'Make several';
 // ------------------------------------------------------------------------------------------------------ what is copied
 
 const isNear = (one, other) => Math.abs(one - other) < 0.5;
-const originOf = ({type, file, settings}) => JSON.stringify([type, file, settings]);
+// The settings of a saved project have another order than the ones which somebody has just chosen
+const inOrder = (_, value) => (value && Object.getPrototypeOf(value) === Object.prototype ? Object.fromEntries(Object.entries(value).sort()) : value);
+const originOf = ({type, file, settings}) => JSON.stringify([type, file, settings], inOrder);
 
 function isSame(scene, one, other) {
   const [box, otherBox] = [scene.box(one), scene.box(other)];
   return originOf(one) === originOf(other) && isNear(box.width, otherBox.width) && isNear(box.height, otherBox.height);
 }
 
-// Letters on a tag need the tag, so this is what somebody wants to have several times
-function tagBelow(editor, item) {
-  const below = editor.item(editor.preview?.items[item.id]?.on_applique?.applique);
-  return below ? tagBelow(editor, below) : item;
+// Letters on a tag need the tag, so this is what somebody wants to have several times.  Two tags at the same place lie on each other.
+function tagBelow(editor, item, above = []) {
+  const below = above.includes(item) ? null : editor.item(editor.preview?.items[item.id]?.on_applique?.applique);
+  return below ? tagBelow(editor, below, [...above, item]) : item;
 }
 
 function largestOf(scene, items) {
@@ -100,6 +102,14 @@ class Copies {
   // Without stitches nobody knows how large it is
   get isKnown() {
     return this.sources.every(({items}) => items.every(({id, hidden}) => hidden || this.editor.scene.known.has(id)));
+  }
+
+  // About so many stitches it will be
+  stitches(count) {
+    const {scene: {known}} = this.editor;
+    const inGroup = ({items}) => items.filter(({hidden}) => !hidden)
+      .reduce((sum, {id}) => sum + known.get(id).runs.reduce((points, run) => points + run.points.length / 2, 0), 0);
+    return this.preview.stats.stitches + (count - this.now) * Math.max(...this.sources.map(inGroup));
   }
 
   // The first ones of the new groups
@@ -228,10 +238,11 @@ export function openCopies(items, at = null) {
     if (!copies.isKnown) return nothing(editor.busy ? 'Waiting for the stitches…' : 'Nothing is stitched yet');
     const {now, most} = copies;
     const numbers = Array.from({length: Math.max(0, most - now)}, (_, index) => now + 1 + index);
-    if (!numbers.includes(count)) count = most;
+    const best = numbers.findLast((number) => !isTooMuch(copies, number)) ?? numbers[0];
+    if (!numbers.includes(count)) count = best;
     return [
       h('h3', null, `How many ${isSideBySide(copies) ? 'of these' : `“${itemName(copies.sources[0].main)}”`} in this hoop?`),
-      !numbers.length ? h('p', null, noMore(copies)) : numbers.length <= FEW ? Few(copies, numbers, use) : Many(copies, count, choose, use),
+      !numbers.length ? h('p', null, noMore(copies)) : numbers.length <= FEW ? Few(copies, numbers, best, use) : Many(copies, count, choose, use),
       numbers.length > 0 && copies.rest.length > 0 && nothing('Everything else stays where it is.'),
     ];
   }});
@@ -243,17 +254,21 @@ function isSideBySide({editor, sources: [{main, items}]}) {
   return !items.every((item) => item === main || own.includes(item));
 }
 
-function Few(copies, numbers, use) {
+// The machine may refuse a file with so many stitches
+const isTooMuch = (copies, count) => copies.stitches(count) > app.info.max_stitches;
+
+function Few(copies, numbers, best, use) {
   return h('div', {class: 'several-choices'}, numbers.map((number) => h('button', {
-    type: 'button', key: number, 'data-first': number === copies.most ? true : undefined, onClick: () => use(number),
-  }, Picture(copies, number), h('b', null, number), number === copies.most && h('span', null, 'fills the hoop'))));
+    type: 'button', key: number, 'data-first': number === best ? true : undefined, onClick: () => use(number),
+  }, Picture(copies, number), h('b', null, number),
+  isTooMuch(copies, number) ? h('span', null, 'many stitches') : number === copies.most && h('span', null, 'fills the hoop'))));
 }
 
 function Many(copies, count, choose, use) {
   const {now, most} = copies;
   return h('div', {class: 'several-many'},
     Picture(copies, count),
-    Slider({label: 'All together', value: count, min: now + 1, max: most, text: String(count), onInput: choose}),
+    Slider({label: 'All together', value: count, min: now + 1, max: most, text: `${isTooMuch(copies, count) ? 'many stitches: ' : ''}${count}`, onInput: choose}),
     Button({label: `Put ${count} in the hoop`, kind: 'primary', 'data-first': true, onClick: () => use(count)}));
 }
 

@@ -138,7 +138,7 @@ beforeEach(() => {
     'POST /api/stitch': (project) => stitchesFor(project),
   };
   Object.assign(app, {
-    info: {fabrics: FABRICS, threads: THREADS, hoops: [], platform: 'darwin', min_size: 1, max_size: 400}, settings: {unit: 'in'}, editor: null, setup: null, opening: null, projects: [], deleted: [], fonts: [FONT], toasts: [],
+    info: {fabrics: FABRICS, threads: THREADS, hoops: [], platform: 'darwin', min_size: 1, max_size: 400, max_stitches: 50000}, settings: {unit: 'in'}, editor: null, setup: null, opening: null, projects: [], deleted: [], fonts: [FONT], toasts: [],
     player: {active: false}, screen: 'start', stage: {draw: nothing, attach(session) { this.session = session; }, setTool: nothing, root: element(), resizeLimits: () => ({low: 0, high: Infinity})}, update: nothing,
   });
 });
@@ -708,6 +708,27 @@ test('tags which are different already stay different', () => {
   assert.deepEqual(editor.project.items.map(({name}) => name), ['Tag', 'Scissors', 'Tag', 'Bird', 'Tag', 'Scissors', 'Tag', 'Bird']);
 });
 
+test('two tags at the same place become several tags beside each other', () => {
+  const {editor, tag, motif, places} = openTagOf(80, 56);
+  const [twin, otherMotif] = editor.copies([tag, motif]);
+  editor.change('Add', (project) => { project.items.push(twin, otherMotif); });
+  // this is what the engine says: each tag lies on the other one
+  const {items: known} = editor.preview;
+  [known[twin.id], known[otherMotif.id]] = structuredClone([known[tag.id], known[motif.id]]);
+  known[tag.id].on_applique = {applique: twin.id};
+  known[twin.id].on_applique = {applique: tag.id};
+  for (const item of [tag, twin, motif, otherMotif]) {
+    editor.select([item.id]);
+    click(Panel(), 'Make several');
+    assert.match(textOf(several()), /^How many “Tag” in this hoop\?/);
+    assert.deepEqual(numbers(), ['3', '4 fills the hoop']);
+    closePopover();
+  }
+  click(Panel(), 'Make several');
+  click(several(), '4 fills the hoop');
+  assertTagsApart(places(), 4, 56, 80);
+});
+
 test('motifs belong to their tags in every order of the list', () => {
   const {editor, places} = openTagOf(80, 56);
   editor.select([editor.project.items[0].id]);
@@ -788,6 +809,49 @@ test('a small name has a slider instead of many pictures', () => {
   assert.equal(editor.project.items.length, 40);
   click(Panel(), 'Make several');
   assert.match(textOf(several()), /There are 40 already\. More are too many for one project\.$/);
+});
+
+test('a name which was written again is still one of the same names', () => {
+  const editor = openNames(['Leo', -40], ['Leo', 40]);
+  // the server gives saved projects back in alphabetical order, and the dialog has an order of its own
+  editor.project.items[0].settings = {font: 'script', height: 20, text: 'Leo'};
+  editor.select([editor.project.items[1].id]);
+  click(Panel(), 'Make several');
+  assert.doesNotMatch(textOf(several()), /Everything else/);
+  click(several(), 'Put 21 in the hoop');
+  assert.equal(editor.project.items.length, 21);
+});
+
+test('the number which is suggested is not too much for the machine', () => {
+  const {editor, tag} = openTagOf(80, 56);
+  // each of them has so many stitches
+  const have = (count) => {
+    const known = editor.scene.known.get(tag.id);
+    editor.scene.known.set(tag.id, {...known, runs: [{color: '#f0f0f0', points: Array(2 * count).fill(0)}]});
+    editor.preview.stats.stitches = count;
+  };
+  const suggested = () => all(several(), ({props}) => props['data-first']).map(textOf);
+  editor.select([tag.id]);
+  have(12000);
+  click(Panel(), 'Make several');
+  assert.deepEqual([numbers(), suggested()], [['2', '3', '4 fills the hoop'], ['4 fills the hoop']]);
+  closePopover();
+  have(16000);
+  click(Panel(), 'Make several');
+  assert.deepEqual([numbers(), suggested()], [['2', '3', '4 many stitches'], ['3']]);
+  closePopover();
+  // with more numbers it is said above the slider
+  app.info.max_stitches = 10000;
+  openNames(['Mia', 0]);
+  const [name] = app.editor.project.items;
+  app.editor.preview.stats.stitches = 900;
+  app.editor.scene.known.get(name.id).runs[0].points = Array(1800).fill(0);
+  click(Panel(), 'Make several');
+  assert.match(textOf(several()), /Put 11 in the hoop$/);
+  const [slider] = all(several(), ({props}) => props.type === 'range');
+  slider.props.onInput({target: {value: '12'}});
+  assert.match(textOf(several()), /many stitches: 12 Put 12 in the hoop$/);
+  app.info.max_stitches = 50000;
 });
 
 test('whoever has something too large for two is told what helps', () => {

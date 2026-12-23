@@ -235,6 +235,25 @@ class ChecksTest(FolderTest):
         names[0].settings["height"] = names[2].settings["height"] = 19
         self.assertEqual(self.ids(*names, fabric="towel").count("small-text"), 2)
 
+    def test_copies_do_not_grow_into_each_other(self) -> None:
+        def side_by_side(gap: float) -> List[Item]:
+            return [self.design(60, 40, item={"width": 45, "x": side * (45 + gap) / 2}) for side in (-1, 1)]
+
+        # like copies.js puts them there
+        check = self.check("resized", *side_by_side(4))
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no room for a better size", check["detail"])
+        self.assertEqual(self.fixed("resized", *side_by_side(12)), [])
+        # what is on top of each other has to be moved anyway
+        self.assertIsNotNone(self.check("resized", *side_by_side(-20))["fix"])
+        names = [Item(type="text", y=y, settings={"text": "Leo", "font": "chopin", "height": height}) for y, height in ((-16, 20), (16, 22))]
+        check = self.check("small-text", *names, fabric="towel")
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no room for that", check["detail"])
+        # another name has a check of its own
+        names[1].settings["text"] = "Emma"
+        self.assertIsNotNone(self.check("small-text", *names, fabric="towel")["fix"])
+
     def test_position(self) -> None:
         check = self.check("off-center", self.design(30, 20, item={"x": -20, "y": -75}))
         self.assertEqual((check["level"], check["fix"]["label"]), ("warning", "Center it"))

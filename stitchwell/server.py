@@ -31,7 +31,7 @@ from .checks import stabilizer
 from .designs import readable_extensions
 from .fabrics import FABRICS
 from .library import Export, InTrash, Library, LibraryError, NotFound, export, read_project
-from .machine import machine_threads
+from .machine import MAX_STITCHES, machine_threads
 from .model import HOOPS
 from .service import MAX_SIZE_MM, MIN_SIZE_MM, Service
 from .sheet import color_sheet
@@ -226,7 +226,7 @@ def _add_page(app: Flask, server: Backend) -> None:
             "fabrics": [{**fabric.to_dict(), "stabilizer": stabilizer(fabric)} for fabric in FABRICS],
             "threads": [{"name": thread.name, "number": thread.number, "color": thread.color} for thread in machine_threads()],
             "picture_extensions": PICTURE_EXTENSIONS, "design_extensions": readable_extensions(),
-            "min_size": MIN_SIZE_MM, "max_size": MAX_SIZE_MM,
+            "min_size": MIN_SIZE_MM, "max_size": MAX_SIZE_MM, "max_stitches": MAX_STITCHES,
             "settings": server.library.settings(),
         })
 

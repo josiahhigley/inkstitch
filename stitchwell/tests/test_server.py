@@ -190,7 +190,7 @@ class ContractTest(ServerTest):
         self.assertEqual((len(info["threads"]), set(info["threads"][0])), (61, {"name", "number", "color"}))
         self.assertLessEqual({"jpg", "png", "heic", "svg"}, set(info["picture_extensions"]))
         self.assertLessEqual({"pes", "dst", "jef", "exp"}, set(info["design_extensions"]))
-        self.assertEqual((info["min_size"], info["max_size"]), (1, 400))
+        self.assertEqual((info["min_size"], info["max_size"], info["max_stitches"]), (1, 400, 50000))
         # as in the results
         stabilizers = {fabric["id"]: fabric["stabilizer"] for fabric in info["fabrics"]}
         self.assertEqual((stabilizers["cotton"], stabilizers["towel"]), ("Tear-away, medium", "Tear-away, medium, two layers"))
