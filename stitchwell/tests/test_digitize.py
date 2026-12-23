@@ -678,7 +678,9 @@ class StrangePictureTest(DigitizeTest):
         self.assertLess(artwork.height, picture_module.HIGHEST + 1)
         self.assertGreater(artwork.height, 2 * max(HOOP_MM))
         # a size which fits is exactly what somebody asked for
-        self.assertAlmostEqual(self.convert(self.saved(image), width=2.5).width, 2.5, delta=0.1)
+        artwork = self.convert(self.saved(image), width=6)
+        self.assertAlmostEqual(artwork.width, 6, delta=0.05)
+        self.assertAlmostEqual(artwork.height, 6 * 2801 / 41, delta=6)
 
     def test_big_picture(self) -> None:
         image = self.square(Image.new("RGB", (300, 300), "white"), RED).resize((4000, 3000), Image.Resampling.NEAREST)
