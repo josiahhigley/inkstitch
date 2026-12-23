@@ -123,13 +123,16 @@ A name means another color if the plain words for the thread and for the machine
 the page knows where there is room, so it adds the button "Find a free place" itself, also for a picture or design which can't get small enough
 for its tag ("over-edge"). On film it doesn't do this for what belongs on a tag, because there is no fabric beside it. Then "covered" has a `fix`
 with a free place on the tag, if there is one. "covered" compares whole shapes: a sketch counts with everything between its lines, but not a wreath with
-something in it, and a name on a picture is meant like that. What only lies close to the lines of its tag isn't covered.
+something in it, whichever was added first, and a name on a picture is meant like that. What only lies close to the lines of its tag isn't covered.
 
 `tag_room.py` finds the places for all buttons which change something on a tag ("Make it fit", "Make it 9 mm", "Use 90%", "Find a free place").
 The smallest change is the best one: the closest free place in full size, and a smaller size only if there is none. Free is what isn't needed by
 other things on the same piece of fabric. The lines of the tag are avoided, too, unless something would have to get much smaller for that. What
-lies on the thing goes along. If there is no room beside the others, there is no button, and the text says so. "Move everything into the hoop"
-keeps things on their tag, also hidden ones, and tags which touched get a gap or stay together as they are.
+belongs together stays together, in whichever order it was added: the smaller one of two things goes along if most of it lies on the larger one or
+inside of it, like a name in a wreath. It never leaves the larger one by itself, so if that has to move, the button of the name moves both. What
+gets larger stays near its old place. If there is no room, there is no button, and the text says so. Copies of a tag with the same things on it get
+the same places, and these are only looked for once, because that takes a while. "Move everything into the hoop" keeps things on their tag, also
+hidden ones, and tags which touched get a gap or stay together as they are.
 
 The colors of the thread and the fabric decide about "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
 What is the same for several copies of a thing is one check with the first of them as its `item`, and its fix changes all of them.
@@ -141,9 +144,11 @@ under the hoop, and the next step holds it. What lies on such a design has to be
 is stitched (null: after the last one), and whether somebody has chosen this with `before_step` of the item (more than the last step: at the
 end). Before `first_step` there is no fabric which is held, and `back_step` would hold a back. If it isn't clear whether there is one, the item
 comes last, and the check "through-back" offers to stitch it before the back. With `is_unclear` several steps could hold it, for example if there
-is batting below the fabric: then the check only says where to look. With `over_edge` it is a little too large for its tag, or was dragged over the
-edge: then it comes last, and the check "over-edge" makes it fit on the fabric. This check also comes if a step was chosen, because the button
-"Stitch it before the back" chooses one, too. Only for what somebody wants to have at the end it is silent: that is meant to be over the edge.
+is batting below the fabric: then the check only says where to look. If the edge would be stitched over a part of it, "through-back" makes it fit on
+the fabric instead. With `over_edge` it is a little too large for its tag, or was dragged over the edge, or a part of it lies on the bare film in
+the notch of a heart: then it comes last, and the check "over-edge" makes it fit on the fabric. This check also comes if a step was chosen, because
+the button "Stitch it before the back" chooses one, too. Only for what somebody wants to have at the end it is silent: that is meant to be over the
+edge.
 If somebody has chosen a step, the hint about the back is there. If a file has two tags, what lies between them isn't on a tag (`outline_of`).
 Between the front and the step with the back the machine always stops. Copies of an applique are made at the same time, step by step, and all
 fronts are finished before the first back. This needs a gap between them, see the check "touching", so the page puts the copy of such a design

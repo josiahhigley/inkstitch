@@ -54,6 +54,10 @@ ITEM_TAG = "item:"
 MAX_BELOW_EDGE = 0.15
 # With so much of itself on the fabric of a tag something is meant to be on it, even if it reaches over the edge
 ON_FABRIC = 0.1
+# With more than this share of itself on the bare film in a notch something doesn't lie on the tag any more
+IN_NOTCH = 0.05
+# Lace holds what lies between its stitches if they are closer than this (mm)
+LACE_GAP_MM = 4.0
 # Something lies on two tags if the second one has more than this share of what the first one has
 ON_SECOND_TAG = 0.25
 # What comes before a tag and has less than this on it looks out behind it on purpose
@@ -479,14 +483,17 @@ def _over_the_edge(units: List[Unit], items: Mapping[str, StitchedItem], is_film
              for item_id in dict.fromkeys(unit.item.id for unit in units)}
     appliques = {item_id: outline_of([unit for unit in units if unit.item.id == item_id], items[item_id], is_film)
                  for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None)}
-    inside = {item_id for item_id, area in areas.items()
-              if any(other_id != item_id and applique.contains(area) for other_id, applique in appliques.items())}
+    inside = {item_id: {other_id for other_id, applique in appliques.items() if other_id != item_id and applique.contains(area)}
+              for item_id, area in areas.items()}
     # a small applique on a tag belongs to the tag
-    fabrics = {item_id: fabric_of(items[item_id], tag) for item_id, tag in tags.items() if item_id not in inside}
+    fabrics = {item_id: fabric_of(items[item_id], tag) for item_id, tag in tags.items() if not inside[item_id]}
     order = list(areas)
     result = {}
     for item_id, area in areas.items():
-        tag_id = None if item_id in appliques or item_id in inside else _tag_below(area, fabrics)
+        tag_id = None if item_id in appliques else _tag_below(area, fabrics)
+        if tag_id and inside[item_id]:
+            stitches = [unit.covered for unit in units if unit.item.id == tag_id]
+            tag_id = tag_id if inside[item_id] == {tag_id} and _is_in_notch(area, fabrics[tag_id], stitches) else None
         if tag_id and (order.index(tag_id) < order.index(item_id) or _is_mostly_on(area, appliques[tag_id])):
             result[item_id] = tag_id
     return result
@@ -498,6 +505,17 @@ def _tag_below(area: BaseGeometry, fabrics: Mapping[str, BaseGeometry]) -> Optio
     if not shares or shares[0][0] <= ON_FABRIC * area.area or len(shares) > 1 and shares[1][0] > ON_SECOND_TAG * shares[0][0]:
         return None
     return shares[0][1]
+
+
+def _is_in_notch(area: BaseGeometry, fabric: BaseGeometry, stitches: Sequence[BaseGeometry]) -> bool:
+    """Whether a part of something lies on bare film between two parts of a tag, for example at the top of a heart"""
+    notches = shapely.union_all([part.convex_hull.difference(part) for part in shapely.get_parts(fabric)])
+    if notches.intersection(area).area <= IN_NOTCH * area.area:
+        return False
+    gap = LACE_GAP_MM / 2 * PIXELS_PER_MM
+    tag = shapely.union_all([fabric, *stitches]).buffer(gap).buffer(-gap)
+    without_holes = shapely.union_all(shapely.polygons(shapely.get_exterior_ring(shapely.get_parts(tag))))
+    return bool(area.difference(without_holes).area > IN_NOTCH * area.area)
 
 
 def _is_mostly_on(area: BaseGeometry, tag: BaseGeometry) -> bool:

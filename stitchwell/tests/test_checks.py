@@ -22,8 +22,9 @@ from stitchwell.fabrics import get_fabric
 from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
+from stitchwell.tag_room import _closest_place
 
-from .appliques import TAG, TAG_WITH_BATTING, circle, satin_circle, steps_bytes
+from .appliques import TAG, TAG_WITH_BATTING, circle, oval, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes, picture_bytes
 
 
@@ -197,6 +198,8 @@ class ChecksTest(FolderTest):
         self.assertIn("covered", self.ids(star, sketch))
         star.x, star.y = 45, 45
         self.assertNotIn("covered", self.ids(sketch, star))
+        # something small below it can't be recognized between the lines
+        self.assertIn("covered", self.ids(self.design(20, 20), sketch))
         # a bow in the hair, and a star on something filled
         self.assertNotIn("covered", self.ids(sketch, self.design(20, 20)))
         self.assertNotIn("covered", self.ids(self.design(80, 80), self.design(35, 35)))
@@ -664,6 +667,126 @@ class ChecksTest(FolderTest):
             self.assertEqual(self.share_on(name, initial, tag, initial, name) > 0, is_meant, text)
             self.assertEqual((name.settings["height"], abs(name.y) < 1), (8, is_meant))
 
+    def wreath(self, radius: float = 12, **item: Any) -> Item:
+        (self.folder / f"wreath{radius}.pes").write_bytes(steps_bytes([("#c8a030", [satin_circle(radius, width=2)])]))
+        return Item(type="design", file=f"wreath{radius}.pes", name="Wreath", **item)
+
+    def tag_with_name(self, height: float, text: str = "Leo", **item: Any) -> List[Item]:
+        # without a decoration there is no line in the way
+        (self.folder / "tag.pes").write_bytes(steps_bytes([step for number, step in enumerate(TAG) if number != 2]))
+        settings = {"text": text, "font": "venezia", "height": height}
+        return [Item(type="design", file="tag.pes", name="Tag"), Item(type="text", name=text, settings=settings, **item)]
+
+    def test_a_name_stays_in_its_wreath(self) -> None:
+        # there is no room for a larger name in this wreath, only beside it
+        tag, name = self.tag_with_name(7.5, x=16)
+        wreath = self.wreath(9, x=16)
+        for items in ((tag, wreath, name), (tag, name, wreath)):
+            check = self.check("small-text", *items, fabric="film")
+            self.assertIsNone(check["fix"])
+            self.assertIn("There is no room for that", check["detail"])
+        # and here it only has to move a little for it
+        for is_name_first in (False, True):
+            tag, name = self.tag_with_name(7.5, "E", x=14)
+            wreath = self.wreath(9, x=8)
+            items = (tag, name, wreath) if is_name_first else (tag, wreath, name)
+            self.assertNotIn("small-text", self.fixed("small-text", *items, fabric="film"))
+            self.assertEqual((name.settings["height"], wreath.x), (9, 8))
+            self.assertLess(abs(name.x - wreath.x), 6)
+
+    def test_a_wreath_takes_its_name_along(self) -> None:
+        for check_id, x, width in (("over-edge", 30, 0), ("resized", 10, 20), ("resized", 21, 20)):
+            for is_name_first in (False, True):
+                tag, name = self.tag_with_name(9, x=x)
+                wreath = self.wreath(x=x, width=width)
+                items = (tag, name, wreath) if is_name_first else (tag, wreath, name)
+                self.assertNotIn(check_id, self.fixed(check_id, *items, fabric="film"))
+                self.assertEqual((name.x, name.y), (wreath.x, wreath.y))
+                self.assertNotIn("covered", self.ids(*items, fabric="film"))
+
+    def test_a_wreath_does_not_hide_its_name(self) -> None:
+        tag, name = self.tag_with_name(10.8)
+        for fabric in ("film", "cotton"):
+            self.assertNotIn("covered", self.ids(name, self.wreath(9), fabric=fabric))
+        self.assertNotIn("covered", self.ids(tag, name, self.wreath(9), fabric="film"))
+        # but it is hidden below something filled
+        self.assertIn("covered", self.ids(name, self.design(40, 40), fabric="cotton"))
+
+    def test_a_wide_name_takes_its_small_motif_along(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        for is_name_first in (False, True):
+            motif = self.design(12, 12, item={"x": -22})
+            name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 9}, x=-26)
+            items = [tag, name, motif] if is_name_first else [tag, motif, name]
+            self.assertNotIn("over-edge", self.fixed("over-edge", *items, fabric="film"))
+            self.assertAlmostEqual(motif.x - name.x, 4)
+            self.assertGreater(name.x, -20)
+
+    def test_what_gets_larger_stays_near(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        large = self.design(24, 24, name="Star", item={"x": -8})
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 7}, x=12)
+        self.assertEqual(self.fixed("small-text", tag, large, name, fabric="film"), [])
+        self.assertTrue(12 < name.x < 20, name.x)
+        # the only free place for letters of this size is on the other side of the star
+        large.x, name.x, name.settings["height"] = 8, 25, 7
+        self.assertIsNone(self.check("small-text", tag, large, name, fabric="film")["fix"])
+
+    def test_copies_get_the_same_place(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        items = []
+        for y in (-60, 0, 60):
+            name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 12}, x=22, y=y + 3)
+            items += [Item(type="design", file="tag.pes", name="Tag", y=y), self.wreath(5, x=-12, y=y), name]
+        with patch("stitchwell.tag_room._closest_place", wraps=_closest_place) as closest_place:
+            self.check("over-edge", *items[:3], fabric="film")
+            once = closest_place.call_count
+            self.check("over-edge", *items, fabric="film")
+        # it takes a while, so it is looked for only once
+        self.assertEqual(closest_place.call_count, 2 * once)
+        self.assertEqual(self.fixed("over-edge", *items, fabric="film"), [])
+        self.assertEqual(len({(name.x, round(name.y - tag.y, 2)) for tag, name in zip(items[::3], items[2::3])}), 1)
+
+    def test_in_the_notch_of_a_heart_is_only_film(self) -> None:
+        angles = np.linspace(0, 2 * np.pi, 90)
+        heights = 5 * np.cos(2 * angles) + 2 * np.cos(3 * angles) + np.cos(4 * angles) - 13 * np.cos(angles)
+        heart = np.stack([16 * np.sin(angles) ** 3, heights], axis=1)
+        # its edge is narrow at the notch
+        steps = [("#0a55a3", [heart * 2]), ("#0e1f7c", [heart * 1.95]), ("#00673e", [heart * 2] * 2),
+                 ("#ffd911", [np.concatenate([heart * size for size in np.arange(2, 2.2, 0.05)])])]
+        for file, some_steps in (("back.pes", steps), ("front.pes", steps[:2] + steps[3:])):
+            (self.folder / file).write_bytes(steps_bytes(some_steps))
+            tag = Item(type="design", file=file, name="Heart")
+            motif = self.design(14, 14, item={"y": -19})
+            self.assertEqual(self.check("over-edge", tag, motif, fabric="film")["title"], "“Rose” reaches over the edge of “Heart”")
+            self.assertNotIn("over-edge", self.fixed("over-edge", tag, motif, fabric="film"))
+            # there it lies on the fabric beside the notch
+            self.assertGreater(abs(motif.x), 8)
+            self.assertNotIn("a part of it", str(self.checks(tag, motif, fabric="film")))
+
+    def test_the_edge_does_not_hide_a_motif(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        motif = self.design(12, 12, item={"x": 33})
+        check = self.check("through-back", tag, motif, fabric="film")
+        self.assertEqual(check["fix"]["label"], "Make it fit")
+        self.assertIn("the edge would cover a part of it", check["detail"])
+        self.assertEqual(self.fixed("through-back", tag, motif, fabric="film"), [])
+        self.assertLess(motif.x, 26)
+        # a pattern can be meant like that, but this is nothing for a button
+        lines = np.concatenate([oval(76 * size, 52 * size, 3) for size in np.arange(0.1, 1.01, 0.08)])
+        (self.folder / "dots.pes").write_bytes(steps_bytes([("#c8a030", [lines])]))
+        pattern = Item(type="design", file="dots.pes", name="Dots")
+        check = self.check("through-back", tag, pattern, fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("select “Dots” and click “Stitched after the design below it”", check["detail"])
+        # on cotton this could be an applique on a shirt, so there is no button, but its edge hides the name as well
+        check = self.check("through-back", *self.tag_with_name(9, x=30), fabric="cotton")
+        self.assertIsNone(check["fix"])
+        self.assertIn("Move it onto the fabric first", check["detail"])
+
     def test_a_file_with_two_tags(self) -> None:
         steps = [(color, [line * 0.8 + [0, y] for y in (-32, 32) for line in lines]) for color, lines in TAG]
         (self.folder / "tags.pes").write_bytes(steps_bytes(steps))
@@ -684,10 +807,10 @@ class ChecksTest(FolderTest):
     def test_what_is_stitched_before_the_back_can_still_be_too_large(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
         tag = Item(type="design", file="tag.pes", name="Tag")
-        name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 12}, y=14)
-        self.assertEqual(self.fixed("through-back", tag, name, fabric="film"), [])
-        step = name.before_step
-        self.assertIsNotNone(step)
+        # somebody has chosen the step, so the edge may hide a little of it
+        step = 3
+        name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 12}, y=14, before_step=step)
+        self.assertEqual(self.ids(tag, name, fabric="film"), [])
         for height, x in ((16, 0), (24, 0), (12, 22)):
             large = replace(name, id="large", x=x, settings={**name.settings, "height": height})
             check = self.check("over-edge", tag, large, fabric="film")

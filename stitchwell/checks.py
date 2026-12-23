@@ -25,7 +25,7 @@ from .applique import is_tag
 from .digitize.color import to_lab
 from .digitize.grade import PALE_LINES
 from .digitize.words import is_rough
-from .engine import Stitched, arrange, count_thread_changes, outline_of
+from .engine import LACE_GAP_MM, Stitched, arrange, count_thread_changes, outline_of
 from .fabrics import FABRICS, FOR_SMALL_LETTERS, Fabric, get_fabric
 from .layers import OVERLAP_MM
 from .lettering import smallest_height
@@ -133,6 +133,8 @@ COVERED, MUCH_SMALLER = 0.5, 0.25
 ONLY_LINES, LINES_COVERED, MUCH_SMALLER_THAN_LINES = 0.6, 0.3, 0.1
 # Nobody sees something any more which is covered so much
 BURIED = 0.8
+# unless this much of it can be seen in one hole of what lies above
+FRAMED = 0.35
 # What is narrower than this disappears between the loops of a towel (mm), unless so much of a design is wider
 THIN_MM, WIDE_SHARE = 1.2, 0.3
 # Copies which get larger together still need this gap between them (mm)
@@ -143,8 +145,8 @@ APART_MM = 4.0
 TOUCHING = 0.4
 # A picture may get so much smaller to have room on a tag
 SMALLEST_PICTURE = 0.5
-# Lace has holes up to this size (mm).  It holds a letter which has this much of itself on the lace.
-LACE_GAP_MM, HELD = 4.0, 0.5
+# Lace holds a letter which has this much of itself on it
+HELD = 0.5
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 # A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
@@ -164,7 +166,7 @@ Growth = Callable[[Item, float], Optional[List[Dict[str, Any]]]]
 def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock]) -> List[Check]:
     checks: List[Check] = []
     fabric = get_fabric(stitched.project.fabric)
-    room = TagRoom(stitched)
+    room = TagRoom(stitched, partial(_smallest_factor, stitched))
     growth = partial(_moves_for_growth, room, _item_bounds(blocks), {})
     for item in stitched.project.items:
         if item.id in stitched.items:
@@ -349,7 +351,7 @@ def _moves_for_growth(room: TagRoom, bounds: Dict[str, np.ndarray], known: Dict[
     if spots is None:
         return None
     spot = spots.get(item.id)
-    return _moved_with(room, item, spot.place - (item.x, item.y)) if spot else []
+    return _moved_with(spot) if spot else []
 
 
 def _larger_copies(room: TagRoom, bounds: Dict[str, np.ndarray], about: Tuple[str, str, str, float], size: float) -> Optional[Dict[str, Spot]]:
@@ -579,7 +581,8 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock], room: Ta
     # a piece of fabric is there to be covered
     wanted = {item.id for item in items if not any(unit.applique for unit in stitched.items[item.id].units)}
     drawn = _drawn(blocks, wanted, 1)
-    shapes = {owner: _without_holes(cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM))) for owner, canvas in drawn.items()}
+    closed = {owner: cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM)) for owner, canvas in drawn.items()}
+    shapes = {owner: _without_holes(canvas) for owner, canvas in closed.items()}
     near = {owner: cv2.dilate(canvas, _disk(GAP_MM)) > 0 for owner, canvas in drawn.items()}
     tags = {item_id: place.applique for item_id, place in stitched.on_applique.items()}
     over_edge = _over_edge(room)
@@ -600,7 +603,7 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock], room: Ta
         only_lines = (drawn[larger.id] > 0).sum() < ONLY_LINES * max(below, above)
         covered, much_smaller = (LINES_COVERED, MUCH_SMALLER_THAN_LINES) if only_lines else (COVERED, MUCH_SMALLER)
         in_the_way = "text" not in (lower.type, upper.type) and shared > covered * smaller and smaller > much_smaller * max(below, above)
-        if in_the_way or shared > BURIED * below:
+        if in_the_way or shared > BURIED * below and not _is_framed(shapes[lower.id], closed[upper.id]):
             found.append((lower, upper))
     if not found:
         return []
@@ -609,8 +612,8 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock], room: Ta
     more = f" The same happens to {listed([f'“{name_of(item)}”' for item in others])}." if others else ""
     # the page only looks for a place beside everything else, and there a motif of a tag has no fabric
     is_on_tag = room.tag_below(upper) and not stitched.items[upper.id].pieces
-    spot = room.spot(upper, _smallest_factor_together(room, upper), beside=lower) if is_on_tag else None
-    fix = _to_the_spot(room, upper, spot, "Find a free place") if spot else None
+    spot = room.spot(upper, beside=lower) if is_on_tag else None
+    fix = _to_the_spot(room, spot, "Find a free place") if spot else None
     return [Check("covered", "warning", f"“{name_of(upper)}” lies on top of “{name_of(lower)}”",
                   "The machine stitches both, one over the other: it gets thick and stiff, and what is below is hidden or hard to recognize. "
                   f"Move one of them, or put it into a project of its own.{more}", upper.id, fix)]
@@ -636,6 +639,12 @@ def _without_holes(canvas: np.ndarray) -> np.ndarray:
     """The whole face for a sketch which only has its lines"""
     outlines, _tree = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     return cv2.drawContours(np.zeros_like(canvas), outlines, -1, 1, cv2.FILLED) > 0
+
+
+def _is_framed(shape: np.ndarray, canvas: np.ndarray) -> bool:
+    """Whether something can be seen in one hole of another thing, like a name in a wreath which was added later"""
+    _count, holes = cv2.connectedComponents((canvas == 0).astype(np.uint8))
+    return bool(np.bincount(holes[shape])[1:].max(initial=0) > FRAMED * shape.sum())
 
 
 def _disk(size: float) -> np.ndarray:
@@ -750,28 +759,37 @@ def _edge_checks(room: TagRoom) -> List[Check]:
     items = {item.id: item for item in room.stitched.project.items}
     checks = []
     # copies have one button for all of them
-    taken: Dict[Tuple[str, str], List[BaseGeometry]] = {}
+    taken: Dict[Tuple[str, str], List[Spot]] = {}
     for item_id, tag_id in _over_edge(room).items():
         item, tag = items[item_id], items[tag_id]
-        others = taken.setdefault((name_of(item), name_of(tag)), [])
-        spot = room.spot(item, _smallest_factor_together(room, item), taken=others)
+        spot = _spot_beside(room, item, taken.setdefault((name_of(item), name_of(tag)), []))
         if room.stitched.on_applique[item_id].before_step is None:
             detail = "So it is stitched at the end: over the edge, and through the back if there is one. "
         else:
             detail = "Nothing holds the part beside the fabric, and the edge is stitched over it. "
         if spot:
-            others.append(spot.shape)
             detail += "All of it has to lie on the fabric."
         else:
             detail += _why_it_has_no_place(room, item)
         checks.append(Check("over-edge", "warning", f"“{name_of(item)}” reaches over the edge of “{name_of(tag)}”", detail, item_id,
-                            spot and _to_the_spot(room, item, spot, "Make it fit")))
+                            spot and _to_the_spot(room, spot, "Make it fit")))
     return checks
+
+
+def _spot_beside(room: TagRoom, item: Item, others: List[Spot]) -> Optional[Spot]:
+    """A place for one of the things which get theirs with the same button
+
+    others: the places of the earlier ones, here it is added to them"""
+    # two flowers in the same wreath go there together
+    spot = next((other for other in others if item in other.items), None) or room.spot(item, taken=[other.shape for other in others])
+    if spot:
+        others.append(spot)
+    return spot
 
 
 def _why_it_has_no_place(room: TagRoom, item: Item) -> str:
     beside = [f"“{name}”" for name in dict.fromkeys(name_of(other) for other in room.neighbors(item))]
-    if beside and room.fits_alone(item, _smallest_factor_together(room, item)):
+    if beside and room.fits_alone(item):
         thick = f" {_less_room(text_settings(item))}" if item.type == "text" else ""
         return f"There is no free place for it beside {listed(beside)}: move one of them, or take it out.{thick}"
     if item.type == "text":
@@ -788,29 +806,26 @@ def _over_edge(room: TagRoom) -> Dict[str, str]:
     return {item_id: tag.id for item_id, place in room.stitched.on_applique.items() if place.over_edge and (tag := room.tag_below(items[item_id]))}
 
 
-def _to_the_spot(room: TagRoom, item: Item, spot: Spot, label: str) -> Fix:
-    """What lies on something goes along and keeps its place on it."""
+def _to_the_spot(room: TagRoom, spot: Spot, label: str) -> Fix:
+    """What goes along keeps its place on the first one."""
     if spot.factor == 1:
-        return Fix(label, _moved_with(room, item, spot.place - (item.x, item.y)))
-    changes = []
-    for other in room.group(item):
-        key, value = _size_of(room.stitched, other)
-        place = spot.place + spot.factor * (np.array([other.x, other.y]) - (item.x, item.y))
-        changes += [_change(other, key, round(float(value * spot.factor), 1)), *_moved_to(other, place)]
+        return Fix(label, _moved_with(spot))
+    first, changes = spot.items[0], []
+    for item in spot.items:
+        key, value = _size_of(room.stitched, item)
+        place = spot.place + spot.factor * (np.array([item.x, item.y]) - (first.x, first.y))
+        changes += [_change(item, key, round(float(value * spot.factor), 1)), *_moved_to(item, place)]
     return Fix(label, changes)
 
 
-def _moved_with(room: TagRoom, item: Item, move: np.ndarray) -> List[Dict[str, Any]]:
-    """Something and what lies on it at another place"""
-    return [change for other in room.group(item) for change in _moved_to(other, np.array([other.x, other.y]) + move)]
+def _moved_with(spot: Spot) -> List[Dict[str, Any]]:
+    """Something and what goes along with it at another place"""
+    move = spot.place - (spot.items[0].x, spot.items[0].y)
+    return [change for item in spot.items for change in _moved_to(item, np.array([item.x, item.y]) + move)]
 
 
 def _moved_to(item: Item, place: np.ndarray) -> List[Dict[str, Any]]:
     return [_change(item, key, round(float(new), 2)) for key, old, new in zip("xy", (item.x, item.y), place) if abs(new - old) > SIZE_TOLERANCE_MM]
-
-
-def _smallest_factor_together(room: TagRoom, item: Item) -> float:
-    return max(_smallest_factor(room.stitched, other) for other in room.group(item))
 
 
 def _smallest_factor(stitched: Stitched, item: Item) -> float:
@@ -833,6 +848,7 @@ def _back_checks(room: TagRoom) -> List[Check]:
     items = {item.id: item for item in room.stitched.project.items}
     over_edge = _over_edge(room)
     checks = []
+    taken: Dict[Tuple[str, str], List[Spot]] = {}
     for item_id, place in room.stitched.on_applique.items():
         if item_id in over_edge:
             continue
@@ -840,17 +856,32 @@ def _back_checks(room: TagRoom) -> List[Check]:
         is_too_late = not place.chosen if place.before_step is None else place.back_step is not None and place.before_step > place.back_step
         if not is_too_late or place.back_step is None and not place.is_unclear:
             continue
-        name, below = name_of(items[item_id]), name_of(items[place.applique])
+        item = items[item_id]
+        name, below = name_of(item), name_of(items[place.applique])
         detail = (f"It is stitched when “{below}” is {'finished' if place.before_step is None else 'nearly finished'}. "
                   "If you tape fabric under the hoop for a back, the stitches show there.")
         fix = None
-        if place.is_unclear:
+        if room.is_below_edge(item):
+            advice, fix = _onto_the_fabric(room, item, taken.setdefault((name, below), []))
+            detail += f" Before the back the edge would cover a part of it. {advice}"
+        elif place.is_unclear:
             detail += (f" The instructions of “{below}” say which step holds the back. Select “{name}”, click “Stitched after the design below it” "
                        "and choose this step.")
         else:
-            fix = Fix("Stitch it before the back", [_change(items[item_id], "before_step", place.back_step)])
+            fix = Fix("Stitch it before the back", [_change(item, "before_step", place.back_step)])
         checks.append(Check("through-back", "tip", f"“{name}” would go through a back", detail, item_id, fix))
     return checks
+
+
+def _onto_the_fabric(room: TagRoom, item: Item, others: List[Spot]) -> Tuple[str, Optional[Fix]]:
+    """What helps something which lies on the edge, others are the places of its copies"""
+    if room.tag_below(item) is None:
+        return "Move it onto the fabric first.", None
+    spot = _spot_beside(room, item, others)
+    if spot:
+        return "All of it has to lie on the fabric.", _to_the_spot(room, spot, "Make it fit")
+    return (f"{_why_it_has_no_place(room, item)} If that part may be hidden, select “{name_of(item)}” and click "
+            "“Stitched after the design below it”."), None
 
 
 def _touching_checks(stitched: Stitched) -> List[Check]:
