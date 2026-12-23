@@ -573,18 +573,22 @@ def _touching_checks(stitched: Stitched) -> List[Check]:
     """Tags need a gap between them, because the fabric of one would be laid over the other one."""
     is_film = stitched.project.fabric == "film"
     tags = [item_id for item_id, result in stitched.items.items()
-            if result.units and any(piece.finish_before is not None or is_film for piece in result.pieces)]
+            # without a step which holds the fabric it is lace
+            if result.units and any(piece.finish_before is not None or is_film and len(piece.steps) > 2 for piece in result.pieces)]
     shapes = {item_id: shapely.union_all([unit.geometry for unit in stitched.units if unit.item.id == item_id]) for item_id in tags}
     items = {item.id: item for item in stitched.project.items}
     for lower, upper in combinations(shapes, 2):
         # a small applique can lie on a large one
         is_on_it = any(place.applique == other for item_id, other in ((lower, upper), (upper, lower)) if (place := stitched.on_applique.get(item_id)))
+        is_on_it = is_on_it or any(shapes[one].convex_hull.contains(shapes[other]) for one, other in ((lower, upper), (upper, lower)))
         if is_on_it or not shapely.dwithin(shapes[lower], shapes[upper], OVERLAP_MM * PIXELS_PER_MM):
             continue
         name, other = name_of(items[lower]), name_of(items[upper])
+        steps = [unit.step for unit in stitched.units if unit.item.id in (lower, upper)]
+        one_by_one = items[lower].file == items[upper].file and steps != sorted(steps)
         return [Check("touching", "warning", f"Two “{name}” touch each other" if name == other else f"“{name}” and “{other}” touch each other",
                       "The fabric of one would lie on the edge of the other. Leave a gap between them."
-                      + (" Then the machine also makes both at the same time, with fewer stops." if items[lower].file == items[upper].file else ""),
+                      + (" Then the machine also makes both at the same time, with fewer stops." if one_by_one else ""),
                       upper)]
     return []
 
@@ -595,10 +599,7 @@ def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
     film = get_fabric("film")
     if fabric is film:
         return _loose_letter_checks(stitched)
-    # somebody who stitches something before the back wants to have one
-    has_back = any(place.chosen and place.before_step is not None and place.back_step is not None and place.before_step <= place.back_step
-                   for place in stitched.on_applique.values())
-    if not has_back and not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
+    if not _made_in_the_hoop(stitched):
         return []
     changes = {"fabric": film.id}
     if stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
@@ -606,6 +607,13 @@ def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
     return [Check("film", "tip", "Is there only film in the hoop?",
                   "This looks like a tag or something else which is made in the hoop. Then you hoop only the film and lay the fabric on top of it.",
                   fix=Fix("Yes, film only", [{"item": None, "key": key, "value": value} for key, value in changes.items()]))]
+
+
+def _made_in_the_hoop(stitched: Stitched) -> Set[str]:
+    # somebody who stitches something before the back wants to have one
+    with_back = {place.applique for place in stitched.on_applique.values() if place.chosen and place.before_step is not None
+                 and place.back_step is not None and place.before_step <= place.back_step}
+    return with_back | {item_id for item_id, item in stitched.items.items() if any(piece.finish_before is not None for piece in item.pieces)}
 
 
 def _loose_letter_checks(stitched: Stitched) -> List[Check]:
@@ -762,8 +770,13 @@ def _fabric_color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> 
         for owner, points in (piece for run in block.runs if not block.applique for piece in run.pieces()):
             amounts = found.setdefault(owner, {})
             amounts[block.color] = amounts.get(block.color, 0) + len(points)
+    # a tag lies on film, and what is on it has a fabric of its own
+    tags = _made_in_the_hoop(stitched)
+    tags |= {item_id for item_id, place in stitched.on_applique.items() if place.applique in tags}
     checks = []
     for item in stitched.project.items:
+        if item.id in tags:
+            continue
         amounts = found.get(item.id, {})
         hidden = [color for color in amounts if color_distance(machine.rgb(color), fabric) < HARD_TO_SEE]
         if not hidden or sum(amounts[color] for color in hidden) < HIDDEN_SHARE * sum(amounts.values()):

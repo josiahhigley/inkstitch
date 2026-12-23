@@ -89,7 +89,7 @@ def _new_piece(line: np.ndarray, steps: Sequence[Sequence[np.ndarray]], followin
     thin = list(takewhile(lambda step: _thread_along(line, _runs_along([line], steps[step])) < COVERING_THREAD, following))
     again = _again_after_decoration(line, area, steps, thin)
     if again is not None and _repeats(line, steps, thin, again):
-        return Piece(area, following, again)
+        return Piece(area, following, again, is_unclear=_can_be_earlier(line, steps, thin, again))
     repeats = [step for step in thin[2:] if _repeats(line, steps, thin, step)] if again is None else [again]
     return Piece(area, following, None, repeats[0] if len(repeats) == 1 else None, len(repeats) > 1, len(thin) < len(following))
 
@@ -105,6 +105,13 @@ def _again_after_decoration(line: np.ndarray, area: BaseGeometry, steps: Sequenc
         if any(_decorates(line, area, step) for step in [*steps[held + 1:again], *between[held + 1:again + 1]]):
             return again
     return None
+
+
+def _can_be_earlier(line: np.ndarray, steps: Sequence[Sequence[np.ndarray]], following: Sequence[int], again: int) -> bool:
+    """Whether a step before this one could hold a back as well: it repeats the line, and only lines around the edge follow, like the ones which
+    are stitched through everything at the end"""
+    before = [step for step in following[2:] if step < again and _repeats(line, steps, following, step)]
+    return bool(before) and all(_is_thin(LineString(run)) and _is_closed(run) for step in steps[before[-1] + 1:again] for run in step)
 
 
 def _repeats(line: np.ndarray, steps: Sequence[Sequence[np.ndarray]], following: Sequence[int], again: int) -> bool:
@@ -149,7 +156,7 @@ def _is_followed(line: np.ndarray, runs: Sequence[np.ndarray]) -> bool:
 
 
 def stop_hints(blocks: Sequence[MachineBlock], appliques: Mapping[str, Sequence[int]], decorations: Mapping[str, Sequence[str]] = {},
-               names: Mapping[str, str] = {}, scales: Mapping[str, float] = {}) -> List[str]:
+               names: Mapping[str, str] = {}, scales: Mapping[str, float] = {}, is_turned: bool = False) -> List[str]:
     """For each block what has to be done after it, or "".
 
     appliques: for each item which is one the entries of its steps, see APPLIQUE_ENTRIES.  The blocks don't know them any more when
@@ -182,7 +189,10 @@ def stop_hints(blocks: Sequence[MachineBlock], appliques: Mapping[str, Sequence[
             if hints_of_step:
                 found[number].setdefault(item_id, set()).update(hints_of_step)
     several_backs = sum(any(BACK in hints for hints in items.values()) for items in found) > 1
-    called = _told_apart(names, places)
+    if is_turned:
+        # like machine.turned: somebody looks at the hoop, not at the screen
+        places = {item_id: np.array([-y, x]) for item_id, (x, y) in places.items()}
+    called = _told_apart(names, places, " in the hoop" if is_turned else "")
     # after the last block the machine is finished
     return [_one_hint(items, block.stop, called, several_backs) if number < len(blocks) else ""
             for number, (block, items) in enumerate(zip(blocks, found), 1)]
@@ -209,7 +219,7 @@ def _one_hint(found: Mapping[str, Set[str]], stop: bool, names: Mapping[str, str
     return ". ".join(text[0].upper() + text[1:] for text in texts)
 
 
-def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray]) -> Dict[str, str]:
+def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray], where_it_is: str = "") -> Dict[str, str]:
     """What the appliques are called in hints.  Each needs a name of its own, because a back under the wrong one ruins it."""
     called = {item_id: _short(names[item_id]) for item_id in places if names.get(item_id)}
     for same in _same_names(called):
@@ -218,7 +228,8 @@ def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray]) -> D
     result = {item_id: f"“{name}”" for item_id, name in called.items()}
     for same in _same_names(called):
         where = _where([places[item_id] for item_id in same])
-        result.update({item_id: f"the {word} “{called[item_id]}”" if len(set(where)) == len(same) else "" for item_id, word in zip(same, where)})
+        result.update({item_id: f"the {word} “{called[item_id]}”{where_it_is}" if len(set(where)) == len(same) else ""
+                       for item_id, word in zip(same, where)})
     return result
 
 
@@ -311,12 +322,14 @@ def _hints_for_line(line: np.ndarray, thread: Sequence[float], steps: Sequence[S
     thin = following if cover is None else following[:following.index(cover)]
     inside = _inside(line)
     again = _again_after_decoration(line, inside, steps, thin)
-    if again is None:
-        # The design itself doesn't tell it
-        again = _again_after_decoration(line, inside, steps, thin, between)
-        if again is not None and any(step > again and _repeats(line, steps, thin, step) for step in thin):
-            # somebody has chosen this step, but it can also be the one which holds the fabric on top of a batting
-            again = None
+    # somebody could have chosen a step for what is stitched on it
+    chosen = _again_after_decoration(line, inside, steps, thin, between)
+    if chosen is not None and _repeats(line, steps, thin, chosen) and (
+            any(step > chosen and _repeats(line, steps, thin, step) for step in thin) if again is None else
+            chosen < again and _can_be_earlier(line, steps, thin, again)):
+        # this step holds the back, or the fabric on top of a batting
+        return {step: UNKNOWN for step in [0] + before}, chosen
+    again = chosen if again is None else again
     if again is not None and _repeats(line, steps, thin, again):
         # Between the line and the decoration there is only the step which holds the fabric, so the line shows its place
         is_held_once = len([step for step in before if step < again]) == 1

@@ -149,7 +149,7 @@ class Service:
             blocks = machine_blocks(stitched.plan, ITEM_TAG)
             stats = _stats(blocks, project)
             stats.topping = checks.topping(get_fabric(project.fabric), stitched)
-            hints = _stop_hints(stitched, blocks)
+            hints = _stop_hints(stitched, blocks, checks.must_be_turned(project.hoop, stats))
             result = _judged(stitched, blocks, hints, stats)
             self._results.put(key, result)
         elif result.stitched.project.fabric_color != project.fabric_color:
@@ -576,8 +576,8 @@ def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
     return result
 
 
-def _stop_hints(stitched: Stitched, blocks: List[MachineBlock]) -> List[str]:
-    """What has to be done with the fabric after each block"""
+def _stop_hints(stitched: Stitched, blocks: List[MachineBlock], is_turned: bool) -> List[str]:
+    """What has to be done with the fabric after each block.  is_turned: the file for the machine is"""
     items = {item.id: item for item in stitched.project.items if item.id in stitched.items}
     entries = {item_id: [unit.applique for unit in units] for item_id in items if (units := _applique_units(stitched, item_id))}
     decorations: Dict[str, List[str]] = {}
@@ -586,7 +586,8 @@ def _stop_hints(stitched: Stitched, blocks: List[MachineBlock]) -> List[str]:
             decorations.setdefault(place.applique, []).append(item_id)
     natural = {item_id: stitched.items[item_id].natural_size[0] for item_id in entries}
     scales = {item_id: (items[item_id].width or width) / width for item_id, width in natural.items() if width}
-    return applique.stop_hints(blocks, entries, decorations, {item_id: checks.name_of(items[item_id]) for item_id in entries}, scales)
+    return applique.stop_hints(blocks, entries, decorations, {item_id: checks.name_of(items[item_id]) for item_id in entries}, scales,
+                               is_turned)
 
 
 def _applique_units(stitched: Stitched, item_id: str) -> List[Unit]:

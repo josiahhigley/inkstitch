@@ -194,10 +194,32 @@ class HintTest(FolderTest):
         """Two steps hold something before the motif, and the design doesn't tell which one holds the back."""
         tag = self.design(TAG_WITH_BATTING, name="Tag")
         motif = self.design([("#c8a030", [satin_circle(6)])], name="Motif")
-        for step, expected in ((2, None), (3, 3), (None, None)):
+        for step, expected in ((2, 2), (3, 3), (None, None)):
             motif.before_step = step
             hints = [block["hint"] for block in self.service.preview(Project(items=[tag, motif], fabric="film"))["blocks"]]
             self.assertEqual([number for number, hint in enumerate(hints) if BACK in hint], [] if expected is None else [expected], hints)
+
+    def test_hint_about_the_back_is_where_somebody_wants_it(self) -> None:
+        motif = self.design([("#c8a030", [satin_circle(6)])], name="Motif", before_step=2)
+        outline, tack, _decoration, *edge = TAG
+        again, last, inner = (GREEN, outline[1]), (BLUE, outline[1]), (PINK, [line * 0.85 for line in outline[1]])
+        for name, steps in (("two passes", [outline, tack, again, last]), ("inner line", [outline, tack, again, inner, last]),
+                            ("lace", [outline, tack, *edge])):
+            with self.subTest(name=name):
+                hints = self.hints(self.design(steps), motif)
+                self.assertEqual([number for number, hint in enumerate(hints) if BACK in hint], [2], hints)
+                self.assertTrue(all(hints[:3]), hints)
+
+    def test_places_in_a_turned_hoop(self) -> None:
+        """The file for the machine is turned if a layout only fits sideways, and the hint is about the hoop."""
+        threads = ("#f0f0f0", "#c8a030", "#0a55a3", "#ec0000")
+        tags = [self.design(TAG, name="Lace Tag", width=72.0, x=x, y=y, colors={color: thread for color, _lines in TAG})
+                for (x, y), thread in zip(((-37, -27), (37, -27), (-37, 27), (37, 27)), threads)]
+        preview = self.service.preview(Project(items=tags, fabric="film"))
+        self.assertIn("turned", [check["id"] for check in preview["checks"]])
+        told = {after["runs"][0]["item"]: block["hint"] for block, after in zip(preview["blocks"], preview["blocks"][1:]) if BACK in block["hint"]}
+        self.assertEqual([told[tag.id] for tag in tags],
+                         [f"The {place} “Lace Tag” in the hoop: {BACK}" for place in ("upper right", "lower right", "upper left", "lower left")])
 
     def test_files_for_trying_it_out(self) -> None:
         """These are in the instructions for somebody who tests the app on a Mac."""

@@ -394,8 +394,13 @@ class ChecksTest(FolderTest):
         fix = self.check("film", tag)["fix"]
         self.assertEqual({change["key"]: change["value"] for change in fix["changes"]}, {"fabric": "film", "fabric_color": get_fabric("film").color})
         self.assertNotIn("fabric_color", [change["key"] for change in self.check("film", tag, fabric_color="#123456")["fix"]["changes"]])
-        # white lace is on the film, not on fabric of this color
-        self.assertIn("hard-to-see", self.ids(tag))
+        # white lace is on the film, not on fabric of this color, also before somebody has answered the question
+        self.assertEqual(self.ids(tag), ["film"])
+        # a name beside it is on this fabric, and one on the tag isn't
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 12}, y=60)
+        self.assertIn("hard-to-see", self.ids(tag, name, fabric_color="#000000"))
+        name.y = 0
+        self.assertNotIn("hard-to-see", self.ids(tag, name, fabric_color="#000000"))
         self.assertEqual(self.ids(tag, fabric="film", fabric_color="#ffffff"), [])
         # appliques on a shirt, the second one has eyes which are stitched before its edge
         line = ("#0a55a3", [circle(29)])
@@ -459,6 +464,8 @@ class ChecksTest(FolderTest):
         for distance in (40, 44.8):
             check = self.check("touching", *tags(distance, "Tag", "Tag"), fabric="film")
             self.assertEqual((check["level"], check["title"]), ("warning", "Two “Tag” touch each other"))
+            # if they only touch, they are still made at the same time
+            self.assertEqual("fewer stops" in check["detail"], distance == 40)
         self.assertEqual(self.check("touching", *tags(40, "Star", "Moon"))["title"], "“Star” and “Moon” touch each other")
         self.assertNotIn("touching", self.ids(*tags(48, "Tag", "Tag"), fabric="film"))
         # one warning is enough
@@ -469,6 +476,13 @@ class ChecksTest(FolderTest):
         hearts = [Item(type="design", file="heart.pes", name="Heart", x=x) for x in (0, 14)]
         self.assertNotIn("touching", self.ids(*hearts))
         self.assertNotIn("touching", self.ids(tags(0, "Tag", "Tag")[0], hearts[0], fabric="film"))
+        # also on top of each other
+        (self.folder / "patch.pes").write_bytes(steps_bytes([(color, [line * 1.5 for line in lines]) for color, lines in steps]))
+        patch = Item(type="design", file="patch.pes", name="Patch")
+        self.assertNotIn("touching", self.ids(tags(0, "Tag", "Tag")[0], patch, hearts[0], fabric="film"))
+        # lace without fabric is joined like this
+        (self.folder / "lace.pes").write_bytes(steps_bytes([("#0a55a3", [circle(20)]), ("#f64a8a", [satin_circle(20)])]))
+        self.assertNotIn("touching", self.ids(*[Item(type="design", file="lace.pes", name="Lace", x=x) for x in (-20, 20)], fabric="film"))
 
     def test_similar_colors_of_an_applique_make_the_machine_stop(self) -> None:
         steps = [("#f64a8a", [circle(35)]), ("#f0508c", [circle(35)]), ("#f64a8a", [satin_circle(35)])]

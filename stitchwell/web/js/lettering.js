@@ -10,7 +10,7 @@ import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
 import {startProject} from './flow.js';
 import {icon} from './icons.js';
-import {bestArea, factorFor, freeAreas, placeIn} from './place.js';
+import {bestArea, factorFor, freeAreas, overlap, placeIn} from './place.js';
 import {newItem, newProject, Session, textSettings} from './session.js';
 import {sessionCanvas} from './snapshot.js';
 import {app, fabricOf, said, setSetting, threadOf, unit} from './state.js';
@@ -217,7 +217,11 @@ function findPlace(editor, item) {
   if (factor < 1 && height * factor < smallest) {
     // at least at the edge of the hoop
     const [area] = freeAreas(hoop, null);
-    Object.assign(item, placeIn(area, box, [0, area.bottom]));
+    const names = editor.project.items.filter((entry) => !entry.hidden && entry.type === 'text').map((entry) => editor.scene.around([entry]));
+    const [across, down] = [box.width / 2, box.height / 2];
+    const isFree = ({x, y}) => !names.some((name) => overlap(name, {left: x - across, right: x + across, top: y - down, bottom: y + down}));
+    const places = [area.bottom, area.top].map((edge) => placeIn(area, box, [0, edge]));
+    Object.assign(item, places.find(isFree) || places[0]);
     return;
   }
   if (factor < 1) {

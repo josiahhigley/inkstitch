@@ -34,7 +34,7 @@ const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
 const {openDetails} = await load('details');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicate, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicate, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder, placeFreely} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -45,7 +45,7 @@ const {Stage} = await load('stage');
 const {ThreadPicker} = await load('threadpicker');
 const {closeDialog, isSecondClick, openDialog} = await load('ui');
 const {inUnits} = await load('util');
-const {copyItems, HoopScreen, itemMenu, pasteItems} = await load('hoop');
+const {copyItems, HoopScreen, itemMenu, pasteItems, selectAll} = await load('hoop');
 const drops = await load('drop');
 const {Scene} = await load('scene');
 
@@ -504,6 +504,23 @@ test('what is left out has a name if a row is about several things', () => {
   assert.deepEqual(['Everywhere', 'Only here', '“Scissors”'].map(label), ['Don’t stitch this color', 'Don’t stitch this step', 'Don’t stitch “Scissors”']);
 });
 
+test('copies share an entry in the menu, and only a color of something is not all of it', () => {
+  const {editor, tag} = openTag();
+  const {preview} = editor;
+  const twin = {...editor.project.items[0], id: 'twin', y: 60};
+  editor.project.items.push(twin);
+  preview.items.twin = preview.items[tag.id];
+  preview.blocks = preview.blocks.map((block) => ({...block, runs: [...block.runs, ...block.runs.filter(({item}) => item === tag.id).map((run) => ({...run, item: 'twin'}))]}));
+  editor.scene.load(preview, editor.project);
+  editor.scene.sync(editor.project);
+  editor.select([]);
+  byClass(Panel(), 'thread-more')[1].props.onClick({currentTarget: element()});
+  const entries = app.popover.menu.filter(({label}) => /^Don’t stitch/.test(label || ''));
+  assert.equal(new Set(entries.map(({label}) => label)).size, entries.length, JSON.stringify(entries));
+  entries[0].action();
+  assert.deepEqual(editor.project.items.filter(({name}) => name === 'Tag').map(({colors}) => colors['#222222']), [null, null]);
+});
+
 test('the copy of a tag is beside it, together with what is stitched on it', () => {
   const {editor, tag, motif} = openTag();
   const {hoop} = editor.project;
@@ -537,6 +554,81 @@ test('the copy of a tag is beside it, together with what is stitched on it', () 
   editor.select([motif.id]);
   duplicate();
   assert.deepEqual(places(), [...before, ['Scissors', 6, 6]]);
+});
+
+// A tag of this size with a small motif in its middle
+function openTagOf(width, height) {
+  const {editor, tag, motif} = openTag();
+  for (const {runs} of editor.preview.blocks) for (const run of runs) run.points = run.item === tag.id ? [-width / 2, -height / 2, width / 2, height / 2] : [-6, -6, 6, 6];
+  Object.assign(editor.preview.items[tag.id], {width, height});
+  Object.assign(editor.preview.items[motif.id], {width: 12, height: 12});
+  editor.scene.load(editor.preview, editor.project);
+  editor.scene.sync(editor.project);
+  return {editor, tag, motif, places: () => editor.project.items.map(({name, x, y}) => [name, x, y])};
+}
+
+// Each tag has its own motif in the middle, and nothing touches another tag
+function assertTagsApart(places, count, width, height) {
+  const tags = places.filter(([name]) => name === 'Tag');
+  const motifs = places.filter(([name]) => name !== 'Tag');
+  assert.deepEqual([tags.length, motifs.length], [count, count]);
+  tags.forEach(([, x, y], index) => {
+    assert.ok(motifs.some(([, mx, my]) => Math.hypot(mx - x, my - y) < 0.2), JSON.stringify(places));
+    assert.ok(Math.abs(x) + width / 2 <= 65.1 && Math.abs(y) + height / 2 <= 90.1, JSON.stringify(places));
+    assert.ok(tags.slice(index + 1).every(([, ox, oy]) => Math.abs(ox - x) >= width + 3 || Math.abs(oy - y) >= height + 3), JSON.stringify(places));
+  });
+}
+
+test('four small tags have room in the hoop', () => {
+  const {editor, places} = openTagOf(60, 40);
+  for (let count = 2; count <= 4; count++) {
+    // what was copied last, together with its motif
+    editor.select(editor.project.items.slice(-2).map(({id}) => id));
+    duplicate();
+    assertTagsApart(places(), count, 60, 40);
+  }
+});
+
+test('a tag which is pasted is beside the first one, together with its motif', () => {
+  const {editor, places} = openTagOf(80, 56);
+  selectAll();
+  copyItems();
+  pasteItems();
+  assertTagsApart(places(), 2, 80, 56);
+  editor.undo();
+  assert.deepEqual(places(), [['Tag', 0, 0], ['Scissors', 0, 0]]);
+  // after everything was cut there is nothing which it could be beside of
+  selectAll();
+  editor.remove();
+  pasteItems();
+  assert.deepEqual(places().map(([name]) => name), ['Tag', 'Scissors']);
+});
+
+test('tags on top of each other take their own motifs along', () => {
+  const {editor, places} = openTagOf(80, 56);
+  editor.select(editor.project.items.map(({id}) => id));
+  // from an older version, which put copies there
+  editor.duplicate();
+  placeFreely(editor.project.items[2]);
+  assertTagsApart(places(), 2, 80, 56);
+});
+
+test('what is hidden stays on its tag when the page makes room', () => {
+  const {editor, tag, motif, places} = openTagOf(80, 60);
+  editor.hide([motif], true);
+  editor.select([tag.id]);
+  duplicate();
+  const [[, x, y], [, motifX, motifY]] = places();
+  assert.ok(Math.abs(y) > 20 && motifX === x && motifY === y, JSON.stringify(places()));
+});
+
+test('the copy of a small applique stays on the tag', () => {
+  const {editor, motif, places} = openTagOf(80, 56);
+  editor.project.items[1].file = 'heart.pes';
+  editor.preview.items[motif.id].steps = [{step: 0, color: '#c8a030'}, {step: 1, color: '#c8a031'}];
+  editor.select([motif.id]);
+  duplicate();
+  assert.deepEqual(places(), [['Tag', 0, 0], ['Scissors', 0, 0], ['Scissors', 6, 6]]);
 });
 
 test('when something on an applique is stitched can be seen and changed', () => {

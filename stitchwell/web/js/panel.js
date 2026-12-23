@@ -335,13 +335,16 @@ export function recolor(uses, color) {
   });
 }
 
+// A row of the list is about all of an item only if this has one color
+const partOf = (id) => (isStep(id) ? 'this step of ' : app.editor.preview?.items[id]?.colors.length > 1 ? 'this color of ' : '');
+
 // The menu of a row: with several things in it somebody wants to leave out one of them
 function leaveOut(step, uses) {
   const items = [...new Set(uses.map((use) => use.item))];
   if (!step.applique || items.length < 2) return [{label: step.applique ? 'Don’t stitch this step' : 'Don’t stitch this color', action: () => recolor(uses, null)}];
-  return items.map((id) => ({
-    label: `Don’t stitch ${isStep(id) ? 'this step of ' : ''}“${itemName(app.editor.item(id) || {type: 'design'})}”`, action: () => recolor(uses.filter((use) => use.item === id), null),
-  }));
+  // copies have the same name, and nothing would tell their entries apart
+  const label = (id) => `Don’t stitch ${partOf(id)}“${itemName(app.editor.item(id) || {type: 'design'})}”`;
+  return [...new Set(items.map(label))].map((text) => ({label: text, action: () => recolor(uses.filter((use) => label(use.item) === text), null)}));
 }
 
 function ThreadRow(steps, step, position, selected) {
@@ -431,7 +434,7 @@ function openThread(anchor, steps, step) {
       title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
       onPick: (color) => recolor(uses, color),
       before: places.length > 1 && Segmented({label: 'Where', value: where, compact: true, options: places, onChange: (value) => { where = value; app.update(); }}),
-      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: where === 'one' ? `Don’t stitch ${names}` : step.applique && !(isElsewhere && where === 'all') ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
+      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: where === 'one' ? `Don’t stitch ${partOf(some[0])}${names}` : step.applique && !(isElsewhere && where === 'all') ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
     });
   }});
 }

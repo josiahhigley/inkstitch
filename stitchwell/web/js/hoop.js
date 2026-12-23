@@ -287,8 +287,7 @@ export function copyItems(items = app.editor.selected) {
 
 export function pasteItems() {
   if (!clipboard.length) return;
-  clipboard = app.editor.copies(clipboard, 6);
-  app.editor.addItems(clipboard, 'Paste');
+  clipboard = duplicate(clipboard, 'Paste');
 }
 
 export function selectAll() {

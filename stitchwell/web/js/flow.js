@@ -8,7 +8,7 @@
 import {api} from './api.js';
 import {isReadable, NOT_READABLE} from './drop.js';
 import {fileOf, motifOf, rememberFiles} from './pictures.js';
-import {bestArea, factorFor, freeAreas, overlap, placeIn, placesFor, split} from './place.js';
+import {bestArea, factorFor, freeAreas, gapFor, overlap, placeIn, placesFor, split} from './place.js';
 import {copyName, Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
 import {app, said, say, setSetting} from './state.js';
 import {StylePictures} from './styles.js';
@@ -552,6 +552,16 @@ function besideTheRest(editor, items, rest, patience) {
     const best = bestArea(freeAreas(hoop, moved(around, dx, dy)), box);
     if (best && factorFor(box, best) > factor + patience) [room, factor, across, down] = [best, factorFor(box, best), dx, dy];
   }
+  if (factor < 1) {
+    // one large area isn't free, but there can be a gap between the others
+    const gap = gapFor(hoop, box, rest.map((item) => editor.scene.around([item])));
+    if (gap) {
+      return {factor: 1, isMoved: false, move: (target) => {
+        target.x = round(target.x + gap.x - box.center[0]);
+        target.y = round(target.y + gap.y - box.center[1]);
+      }};
+    }
+  }
   if (!room) return {factor: 0};
   const size = {width: box.width * factor, height: box.height * factor};
   const [from, to] = [box.center, placeIn(room, size, box.center)];
@@ -567,7 +577,23 @@ function besideTheRest(editor, items, rest, patience) {
   }};
 }
 
-const isMadeInSteps = (editor, {id}) => Boolean(editor.preview?.items[id]?.steps?.length);
+// The steps of a copy are the same, also before its own stitches are there
+const isMadeInSteps = (editor, {file}) => Boolean(file) && editor.project.items.some((item) => (
+  item.file === file && Boolean(editor.preview?.items[item.id]?.steps?.length)));
+
+// What lies on a tag: also what is hidden or reaches a little over its edge
+function whatIsOn(editor, tag) {
+  const around = editor.scene.around([tag]);
+  const all = editor.project.items;
+  const isOn = (item) => {
+    const box = editor.scene.around([item]);
+    return box.width * box.height < SMALL_PART * around.width * around.height && overlap(box, around);
+  };
+  const later = all.slice(all.indexOf(tag) + 1);
+  // copies which are on top of each other: what follows the next one belongs to it
+  const next = later.findIndex((item) => item.file === tag.file);
+  return (next < 0 ? later : later.slice(0, next)).filter(isOn);
+}
 
 // To where nothing else is, for something which lies on top of other things
 export function placeFreely(item) {
@@ -575,7 +601,10 @@ export function placeFreely(item) {
   const {items: known} = editor.preview;
   const isTag = isMadeInSteps(editor, item);
   // a tag takes along what is stitched on it, and its size is right for the fabric
-  const items = editor.project.items.filter(({id}) => id === item.id || known[id]?.on_applique?.applique === item.id);
+  const onIt = new Set(isTag ? whatIsOn(editor, item) : []);
+  const around = editor.scene.around([item]);
+  const hasTwin = editor.project.items.some((other) => other !== item && other.file === item.file && overlap(editor.scene.around([other]), around));
+  const items = editor.project.items.filter((other) => other === item || onIt.has(other) || !hasTwin && known[other.id]?.on_applique?.applique === item.id);
   const rest = others(editor, items.map(({id}) => id));
   // rather a little smaller than everything somewhere else
   const {factor, isMoved, move} = besideTheRest(editor, items, rest, isTag ? 0 : 0.1);
@@ -583,24 +612,27 @@ export function placeFreely(item) {
     toast('There is not enough room beside it. Make something smaller first, or use a new project.');
     return;
   }
-  editor.edit('Move to a free place', isMoved ? [...items, ...rest] : items, move);
+  editor.edit('Move to a free place', isMoved ? editor.project.items : items, move);
 }
 
-// The copy of a tag has to be beside it: both are made at the same time, and their fabric needs room
-export function duplicate(items = app.editor.selected) {
+// The copy of a tag has to be beside it: both are made at the same time, and their fabric needs room.  Returns the copies.
+export function duplicate(items = app.editor.selected, label = 'Duplicate') {
   const {editor} = app;
-  if (items.some((item) => !item.hidden && isMadeInSteps(editor, item))) {
+  const rest = others(editor);
+  const isTag = (item) => !item.hidden && isMadeInSteps(editor, item) && !editor.preview?.items[item.id]?.on_applique;
+  if (items.some(isTag) && rest.length) {
     const copies = editor.copies(items);
-    const rest = others(editor, []);
-    const {factor, move} = besideTheRest(editor, copies, rest, 0);
+    const {factor, isMoved, move} = besideTheRest(editor, copies, rest, 0);
     if (factor === 1) {
-      const ids = new Set(rest.map(({id}) => id));
       copies.forEach(move);
-      editor.addItems(copies, 'Duplicate', {prepare: (project) => project.items.filter(({id}) => ids.has(id)).forEach(move)});
-      return;
+      const ids = new Set(isMoved ? editor.project.items.map(({id}) => id) : []);
+      editor.addItems(copies, label, {prepare: (project) => project.items.filter(({id}) => ids.has(id)).forEach(move)});
+      return copies;
     }
   }
-  editor.duplicate(items);
+  const copies = editor.copies(items, 6);
+  if (copies.length) editor.addItems(copies, label);
+  return copies;
 }
 
 const moved = ({left, top, right, bottom}, x, y) => ({left: left + x, top: top + y, right: right + x, bottom: bottom + y});

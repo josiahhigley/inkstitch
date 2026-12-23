@@ -71,3 +71,24 @@ export function overlap(first, second) {
   const down = Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top);
   return across > 0 && down > 0 && across * down > 0.05 * Math.min(first.width * first.height, second.width * second.height);
 }
+
+// The closest place between other things where something fits as it is, null if there is none
+export function gapFor(hoop, box, others) {
+  const {left, top, right, bottom} = whole(hoop);
+  const [across, down] = [box.width / 2, box.height / 2];
+  // beside something, in line with it, at the edges or where it is
+  const places = (first, last, middle, size, low, high) => [...new Set([
+    middle, low + size, high - size,
+    ...others.flatMap((other) => [other[first] - GAP - size, other[last] + GAP + size, (other[first] + other[last]) / 2]),
+  ])].filter((at) => at >= low + size - 0.01 && at <= high - size + 0.01);
+  const isFree = (x, y) => others.every((other) => (
+    x + across <= other.left - GAP + 0.01 || x - across >= other.right + GAP - 0.01 || y + down <= other.top - GAP + 0.01 || y - down >= other.bottom + GAP - 0.01));
+  const away = ({x, y}) => Math.hypot(x - box.center[0], y - box.center[1]);
+  let best = null;
+  for (const x of places('left', 'right', box.center[0], across, left, right)) {
+    for (const y of places('top', 'bottom', box.center[1], down, top, bottom)) {
+      if ((!best || away({x, y}) < away(best)) && isFree(x, y)) best = {x, y};
+    }
+  }
+  return best;
+}

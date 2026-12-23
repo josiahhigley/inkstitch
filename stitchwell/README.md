@@ -124,10 +124,10 @@ under the hoop, and the next step holds it. What lies on such a design has to be
 is stitched (null: after the last one), and whether somebody has chosen this with `before_step` of the item (more than the last step: at the
 end). Before `first_step` there is no fabric which is held, and `back_step` would hold a back. If it isn't clear whether there is one, the item
 comes last, and the check "through-back" offers to stitch it before the back. With `is_unclear` several steps could hold it, for example if there
-is batting below the fabric: then the check only says where to look. Between the front and the step with the back the machine always stops. Copies
+is batting below the fabric: then the check only says where to look. If somebody has chosen a step, the hint about the back is there. Between the front and the step with the back the machine always stops. Copies
 of an applique are made at the same time, step by step, and all fronts are finished before the first back. This needs a gap between them, see the
 check "touching", so the page puts the copy of such a design beside it. If the backs come one after another, the hints name the designs, with their
-place in the hoop if the names are the same.
+place in the hoop if the names are the same. This is the place at the machine, also if the design is stitched sideways.
 
 `colors` of an item in the project has a thread for each original color. If several steps of an applique have the same color in the file, each
 has a name of its own, for example "#ffffff/2" for the third step. An entry for "#ffffff" is for all of them.
