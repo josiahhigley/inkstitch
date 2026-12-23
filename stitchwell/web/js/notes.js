@@ -10,7 +10,7 @@ import {h} from './dom.js';
 import {icon} from './icons.js';
 import {itemName} from './session.js';
 import {app} from './state.js';
-import {calledIn} from './threads.js';
+import {calledIn, isCalledLike} from './threads.js';
 import {Button, closePopover, openPopover, Segmented} from './ui.js';
 import {capital, listed, noteOf, plainColor, shorten} from './util.js';
 
@@ -61,11 +61,15 @@ export function openNote(anchor, steps, step, before = '') {
   const some = same.filter(isSelected);
   // The motif on a tag doesn't get a note for the whole row, because later it would have it at a stop of its own, too
   const all = same.filter((use) => step.main.includes(use) || textOf(use));
+  const itemsOf = (uses) => editor.project.items.filter(({id}) => uses.some(({item}) => item === id));
   const isForRow = (uses) => step.main.every(({item}) => uses.some((use) => use.item === item));
-  const hasChoice = some.length > 0 && !isForRow(some) && isForRow(all);
+  // or it is for a motif, and then for all copies of it
+  const isCopy = (use) => some.some(({item, source}) => source === use.source && isCalledLike(editor.preview, {id: item}, {id: use.item}));
+  const copies = isForRow(all) ? all : same.filter(isCopy);
+  const hasChoice = some.length > 0 && !isForRow(some) && (isForRow(all) || copies.length > some.length);
   // like in the thread picker
   let uses = some.length && !isForRow(some) ? some : all;
-  const places = [['all', new Set(same.map(({item}) => item)).size === 2 ? 'Both' : 'All of them'], ['some', `Only ${nameOf(some, same)}`]];
+  const places = [['all', new Set((isForRow(all) ? same : copies).map(({item}) => item)).size === 2 ? 'Both' : 'All of them'], ['some', `Only ${nameOf(some, same)}`]];
   const threads = () => {
     // outside of an applique a color which comes back has the same note at each of its stops
     const numbers = steps.flatMap((other, index) => (other.uses.some((use) => uses.some(({item, source}) => item === use.item && source === use.source)) ? index + 1 : []));
@@ -80,8 +84,8 @@ export function openNote(anchor, steps, step, before = '') {
     content: () => h('div', {class: 'note-form'},
       h('h3', null, `Your note for ${threads()}`),
       hasChoice ? Segmented({
-        label: 'Where', value: uses === some ? 'some' : 'all', compact: true, options: places, onChange: (value) => { uses = value === 'some' ? some : all; isChanged = true; app.update(); },
-      }) : !isForRow(uses) && h('p', {class: 'hint'}, `Only for ${calledIn(editor.preview, editor.project.items.filter(({id}) => uses.some(({item}) => item === id)))}`),
+        label: 'Where', value: uses === some ? 'some' : 'all', compact: true, options: places, onChange: (value) => { uses = value === 'some' ? some : copies; isChanged = true; app.update(); },
+      }) : !isForRow(uses) && h('p', {class: 'hint'}, `Only for ${calledIn(editor.preview, itemsOf(uses), itemsOf(step.uses))}`),
       h('label', {class: 'field'}, h('textarea', {
         rows: 3, value: text, maxlength: LONGEST, placeholder: 'gingham, not the cream', 'aria-label': 'Note', 'data-first': true, autocomplete: 'off', spellcheck: 'false',
         onInput: (event) => { text = event.target.value; isChanged = true; },

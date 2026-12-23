@@ -228,21 +228,31 @@ def called_in_notes(names: Mapping[str, str], centers: Mapping[str, Tuple[float,
     return {item_id: name or f"one “{_short(names[item_id])}”" for item_id, name in told_apart.items()}
 
 
+def called_together(names: Mapping[str, str]) -> Dict[str, str]:
+    """What things in the hoop are called if a note is about all of them which have this name: “Scissors”"""
+    return {item_id: f"“{name}”" for item_id, name in _short_names(names).items()}
+
+
 def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray], is_turned: bool) -> Dict[str, str]:
     """What the appliques are called in hints.  Each needs a name of its own, because a back under the wrong one ruins it."""
     if is_turned:
         # like machine.turned: somebody looks at the hoop, not at the screen
         places = {item_id: np.array([-y, x]) for item_id, (x, y) in places.items()}
-    called = {item_id: _short(names[item_id]) for item_id in places if names.get(item_id)}
-    for same in _same_names(called):
-        # the files of a set are often different only at the end
-        called.update({item_id: _short(names[item_id], NAME_LENGTH // 2) for item_id in same if len({names[other] for other in same}) > 1})
+    called = _short_names({item_id: names[item_id] for item_id in places if names.get(item_id)})
     result = {item_id: f"“{name}”" for item_id, name in called.items()}
     for same in _same_names(called):
         where = _where([places[item_id] for item_id in same])
         result.update({item_id: f"the {word} “{called[item_id]}”{' in the hoop' if is_turned else ''}" if len(set(where)) == len(same) else ""
                        for item_id, word in zip(same, where)})
     return result
+
+
+def _short_names(names: Mapping[str, str]) -> Dict[str, str]:
+    called = {item_id: _short(name) for item_id, name in names.items()}
+    for same in _same_names(called):
+        # the files of a set are often different only at the end
+        called.update({item_id: _short(names[item_id], NAME_LENGTH // 2) for item_id in same if len({names[other] for other in same}) > 1})
+    return called
 
 
 def _same_names(called: Mapping[str, str]) -> List[List[str]]:

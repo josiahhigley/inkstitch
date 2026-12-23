@@ -162,6 +162,14 @@ class SheetTest(FolderTest):
         shiny = replace(motif, notes={"#878787": "shiny"})
         self.assertEqual(self.notes(items=[tag, shiny])[2], ["lay the felt here", "“Scissors”: shiny"])
         self.assertEqual(self.notes(items=[replace(tag, notes={}), shiny])[2], ["“Scissors”: shiny"])
+        # several tags, and each of them has this motif
+        places = (-30, -40), (30, -40), (-30, 40), (30, 40)
+        tags = [replace(tag, id=f"tag{number}", x=x, y=y, width=55, notes={}) for number, (x, y) in enumerate(places)]
+        motifs = [replace(shiny, id=f"motif{number}", x=item.x, y=item.y) for number, item in enumerate(tags)]
+        self.assertEqual(self.notes(items=[*tags, *motifs])[2], ["“Scissors”: shiny"])
+        motifs[1].notes = {}
+        self.assertEqual(self.notes(items=[*tags, *motifs])[2],
+                         ["The upper left “Scissors”, the lower left “Scissors” and the lower right “Scissors”: shiny"])
 
     def test_notes_for_three_things(self) -> None:
         (self.folder / "dot.pes").write_bytes(steps_bytes([("#878787", [circle(8)])]))

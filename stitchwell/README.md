@@ -31,6 +31,7 @@ If Terminal says "Possible malware, Paste blocked", click Paste Anyway. macOS 26
 | `checks.py` | the quick review: problems in plain words, with fixes; the stabilizer and the place on the machine |
 | `thread_words.py` | plain words for the thread colors, because the machine has only 61 names and some of them mean another color |
 | `layers.py` | what lies on top of what, so fewer thread changes are needed |
+| `tag_room.py` | where on the fabric of a tag something has room, beside the motif, the name and the lines which are there already |
 | `applique.py` | designs which are made in steps: what has to be done with the fabric when the machine stops, and when it is too late to stitch on it |
 | `render.py` | realistic pictures of stitches |
 | `progress.py` | what slow code tells the user meanwhile |
@@ -109,6 +110,7 @@ SVG files stay SVG for both, without scripts.
                          "threads": {original color: "#rrggbb"},              what each of them is stitched with, without the ones which are left out
                          "called": "the upper “Tag”",                         in front of a note which isn't for everything in a block, with its place
                                                                               in the hoop if something else has the same name
+                         "called_together": "“Tag”",                          the same for all copies together
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
                          "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null,
                          "steps": [{"step": 0, "color": original color}],     the steps of an applique which are stitched, [] for others
@@ -119,11 +121,19 @@ SVG files stay SVG for both, without scripts.
 A name means another color if the plain words for the thread and for the machine's color are of different kinds, for example brown and red
 (`thread_words.py`). `fix` is null for the checks "covered" (one thing lies on top of another one) and "touching" (tags without a gap): only
 the page knows where there is room, so it adds the button "Find a free place" itself, also for a picture or design which can't get small enough
-for its tag ("over-edge"). "covered" compares whole shapes: a sketch counts with
-everything between its lines, but not a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
-"hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
+for its tag ("over-edge"). On film it doesn't do this for what belongs on a tag, because there is no fabric beside it. Then "covered" has a `fix`
+with a free place on the tag, if there is one. "covered" compares whole shapes: a sketch counts with everything between its lines, but not a wreath with
+something in it, and a name on a picture is meant like that. What only lies close to the lines of its tag isn't covered.
+
+`tag_room.py` finds the places for all buttons which change something on a tag ("Make it fit", "Make it 9 mm", "Use 90%", "Find a free place").
+The smallest change is the best one: the closest free place in full size, and a smaller size only if there is none. Free is what isn't needed by
+other things on the same piece of fabric. The lines of the tag are avoided, too, unless something would have to get much smaller for that. What
+lies on the thing goes along. If there is no room beside the others, there is no button, and the text says so. "Move everything into the hoop"
+keeps things on their tag, also hidden ones, and tags which touched get a gap or stay together as they are.
+
+The colors of the thread and the fabric decide about "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
 What is the same for several copies of a thing is one check with the first of them as its `item`, and its fix changes all of them.
-It has none if they would grow into each other, or over the edge of the tag they lie on.
+It has none if they would grow into each other, or have no room on their tag.
 
 The machine stops between the steps of an applique, so each of them has its own block: the first entry of `steps` belongs to the first block with
 stitches of this item. Tags and other things which are made in the hoop often get a back: when the front is finished, a piece of fabric is taped
@@ -132,7 +142,9 @@ is stitched (null: after the last one), and whether somebody has chosen this wit
 end). Before `first_step` there is no fabric which is held, and `back_step` would hold a back. If it isn't clear whether there is one, the item
 comes last, and the check "through-back" offers to stitch it before the back. With `is_unclear` several steps could hold it, for example if there
 is batting below the fabric: then the check only says where to look. With `over_edge` it is a little too large for its tag, or was dragged over the
-edge: then it comes last, and the check "over-edge" makes it fit on the fabric. If somebody has chosen a step, the hint about the back is there.
+edge: then it comes last, and the check "over-edge" makes it fit on the fabric. This check also comes if a step was chosen, because the button
+"Stitch it before the back" chooses one, too. Only for what somebody wants to have at the end it is silent: that is meant to be over the edge.
+If somebody has chosen a step, the hint about the back is there. If a file has two tags, what lies between them isn't on a tag (`outline_of`).
 Between the front and the step with the back the machine always stops. Copies of an applique are made at the same time, step by step, and all
 fronts are finished before the first back. This needs a gap between them, see the check "touching", so the page puts the copy of such a design
 beside it. If the backs come one after another, the hints name the designs, with their place in the hoop if the names are the same. This is
@@ -145,7 +157,8 @@ has a name of its own, for example "#ffffff/2" for the third step. An entry for 
 a note belongs to the step of the design and not to its place in the list, and copies have it, too. It changes nothing about the stitches: the
 page doesn't ask for new ones, and it isn't in the file for the machine. The page (`threadSteps` in `threads.js`) and the printed sheet
 (`service.notes_of`) find out in the same way which notes belong to a block. If a note isn't for everything in the block, both say what it is
-for (`called`): with two copies in the hoop the wrong fabric could go on the wrong one. A block with the step of an applique is about this step:
+for (`called`): with two copies in the hoop the wrong fabric could go on the wrong one. If all copies in this block have the same note, it is
+there once, with their name (`called_together`). A block with the step of an applique is about this step:
 a motif with the same thread doesn't get the note, because it would keep it if it gets another thread. The `notes` in the answer above are
 something else: remarks of the converter about a picture.
 

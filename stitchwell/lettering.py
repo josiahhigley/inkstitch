@@ -745,8 +745,8 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
     result = StitchedText(notes=notes)
     if not letters:
         return result
-    if any(letter.info.bold for letter in letters) and is_rough(fabric):
-        notes.append(f"The loops or the pile of this fabric ({fabric.name}) hide a part of the line. Fonts with thick letters are easier to see.")
+    if is_rough(fabric):
+        notes += _notes_about_lines(letters, fabric)
     shapes = [letter.shape for letter in letters]
     left, top, right, bottom = _union([shape.envelope for shape in shapes]).bounds
     result.width, result.height = (right - left) / PIXELS_PER_MM, (bottom - top) / PIXELS_PER_MM
@@ -768,6 +768,16 @@ def stitch(settings: TextSettings, fabric: Fabric, placement: Optional[inkex.Tra
     stitched = [_stitched_layer(color, parts) for color, parts in layers]
     result.layers += [layer for layer in stitched if layer.groups]
     return result
+
+
+def _notes_about_lines(letters: Sequence[Letter], fabric: Fabric) -> List[str]:
+    """For fonts which are made of single lines"""
+    if any(letter.info.bold for letter in letters):
+        return [f"The loops or the pile of this fabric ({fabric.name}) hide a part of the line. Fonts with thick letters are easier to see."]
+    if any(letter.info.bold_sizes for letter in letters):
+        return [f"This thin line sinks into the loops or the pile of this fabric ({fabric.name}). "
+                "The line “Hand-stitched” is easier to see, and fonts with thick letters even more."]
+    return []
 
 
 def _stitched_layer(color: str, parts: "List[Tuple[Letter, Part]]") -> Layer:

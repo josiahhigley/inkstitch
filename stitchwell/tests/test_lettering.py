@@ -396,7 +396,11 @@ class HandStitchedTest(TestCase):
     def test_only_rough_fabric_hides_it(self) -> None:
         self.assertEqual([], stitched("Emma", font="learning_curve", line="bold").notes)
         self.assertRegex(stitched("Emma", font="learning_curve", line="bold", fabric="towel").notes[0], "Towel.*hide a part of the line")
-        self.assertEqual([], stitched("Emma", font="learning_curve", fabric="towel").notes)
+        # a thin line is even harder to see
+        self.assertEqual([], stitched("Emma", font="learning_curve").notes)
+        [note] = stitched("Emma", font="learning_curve", fabric="towel").notes
+        self.assertRegex(note, "thin line sinks into.*Towel.*“Hand-stitched” is easier to see")
+        self.assertEqual([], stitched("Emma", font=BLOCK, fabric="towel").notes)
 
     def test_joined_letters_are_not_cut(self) -> None:
         for font in ("learning_curve", "sacramarif"):

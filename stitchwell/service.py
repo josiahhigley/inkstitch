@@ -11,11 +11,12 @@ import logging
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from math import exp
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
-from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from lib.utils.threading import ExitThread, check_stop_flag
 
@@ -164,7 +165,7 @@ class Service:
         result = self.result(project)
         fabric = get_fabric(project.fabric)
         parts = {item.id: self._part_of(item, fabric) for item in project.items}
-        called = _called(result)
+        called, together = _called(result), _called_together(result)
         return {
             "blocks": [{**data, "minutes": round(block.minutes(fabric.speed), 2), "hint": hint}
                        for data, block, hint in zip(blocks_to_json(result.blocks), result.blocks, result.hints)],
@@ -175,6 +176,7 @@ class Service:
                 "width": round(item.size[0], 2), "height": round(item.size[1], 2),
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
                 "colors": item.colors, "threads": _threads_of(result.stitched, item_id), "called": called[item_id],
+                "called_together": together[item_id],
                 "notes": item.notes, "errors": item.errors,
                 "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed, "part": parts.get(item_id),
                 "steps": [{"step": unit.step, "color": unit.source_color} for unit in _applique_units(result.stitched, item_id)],
@@ -616,6 +618,11 @@ def _called(result: Result) -> Dict[str, str]:
                                     checks.must_be_turned(project.hoop, result.stats))
 
 
+def _called_together(result: Result) -> Dict[str, str]:
+    """What each item is called if a note is about all copies of it"""
+    return applique.called_together({item.id: checks.name_of(item) for item in result.stitched.project.items if item.id in result.stitched.items})
+
+
 def notes_of(result: Result) -> List[List[Tuple[str, str]]]:
     """What somebody has written about the colors and steps in each block: what the note is about, or "" for all of it, and the note.
     threads.js does the same for the page."""
@@ -623,7 +630,7 @@ def notes_of(result: Result) -> List[List[Tuple[str, str]]]:
     items = {item.id: item for item in stitched.project.items}
     steps = {item_id: [unit.source_color for unit in _applique_units(stitched, item_id)] for item_id in stitched.items}
     threads = {item_id: _threads_of(stitched, item_id) for item_id in stitched.items}
-    called = _called(result)
+    called, together = _called(result), _called_together(result)
     notes = []
     for block in result.blocks:
         sources: List[Tuple[str, str]] = []
@@ -642,9 +649,18 @@ def notes_of(result: Result) -> List[List[Tuple[str, str]]]:
                 about.setdefault(note, []).append(item_id)
         # a block with the step of a tag is about this step, a motif on the tag only has the same thread
         main = tags or {item_id for item_id, _source in sources}
-        notes.append([("" if main <= set(owners) else listed([called[item_id] for item_id in dict.fromkeys(owners)]), note)
-                      for note, owners in about.items()])
+        names = partial(_names_of, row={item_id for item_id, _source in sources}, called=called, together=together)
+        notes.append([("" if main <= set(owners) else listed(names(owners)), note) for note, owners in about.items()])
     return notes
+
+
+def _names_of(items: Sequence[str], row: Set[str], called: Dict[str, str], together: Dict[str, str]) -> List[str]:
+    """Each of them with its place, but only one name for all copies in this row"""
+    names = []
+    for item_id in items:
+        copies = {other for other in row if together[other] == together[item_id]}
+        names.append(together[item_id] if len(copies) > 1 and copies <= set(items) else called[item_id])
+    return list(dict.fromkeys(names))
 
 
 def _stats(blocks: List[MachineBlock], project: Project) -> checks.Stats:

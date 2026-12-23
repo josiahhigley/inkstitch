@@ -62,11 +62,23 @@ function notesAbout(uses, main, items, preview) {
     const text = noteOf(items.get(item), source);
     if (text) owners.set(text, (owners.get(text) || new Set()).add(items.get(item)));
   }
-  return [...owners].map(([text, some]) => ({text, about: main.every(({item}) => some.has(items.get(item))) ? '' : calledIn(preview, [...some])}));
+  const row = uses.map(({item}) => items.get(item));
+  return [...owners].map(([text, some]) => ({text, about: main.every(({item}) => some.has(items.get(item))) ? '' : calledIn(preview, [...some], row)}));
 }
 
 const byPlace = (one, other) => one.y - other.y || one.x - other.x;
-export const calledIn = (preview, items) => listed([...items].sort(byPlace).map(({id}) => preview.items[id].called));
+const together = (preview, {id}) => preview.items[id].called_together;
+
+// Each of them with its place, but only one name for all copies in this row
+export function calledIn(preview, items, row) {
+  const names = [...items].sort(byPlace).map((item) => {
+    const copies = new Set(row.filter((other) => together(preview, other) === together(preview, item)));
+    return copies.size > 1 && [...copies].every((copy) => items.includes(copy)) ? together(preview, item) : preview.items[item.id].called;
+  });
+  return listed([...new Set(names)]);
+}
+
+export const isCalledLike = (preview, one, other) => together(preview, one) === together(preview, other);
 
 // Which step of an applique is stitched in this block.  The machine stops between them, so there is only one.
 function appliqueStep(preview, id, index) {

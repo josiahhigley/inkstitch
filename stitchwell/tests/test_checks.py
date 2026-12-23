@@ -5,10 +5,12 @@
 
 import hashlib
 from dataclasses import replace
+from itertools import combinations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import numpy as np
+from shapely import union_all
 from shapely.geometry import box
 
 from stitchwell import machine
@@ -125,6 +127,24 @@ class ChecksTest(FolderTest):
         self.assertNotIn("too-large", self.fixed("too-large", tag, name, hoop=HOOPS[1]))
         self.assertLess(name.settings["height"], 7)
 
+    def test_what_is_hidden_on_a_tag_gets_smaller_with_it(self) -> None:
+        for has_name in (True, False):
+            with self.subTest(has_name=has_name):
+                tag, name = self.tags_with_names((0, 0), size=1.3)
+                original = 104
+                # it has the size of its file, so the project doesn't know how large it is
+                motif = self.design(20, 10, item={"x": 10, "y": -5, "hidden": True})
+                missing = Item(type="design", file="missing.pes", x=-10, hidden=True)
+                items = [tag, *([name] if has_name else []), motif, missing]
+                self.assertNotIn("too-large", self.fixed("too-large", *items, hoop=HOOPS[1], fabric="film"))
+                factor = tag.width / original
+                self.assertLess(factor, 1)
+                self.assertAlmostEqual(motif.width, 20 * factor, delta=0.2)
+                self.assertAlmostEqual(motif.x - tag.x, 10 * factor, delta=0.1)
+                self.assertAlmostEqual(motif.y - tag.y, -5 * factor, delta=0.1)
+                self.assertAlmostEqual(missing.x - tag.x, -10 * factor, delta=0.1)
+                self.assertEqual(missing.width, 0)
+
     def test_nothing_is_moved_on_top_of_something_else(self) -> None:
         # rows which are too close to the middle: the inner ones have to move, too
         places = [(0.0, y) for y in (-75, -14, 14, 75)]
@@ -136,6 +156,21 @@ class ChecksTest(FolderTest):
         check = self.check("too-large", *self.tags_with_names(*places, size=0.8), hoop=HOOPS[1], fabric="film")
         self.assertIsNone(check["fix"])
         self.assertIn("There is no room for all of it side by side: take something out, or choose a larger hoop.", check["detail"])
+
+    def test_tags_which_touched_before_get_a_gap(self) -> None:
+        def distance(one: Item, other: Item) -> Tuple[float, float]:
+            return abs(one.x - other.x), abs(one.y - other.y)
+
+        # each of them is 80 x 56 mm
+        upper, touching, lower = (item for item in self.tags_with_names((0, -55), (77, -55), (0, 55), size=1) if item.type == "design")
+        self.assertFalse({"too-large", "touching", "covered"} & set(self.fixed("too-large", upper, touching, lower, fabric="film")))
+        for one, other in combinations((upper, touching, lower), 2):
+            across, down = distance(one, other)
+            self.assertTrue(across >= 83.9 or down >= 59.9, (across, down))
+        # if both move the same way they can stay as they are
+        left, right = (item for item in self.tags_with_names((-10, -95), (36, -95)) if item.type == "design")
+        self.fixed("outside", left, right, fabric="film")
+        self.assertEqual([round(value, 1) for value in distance(left, right)], [46, 0])
 
     def test_what_helps_against_too_many_stitches(self) -> None:
         # a bought design has as many stitches in every size, so smaller and less detail would be bad advice
@@ -355,6 +390,9 @@ class ChecksTest(FolderTest):
             levels[percent] = next((check["level"] for check in checks if check["id"] == "resized"), "")
         self.assertEqual(levels, {75: "warning", 85: "tip", 92: "", 100: "", 108: "", 115: "tip", 130: "warning"})
         self.assertEqual(self.fixed("resized", self.design(60, 60, item={"width": 90})), [])
+        # the width is rounded, but not to a size with the same button again
+        for size, width in ((7.8, 6), (7.8, 10), (12.3, 9)):
+            self.assertNotIn("resized", self.fixed("resized", self.design(size, size, item={"width": width})), (size, width))
 
     def test_small_text(self) -> None:
         text = Item(type="text", settings={"text": "Emma", "height": 5})
@@ -536,7 +574,7 @@ class ChecksTest(FolderTest):
             self.assertEqual((check["level"], check["title"], check["item"]), ("warning", "“Leonora” reaches over the edge of “Tag”", large.id))
             self.assertIn("through the back", check["detail"])
             self.assertEqual(set(self.fixed("over-edge", tag, large, **settings)) - {"film"}, set())
-            self.assertTrue(10 < large.settings["height"] < 16)
+            self.assertTrue(9 < large.settings["height"] < 16)
         # it is also seen if the tag came later, and the tag doesn't hide it: it is stitched on top
         self.assertEqual(self.ids(name(), tag, fabric="film"), ["over-edge"])
         self.assertEqual(self.ids(name(height=12), tag, fabric="film"), [])
@@ -547,9 +585,8 @@ class ChecksTest(FolderTest):
         check = self.check("over-edge", tag, name("Leonora Alexandra"), fabric="film")
         self.assertIsNone(check["fix"])
         self.assertIn("too small to read", check["detail"])
-        # somebody has decided about it
-        for step in (3, 9):
-            self.assertNotIn("over-edge", self.ids(tag, name(before_step=step), fabric="film"))
+        # somebody has decided that it is stitched over everything
+        self.assertNotIn("over-edge", self.ids(tag, name(before_step=9), fabric="film"))
 
     def test_nothing_gets_too_large_for_its_tag(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
@@ -564,11 +601,11 @@ class ChecksTest(FolderTest):
         self.assertIn("There is no room for that", check["detail"])
         self.assertIsNotNone(self.check("small-text", name("Leonora"), fabric="film")["fix"])
         self.assertEqual(self.fixed("small-text", tag, name("Leo"), fabric="film"), [])
-        # there is room for them in the middle of the tag, and the next button moves them there
+        # there is only room for them closer to the middle of the tag, so they move there
         low = name("Leo", y=15)
-        self.assertEqual(self.fixed("small-text", tag, low, fabric="film"), ["over-edge"])
-        self.assertEqual(self.fixed("over-edge", tag, low, fabric="film"), [])
+        self.assertEqual(self.fixed("small-text", tag, low, fabric="film"), [])
         self.assertEqual(low.settings["height"], 20)
+        self.assertTrue(0 <= low.y < 10, low.y)
         # the same for a bought design which is much smaller than the original
         self.assertIsNone(self.check("resized", tag, self.design(60, 60, item={"width": 30}), fabric="film")["fix"])
         self.assertIsNotNone(self.check("resized", tag, self.design(20, 20, item={"width": 14}), fabric="film")["fix"])
@@ -579,9 +616,9 @@ class ChecksTest(FolderTest):
         motif = self.design(16, 16, item={"x": 32, "y": 4})
         name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 10}, x=-1)
         self.assertEqual(self.fixed("over-edge", tag, motif, fabric="film"), [])
-        # it keeps its size, and moves only as far as it has to
+        # it keeps its size, and moves only as far as it has to: also the line of the decoration needs its place
         self.assertEqual(motif.width, 0)
-        self.assertTrue(15 < motif.x < 25)
+        self.assertTrue(12 < motif.x < 20, motif.x)
         # it gets a little smaller if there is something else in the middle, but not too small for its stitches
         motif = self.design(18, 18, item={"x": 34})
         self.assertEqual(self.fixed("over-edge", tag, name, motif, fabric="film"), [])
@@ -589,6 +626,100 @@ class ChecksTest(FolderTest):
         check = self.check("over-edge", tag, self.design(70, 40), fabric="film")
         self.assertIsNone(check["fix"])
         self.assertIn("smaller version", check["detail"])
+
+    def share_on(self, upper: Item, lower: Item, *items: Item) -> float:
+        """How much of the upper one lies on the stitches of the lower one"""
+        units = self.service.result(Project(items=[*items], fabric="film")).stitched.units
+        above, below = (union_all([unit.geometry for unit in units if unit.item.id == item.id]) for item in (upper, lower))
+        return float(above.intersection(below).area / above.area)
+
+    def test_a_name_does_not_move_onto_the_motif(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        (self.folder / "ring.pes").write_bytes(steps_bytes([("#c8a030", [satin_circle(7, width=2)])]))
+        tag, motif = Item(type="design", file="tag.pes", name="Tag"), Item(type="design", file="ring.pes", name="Motif")
+
+        def name(text: str, font: str, height: float, x: float, y: float) -> Item:
+            return Item(type="text", name=text, settings={"text": text, "font": font, "height": height}, x=x, y=y)
+
+        for text in (name("Emma", "venezia", 9, -14, -14), name("Rose", "sacramarif", 12, 32, -12)):
+            height = text.settings["height"]
+            self.assertEqual(self.fixed("over-edge", tag, motif, text, fabric="film"), [])
+            self.assertEqual(self.share_on(text, motif, tag, motif, text), 0)
+            # there is room for it in full size
+            self.assertEqual(text.settings["height"], height)
+        # there is no room for this one, and it isn't because of the tag
+        large = name("Emma", "venezia", 9, 28, 0)
+        (self.folder / "large.pes").write_bytes(steps_bytes([("#c8a030", [satin_circle(16, width=4)])]))
+        check = self.check("over-edge", tag, replace(motif, file="large.pes"), large, fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no free place for it beside “Motif”", check["detail"])
+
+    def test_a_name_stays_on_a_large_initial(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        for text, height, is_meant in (("E", 26, True), ("Leo", 9, False)):
+            initial = Item(type="text", name="E", settings={"text": text, "font": "venezia", "height": height}, x=-14)
+            name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 8}, x=-26)
+            self.assertNotIn("over-edge", self.fixed("over-edge", tag, initial, name, fabric="film"))
+            self.assertEqual(self.share_on(name, initial, tag, initial, name) > 0, is_meant, text)
+            self.assertEqual((name.settings["height"], abs(name.y) < 1), (8, is_meant))
+
+    def test_a_file_with_two_tags(self) -> None:
+        steps = [(color, [line * 0.8 + [0, y] for y in (-32, 32) for line in lines]) for color, lines in TAG]
+        (self.folder / "tags.pes").write_bytes(steps_bytes(steps))
+        tags = Item(type="design", file="tags.pes", name="Tags")
+
+        def name(x: float, y: float) -> Item:
+            return Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 12}, x=x, y=y)
+
+        # it moves to the middle of its own tag, not to the gap between them
+        right = name(24, -32)
+        self.assertEqual(self.fixed("over-edge", tags, right, fabric="film"), [])
+        self.assertEqual(right.settings["height"], 12)
+        self.assertTrue(0 < right.x < 20 and -42 < right.y < -22, (right.x, right.y))
+        # the gap is film, even if there is a tag on both sides of it
+        self.assertIn("over-edge", self.ids(tags, name(0, -14), fabric="film"))
+        self.assertIn("loose-letters", self.ids(tags, name(0, 0), fabric="film"))
+
+    def test_what_is_stitched_before_the_back_can_still_be_too_large(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        name = Item(type="text", name="Emma", settings={"text": "Emma", "font": "venezia", "height": 12}, y=14)
+        self.assertEqual(self.fixed("through-back", tag, name, fabric="film"), [])
+        step = name.before_step
+        self.assertIsNotNone(step)
+        for height, x in ((16, 0), (24, 0), (12, 22)):
+            large = replace(name, id="large", x=x, settings={**name.settings, "height": height})
+            check = self.check("over-edge", tag, large, fabric="film")
+            self.assertNotIn("at the end", check["detail"])
+            self.assertEqual(self.fixed("over-edge", tag, large, fabric="film"), [])
+            self.assertEqual(large.before_step, step)
+
+        # the button for the size doesn't lead there
+        small = replace(name, settings={"text": "Emma", "font": "sacramarif", "height": 7}, x=20, y=8)
+        self.assertEqual(self.fixed("small-text", tag, small, fabric="film"), [])
+        self.assertEqual(small.settings["height"], 12)
+        self.assertLess(small.x, 20)
+
+    def test_a_motif_stays_off_the_lines_of_its_tag(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        # a sixth of the tag, inside of its decoration
+        motif = self.design(32, 22, item={"width": 24, "x": -10, "y": -4})
+        self.assertEqual(self.fixed("resized", tag, motif, fabric="film"), [])
+        self.assertAlmostEqual(motif.width, 28.8)
+        # it lies on the decoration, the line and the lace, and its free place is on the tag, not beside it
+        motif = self.design(26, 26, item={"x": -20})
+        check = self.check("covered", tag, motif, fabric="film")
+        self.assertEqual(check["fix"]["label"], "Find a free place")
+        self.assertEqual(self.fixed("covered", tag, motif, fabric="film"), [])
+        self.assertEqual(motif.width, 0)
+        self.assertTrue(-20 < motif.x < 0, motif.x)
+        # this one is on the lines wherever it lies, so there is no button which changes nothing
+        self.assertIsNone(self.check("covered", tag, self.design(42, 38), fabric="film")["fix"])
+        check = self.check("over-edge", tag, self.design(42, 38, item={"x": 24}), fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("It is too large for the fabric", check["detail"])
 
     def test_what_is_beside_or_around_a_tag_is_fine(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes([(color, [line * 0.8 for line in lines]) for color, lines in TAG]))

@@ -181,7 +181,9 @@ class ResultTest(ServiceTest):
     def test_what_things_are_called_in_notes(self) -> None:
         def called(*places: Tuple[str, float, float]) -> List[str]:
             items = [Item(id=f"item{number}", type="design", file="rose.pes", name=name, x=x, y=y) for number, (name, x, y) in enumerate(places)]
-            return [item["called"] for item in self.service.preview(Project(items=items))["items"].values()]
+            previews = self.service.preview(Project(items=items))["items"].values()
+            self.assertEqual([item["called_together"] for item in previews], [f"“{name}”" for name, _x, _y in places])
+            return [item["called"] for item in previews]
 
         self.assertEqual(called(("Tag", 0, 40), ("Scissors", 0, 40), ("Tag", 0, -40)), ["the lower “Tag”", "“Scissors”", "the upper “Tag”"])
         # it is wider than the hoop and gets turned, so left is above

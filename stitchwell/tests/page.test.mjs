@@ -972,6 +972,15 @@ test('a free place for a tag and for what is on it, if there is nothing else in 
   undone();
   Object.assign(editor.item(motif.id), {type: 'text'});
   assert.ok(!textOf(Panel()).includes('Find a free place'));
+  // on film a motif has no fabric there, either.  A tag has its own.
+  Object.assign(editor.item(motif.id), {type: 'design'});
+  editor.project.fabric = 'film';
+  for (const id of ['over-edge', 'covered']) {
+    check(id, motif.id);
+    assert.ok(!textOf(Panel()).includes('Find a free place'), id);
+  }
+  check('covered', tag.id);
+  assert.ok(textOf(Panel()).includes('Find a free place'));
 });
 
 test('what is on a tag stays in the hoop if the tag is deleted', () => {
@@ -1022,7 +1031,7 @@ function typeNote(text, key = 'Enter') {
 function openRow(...names) {
   const items = names.map(([name, y]) => newItem('design', {name, y, file: `${name}.pes`}));
   const editor = open({items}, {blocks: [block('#000000', 'Black', items[0].id, {runs: items.map(({id}) => ({item: id, points: [0, 0, 5, 5]}))})]});
-  for (const {id, name} of items) editor.preview.items[id].called = `“${name}”`;
+  for (const {id, name} of items) Object.assign(editor.preview.items[id], {called: `“${name}”`, called_together: `“${name}”`});
   return editor;
 }
 
@@ -1031,8 +1040,8 @@ function openTwins() {
   const {editor, tag} = openTag();
   const {preview, project} = editor;
   project.items.push({...project.items[0], id: 'twin', y: 60});
-  preview.items.twin = {...preview.items[tag.id], called: 'the lower “Tag”'};
-  preview.items[tag.id].called = 'the upper “Tag”';
+  preview.items.twin = {...preview.items[tag.id], called: 'the lower “Tag”', called_together: '“Tag”'};
+  Object.assign(preview.items[tag.id], {called: 'the upper “Tag”', called_together: '“Tag”'});
   // they take turns, so that the way is short
   preview.blocks = preview.blocks.map((block, index) => {
     const twins = block.runs.filter(({item}) => item === tag.id).map((run) => ({...run, item: 'twin'}));
@@ -1157,7 +1166,7 @@ test('different notes in a row say what they are for, always in the same order',
 test('a note which is corrected stays where it was', () => {
   const {editor, tag, motif} = openTag();
   const {preview, project} = editor;
-  Object.assign(preview.items[tag.id], {called: '“Tag”'});
+  Object.assign(preview.items[tag.id], {called: '“Tag”', called_together: '“Tag”'});
   // the motif has got the thread of the tag
   preview.blocks[1] = {...preview.blocks[1], runs: [...preview.blocks[1].runs, {item: motif.id, points: [0, 0, 9, 0]}]};
   project.items[1].colors = {'#c8a030': '#f0f0f0'};
@@ -1177,8 +1186,8 @@ test('a note which is corrected stays where it was', () => {
 test('a note for the step of a tag is not for the motif which has the same thread', () => {
   const {editor, tag, motif} = openTag();
   const {preview, project} = editor;
-  Object.assign(preview.items[tag.id], {called: '“Tag”'});
-  Object.assign(preview.items[motif.id], {called: '“Scissors”'});
+  Object.assign(preview.items[tag.id], {called: '“Tag”', called_together: '“Tag”'});
+  Object.assign(preview.items[motif.id], {called: '“Scissors”', called_together: '“Scissors”'});
   const apart = preview.blocks;
   // the motif has the thread of the second step, so the machine doesn't stop between them
   const together = [apart[0], {...apart[1], runs: [...apart[1].runs, ...apart[2].runs]}, apart[3]];
@@ -1207,6 +1216,40 @@ test('a note for the step of a tag is not for the motif which has the same threa
   typeNote('shiny');
   assert.deepEqual(notesOf(editor), [{'#222222': 'lay the felt here'}, {'#c8a030': 'shiny'}]);
   assert.deepEqual(notesInRow(1), ['lay the felt here', '“Scissors”: shiny']);
+});
+
+test('a note for a motif names it once, also if there are several of them', () => {
+  const {editor, tag, motif} = openTag();
+  const {preview, project} = editor;
+  const places = ['the upper left', 'the upper right', 'the lower left', 'the lower right'];
+  const motifs = places.map((place, index) => ({...project.items[1], id: index ? `copy ${index}` : motif.id, x: index % 2 * 40, y: Math.floor(index / 2) * 40, notes: {'#c8a030': 'shiny'}}));
+  project.items = [project.items[0], ...motifs];
+  Object.assign(preview.items[tag.id], {called: '“Tag”', called_together: '“Tag”'});
+  motifs.forEach(({id}, index) => { preview.items[id] = {...preview.items[motif.id], called: `${places[index]} “Scissors”`, called_together: '“Scissors”'}; });
+  // they have the thread of the second step of the tag
+  for (const item of motifs) item.colors = {'#c8a030': '#f0f0f0'};
+  preview.blocks = [preview.blocks[0], {...preview.blocks[1], runs: [...preview.blocks[1].runs, ...motifs.map(({id}) => ({...preview.blocks[2].runs[0], item: id}))]}, preview.blocks[3]];
+  editor.scene.load(preview, project);
+  editor.scene.sync(project);
+  const notes = () => notesOf(editor).slice(1).map((note) => note['#c8a030']);
+  assert.deepEqual(notesInRow(1), ['“Scissors”: shiny']);
+  editor.select([]);
+  openNoteOf(1, /shiny|Change the note/);
+  assert.match(formOfNote(), /Only for “Scissors”/);
+  closePopover();
+  // the note of one of them, or of all of them
+  editor.select([motifs[2].id]);
+  openNoteOf(1, /shiny|Change the note/);
+  assert.deepEqual(placesOfNote(), ['All of them', 'Only the selected one*']);
+  typeNote('gold');
+  assert.deepEqual(notes(), ['shiny', 'shiny', 'gold', 'shiny']);
+  assert.deepEqual(notesInRow(1), ['The upper left “Scissors”, the upper right “Scissors” and the lower right “Scissors”: shiny', 'The lower left “Scissors”: gold']);
+  editor.undo();
+  openNoteOf(1, /shiny|Change the note/);
+  all(app.popover.content(), ({props}) => props.role === 'radio')[0].props.onClick();
+  typeNote('gold');
+  assert.deepEqual(notes(), ['gold', 'gold', 'gold', 'gold']);
+  assert.deepEqual(notesOf(editor)[0], {}, 'and not of the tag');
 });
 
 test('three things in a row are listed like in a sentence', () => {

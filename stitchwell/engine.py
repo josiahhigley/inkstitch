@@ -38,7 +38,7 @@ from shapely.geometry.base import BaseGeometry
 from . import lettering
 from .applique import Piece, is_tag, pieces_of
 from .artwork import ArtShape, Artwork
-from .designs import Design, load_design
+from .designs import Design, DesignError, load_design
 from .fabrics import Fabric, get_fabric
 from .layers import OVERLAP_MM, shapes_below, with_fewer_thread_changes
 from .machine import APPLIQUE_TAG
@@ -140,6 +140,8 @@ class Stitched:
     units: List[Unit] = field(default_factory=list)
     # for each item which lies on an applique when it is stitched
     on_applique: Dict[str, OnApplique] = field(default_factory=dict)
+    # The width (mm) of designs which are hidden and have their natural size.  Nobody needs their stitches, but they stay on their tag.
+    hidden_widths: Dict[str, float] = field(default_factory=dict)
 
 
 # Turns the picture of an item into artwork.  It is passed in, because it needs the uploaded files.
@@ -161,6 +163,8 @@ class Engine:
         for item in project.items:
             if not item.hidden:
                 result.items[item.id] = self.stitch_item(item, get_fabric(project.fabric))
+            elif item.type == "design" and not item.width:
+                result.hidden_widths[item.id] = self._natural_width(item)
         result.units = arrange(project, result.items, result.on_applique)
         groups: List[StitchGroup] = []
         for unit in result.units:
@@ -171,6 +175,13 @@ class Engine:
         if groups:
             result.plan = stitch_groups_to_stitch_plan(groups, collapse_len=TRIM_DISTANCE_MM, min_stitch_len=0.1)
         return result
+
+    def _natural_width(self, item: Item) -> float:
+        """In mm, or 0 if the file can't be read"""
+        try:
+            return load_design(self.find_file(item.file)).width
+        except (DesignError, OSError):
+            return 0.0
 
     def stitch_item(self, item: Item, fabric: Fabric) -> StitchedItem:
         # position, name and threads don't change the stitches
@@ -283,6 +294,16 @@ def _place(stitched_item: StitchedItem, item: Item) -> List[Unit]:
 def _moved(area: BaseGeometry, item: Item) -> BaseGeometry:
     """From the center of the hoop to the place of the item"""
     return translate(area, item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)
+
+
+def outline_of(steps: List[Unit], applique: StitchedItem, is_film: bool) -> BaseGeometry:
+    """Everything up to the edge of an applique.  If a file has two tags, what lies between them isn't on a tag."""
+    fabrics = shapely.get_parts(fabric_of(applique, steps[0].item)) if is_tag(applique.pieces, is_film) else ()
+    if len(fabrics) < 2:
+        return shapely.union_all([step.geometry for step in steps]).convex_hull
+    stitches = shapely.get_parts(shapely.union_all([step.covered for step in steps]))
+    closest = shapely.distance(stitches[:, None], fabrics[None]).argmin(axis=1)
+    return shapely.union_all([shapely.union_all([fabric, *stitches[closest == number]]).convex_hull for number, fabric in enumerate(fabrics)])
 
 
 def fabric_of(applique: StitchedItem, item: Item) -> BaseGeometry:
@@ -414,6 +435,7 @@ def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], is_film:
     for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None):
         numbers = [number for number, unit in enumerate(units) if unit.item.id == item_id]
         steps = [units[number] for number in numbers]
+        outline = outline_of(steps, items[item_id], is_film)
         first, last = numbers[0], numbers[-1]
         # all of an item or nothing: it must not be torn apart, and the steps of another applique have to stay in their order
         outside = {unit.item.id for unit in units[:first]
@@ -423,7 +445,7 @@ def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], is_film:
         early: Dict[int, int] = {}
         for other_id in dict.fromkeys(units[number].item.id for number in waiting):
             others = [number for number, unit in enumerate(units) if unit.item.id == other_id]
-            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces, is_film,
+            place = _place_on_applique([units[number] for number in others], steps, outline, items[item_id].pieces, is_film,
                                        over_edge.get(other_id) == item_id)
             if place is None or not set(others) <= set(waiting):
                 continue
@@ -455,7 +477,8 @@ def _over_the_edge(units: List[Unit], items: Mapping[str, StitchedItem], is_film
         return {}
     areas = {item_id: shapely.union_all([unit.geometry for unit in units if unit.item.id == item_id])
              for item_id in dict.fromkeys(unit.item.id for unit in units)}
-    appliques = {unit.item.id: areas[unit.item.id].convex_hull for unit in units if unit.covered is not None}
+    appliques = {item_id: outline_of([unit for unit in units if unit.item.id == item_id], items[item_id], is_film)
+                 for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None)}
     inside = {item_id for item_id, area in areas.items()
               if any(other_id != item_id and applique.contains(area) for other_id, applique in appliques.items())}
     # a small applique on a tag belongs to the tag
@@ -482,15 +505,17 @@ def _is_mostly_on(area: BaseGeometry, tag: BaseGeometry) -> bool:
     return tag.intersection(area).area >= MOSTLY_ON_IT * area.area and not area.convex_hull.contains(tag)
 
 
-def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece], is_film: bool, over_edge: bool = False) -> Optional[OnApplique]:
+def _place_on_applique(units: List[Unit], steps: List[Unit], outline: BaseGeometry, pieces: List[Piece], is_film: bool, over_edge: bool = False
+                       ) -> Optional[OnApplique]:
     """When an item has to be stitched which lies on an applique.  None: it doesn't.
 
+    outline: everything up to the edge of the applique
     is_film: the design is made in the hoop, so it could have a back even if it looks like an applique on a shirt
     over_edge: see _over_the_edge
     """
     applique = steps[0].item
     everything = shapely.union_all([unit.geometry for unit in units])
-    if not over_edge and not shapely.union_all([step.geometry for step in steps]).convex_hull.contains(everything):
+    if not over_edge and not outline.contains(everything):
         return None
     below = [piece for piece in (replace(piece, area=_moved(piece.area, applique)) for piece in pieces) if piece.area.intersects(everything)]
     backs = [piece.maybe_before if piece.finish_before is None else piece.finish_before for piece in below if is_film or not piece.has_satin_edge]

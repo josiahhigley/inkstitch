@@ -18,7 +18,6 @@ import numpy as np
 import shapely
 from lib.svg import PIXELS_PER_MM
 from lib.threads.similar import CLOSE_COLORS, color_distance
-from shapely.affinity import affine_transform, translate
 from shapely.geometry.base import BaseGeometry
 
 from . import machine
@@ -26,12 +25,13 @@ from .applique import is_tag
 from .digitize.color import to_lab
 from .digitize.grade import PALE_LINES
 from .digitize.words import is_rough
-from .engine import Stitched, arrange, count_thread_changes, fabric_of
+from .engine import Stitched, arrange, count_thread_changes, outline_of
 from .fabrics import FABRICS, FOR_SMALL_LETTERS, Fabric, get_fabric
 from .layers import OVERLAP_MM
 from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import HOOPS, Hoop, Item, Project, TextSettings, text_settings
+from .tag_room import GAP_MM, Spot, TagRoom
 from .thread_words import OTHER_THREAD, thread_words
 from .units import duration, listed
 
@@ -135,17 +135,14 @@ ONLY_LINES, LINES_COVERED, MUCH_SMALLER_THAN_LINES = 0.6, 0.3, 0.1
 BURIED = 0.8
 # What is narrower than this disappears between the loops of a towel (mm), unless so much of a design is wider
 THIN_MM, WIDE_SHARE = 1.2, 0.3
-# Gaps between stitches which are smaller than this belong to a thing (mm)
-GAP_MM = 8
 # Copies which get larger together still need this gap between them (mm)
 COPIES_APART_MM = 2.0
 # What gets a new place has this gap to everything else (mm), like on the page
 APART_MM = 4.0
 # Two things only cover each other if both have stitches near this share of what they have in common.  A wreath around a picture has not.
 TOUCHING = 0.4
-# What gets smaller for a tag keeps this distance from the edge of its fabric (mm).  Letters get their stitches anew, so they are a little different.
-# It is tried out in steps of this size, and pictures only get so small.
-INSIDE_MM, SIZE_STEP, SMALLEST_PICTURE = 0.5, 0.02, 0.5
+# A picture may get so much smaller to have room on a tag
+SMALLEST_PICTURE = 0.5
 # Lace has holes up to this size (mm).  It holds a letter which has this much of itself on the lace.
 LACE_GAP_MM, HELD = 4.0, 0.5
 # so many pairs of threads which look the same are tried out
@@ -160,29 +157,30 @@ ABOUT_THE_PICTURE = ("too-many-stitches", "too-many-colors", "density", "long-st
 NO_COLORS = "This file has no colors, only the places where the thread changes. The colors you see are made up: choose your own."
 
 
-# whether everything has room in the hoop if this item gets larger by this factor, and its copies as large as it is then
-HasRoom = Callable[[Item, float], bool]
+# What has to move if this item gets larger by this factor, and its copies as large as it is then.  None: they have no room for that.
+Growth = Callable[[Item, float], Optional[List[Dict[str, Any]]]]
 
 
 def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock]) -> List[Check]:
     checks: List[Check] = []
     fabric = get_fabric(stitched.project.fabric)
-    has_room = partial(_has_room, stitched, _item_bounds(blocks))
+    room = TagRoom(stitched)
+    growth = partial(_moves_for_growth, room, _item_bounds(blocks), {})
     for item in stitched.project.items:
         if item.id in stitched.items:
-            checks += _item_checks(stitched, item, fabric, has_room)
+            checks += _item_checks(stitched, item, fabric, growth)
     if blocks:
         checks += _hoop_checks(stitched, stats, blocks)
-        checks += _covered_checks(stitched, blocks) or _touching_checks(stitched)
-        checks += _edge_checks(stitched)
-        checks += _back_checks(stitched)
+        checks += _covered_checks(stitched, blocks, room) or _touching_checks(stitched)
+        checks += _edge_checks(room)
+        checks += _back_checks(room)
         if fabric.id != "film":
             checks += _fabric_color_checks(stitched, blocks)
         checks += _limit_checks(stitched, stats)
         checks += _density_checks(stitched, [run.points / UNITS_PER_MM for block in blocks for run in block.runs])
         checks += _stitch_checks(blocks)
         checks += _thin_line_checks(stitched, blocks, fabric)
-        checks += _film_checks(stitched, fabric) or _stabilizer_checks(stats, fabric)
+        checks += _film_checks(room, fabric) or _stabilizer_checks(stats, fabric)
         checks += _color_checks(stitched, blocks)
         checks += _name_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
@@ -231,7 +229,7 @@ def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Option
 
 # ------------------------------------------------------------------------------------------------------------ items
 
-def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRoom) -> List[Check]:
+def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, growth: Growth) -> List[Check]:
     result = stitched.items[item.id]
     name = name_of(item)
     checks = [Check("item-error", "error", f"“{name}” has a problem", message, item.id) for message in result.errors]
@@ -242,9 +240,9 @@ def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRo
     if result.grade == "poor":
         checks.append(Check("picture-poor", "warning", f"“{name}” will be hard to stitch well", result.advice, item.id))
     if item.type == "design" and item.width and result.natural_size[0]:
-        checks += _resize_checks(item, name, item.width / result.natural_size[0], has_room)
+        checks += _resize_checks(item, name, item.width / result.natural_size[0], growth)
     if item.type == "text" and result.units:
-        checks += _small_text_checks(item, name, fabric, has_room)
+        checks += _small_text_checks(item, name, fabric, growth)
     return checks
 
 
@@ -252,16 +250,16 @@ def name_of(item: Item) -> str:
     return item.name or text_settings(item).text or {"text": "The text", "design": "The design"}.get(item.type, "The picture")
 
 
-def _small_text_checks(item: Item, name: str, fabric: Fabric, has_room: HasRoom) -> List[Check]:
+def _small_text_checks(item: Item, name: str, fabric: Fabric, growth: Growth) -> List[Check]:
     settings = text_settings(item)
     smallest = smallest_height(settings, fabric)
     if settings.height >= smallest - SIZE_TOLERANCE_MM:
         return []
     detail = f"This font is easy to read from {smallest:g} mm on this fabric ({fabric.name}). "
-    fix = None
-    if has_room(item, smallest / settings.height):
+    fix, moves = None, growth(item, smallest / settings.height)
+    if moves is not None:
         detail += "Fonts with thick letters can be smaller."
-        fix = Fix(f"Make it {smallest:g} mm", [_change(item, "settings.height", smallest)])
+        fix = Fix(f"Make it {smallest:g} mm", [_change(item, "settings.height", smallest), *moves])
     else:
         detail += f"There is no room for that. {_less_room(settings)}"
     return [Check("small-text", "warning", f"“{name}” is very small for this fabric", detail, item.id, fix)]
@@ -272,22 +270,33 @@ def _less_room(settings: TextSettings) -> str:
     return f"{'Write it in two lines or use' if one_line else 'Use'} a font with thick letters: they can be smaller."
 
 
-def _resize_checks(item: Item, name: str, scale: float, has_room: HasRoom) -> List[Check]:
-    if abs(scale - 1) <= RESIZE_OK + 1e-3:
+def _resize_checks(item: Item, name: str, scale: float, growth: Growth) -> List[Check]:
+    if _is_good_scale(scale):
         return []
     percent = f"{abs(scale - 1) * 100:.0f}% {'larger' if scale > 1 else 'smaller'}"
     detail = "The number of stitches stays the same, so " + (
         "gaps can show between them." if scale > 1 else "they get crowded: the fabric turns stiff and needles can break.")
     limit = 1 + RESIZE_OK if scale > 1 else 1 - RESIZE_OK
     level = "warning" if abs(scale - 1) > RESIZE_LIMIT + 1e-3 else "tip"
-    fix = None
-    if scale > 1 or has_room(item, limit / scale):
-        fix = Fix(f"Use {limit * 100:.0f}%", [_change(item, "width", round(item.width / scale * limit, 1))])
+    # what gets smaller has room
+    fix, moves = None, [] if scale > 1 else growth(item, limit / scale)
+    if moves is not None:
+        fix = Fix(f"Use {limit * 100:.0f}%", [_change(item, "width", _good_width(item.width / scale, limit)), *moves])
     else:
         detail += " There is no room for a better size: look for a smaller version of it."
     if level == "warning":
         detail += " Many shops sell the same design in several sizes."
     return [Check("resized", level, f"“{name}” is {percent} than the original", detail, item.id, fix)]
+
+
+def _is_good_scale(scale: float) -> bool:
+    return abs(scale - 1) <= RESIZE_OK + 1e-3
+
+
+def _good_width(natural: float, limit: float) -> float:
+    """The width of a small design could be rounded to a size with the same hint again."""
+    width = round(natural * limit, 1)
+    return width if _is_good_scale(width / natural) else round(width + (0.1 if limit < 1 else -0.1), 1)
 
 
 # ------------------------------------------------------------------------------------------------------- whole design
@@ -328,38 +337,46 @@ def _item_bounds(blocks: Sequence[MachineBlock]) -> Dict[str, np.ndarray]:
             / UNITS_PER_MM for owner, pieces in points.items()}
 
 
-def _has_room(stitched: Stitched, bounds: Dict[str, np.ndarray], item: Item, factor: float) -> bool:
+def _moves_for_growth(room: TagRoom, bounds: Dict[str, np.ndarray], known: Dict[Any, Optional[Dict[str, Spot]]], item: Item, factor: float
+                      ) -> Optional[List[Dict[str, Any]]]:
     if item.id not in bounds:
-        return True
-    project, size = stitched.project, factor * _size_of(stitched, item)[1]
-    about = _about(item, project)
-    copies = [other for other in project.items if other.id in bounds and _about(other, project) == about]
+        return []
+    size = round(factor * _size_of(room.stitched, item)[1], 2)
+    key = _about(item, room.stitched.project), size
+    if key not in known:
+        known[key] = _larger_copies(room, bounds, key[0], size)
+    spots = known[key]
+    if spots is None:
+        return None
+    spot = spots.get(item.id)
+    return _moved_with(room, item, spot.place - (item.x, item.y)) if spot else []
+
+
+def _larger_copies(room: TagRoom, bounds: Dict[str, np.ndarray], about: Tuple[str, str, str, float], size: float) -> Optional[Dict[str, Spot]]:
+    """Where the copies of something are on their tags if they get this size.  None: they have no room for that."""
+    stitched, project = room.stitched, room.stitched.project
+    copies = [item for item in project.items if item.id in bounds and _about(item, project) == about]
+    factors = {copy.id: max(1, size / _size_of(stitched, copy)[1]) for copy in copies}
+    spots: Dict[str, Spot] = {}
+    for copy in copies:
+        if factors[copy.id] > 1 and room.tag_below(copy):
+            spot = room.larger(copy, factors[copy.id], [other.shape for other in spots.values()])
+            if spot is None:
+                return None
+            spots[copy.id] = spot
     resized = dict(bounds)
     for copy in copies:
         center = np.array([copy.x, copy.y])
-        resized[copy.id] = center + (bounds[copy.id] - center) * max(1, size / _size_of(stitched, copy)[1])
+        place = spots[copy.id].place if copy.id in spots else center
+        resized[copy.id] = place + (bounds[copy.id] - center) * factors[copy.id]
     before, after = (_gaps(np.array([boxes[copy.id] for copy in copies])) for boxes in (bounds, resized))
-    if np.any((before > 0) & (after < COPIES_APART_MM)):
-        return False
+    # on a tag they only get to where nothing else is
+    is_free = np.array([[one.id in spots and other.id in spots for other in copies] for one in copies])
+    if np.any((before > 0) & (after < COPIES_APART_MM) & ~is_free):
+        return None
     width, height = np.max([box[1] for box in resized.values()], axis=0) - np.min([box[0] for box in resized.values()], axis=0)
     fits = _fits(width, height, project.hoop) or _fits(height, width, project.hoop)
-    fits = fits and all(_has_room_on_tag(stitched, copy, size / _size_of(stitched, copy)[1]) for copy in copies)
-    return fits and _height_on_cap(project, width, height) <= CAP_HEIGHT_MM + SIZE_TOLERANCE_MM
-
-
-def _has_room_on_tag(stitched: Stitched, item: Item, factor: float) -> bool:
-    """Whether something can get larger by this factor and still doesn't reach over the edge of the tag it lies on"""
-    place = stitched.on_applique.get(item.id)
-    if place is None or place.chosen or not is_tag(stitched.items[place.applique].pieces, stitched.project.fabric == "film"):
-        return True
-    tag = next(other for other in stitched.project.items if other.id == place.applique)
-    center = np.array([item.x, item.y]) * PIXELS_PER_MM
-    larger = affine_transform(_area_of(stitched, item).convex_hull, [factor, 0, 0, factor, *(center - factor * center)])
-    if _area_of(stitched, tag).convex_hull.contains(larger):
-        return True
-    # if there is only room in the middle, the button of the check "over-edge" moves it there
-    fabric = _fabric_inside(stitched, tag)
-    return bool(fabric.contains(translate(larger, *(_middle_of(fabric) - _middle_of(larger)))))
+    return spots if fits and _height_on_cap(project, width, height) <= CAP_HEIGHT_MM + SIZE_TOLERANCE_MM else None
 
 
 def _about(item: Item, project: Project) -> Tuple[str, str, str, float]:
@@ -413,12 +430,18 @@ def _too_large(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
     subject = "It is" if len(stitched.items) == 1 else "Everything together is"
     detail = f"{subject} {round(width, 1):g} × {round(height, 1):g} mm, the hoop has {hoop.width:.0f} × {hoop.height:.0f} mm."
     fix, has_room = _scale_fix(stitched, stats, 0.97 * (sideways if turn else upright), "Make it fit", turn), True
-    if fix is None:
+    if fix is None or _has_hidden_things(stitched, blocks):
         fix, has_room = _into_the_hoop(stitched, blocks)
     if not has_room:
         larger = ", or choose a larger hoop" if any(other.width * other.height > hoop.width * hoop.height for other in HOOPS) else ""
         detail += f" There is no room for all of it side by side: take something out{larger}."
     return Check("too-large", "error", "Too big for the hoop", detail, fix=fix)
+
+
+def _has_hidden_things(stitched: Stitched, blocks: Sequence[MachineBlock]) -> bool:
+    """Whether something on a tag isn't shown.  It has to get smaller together with the tag."""
+    room = np.array([stitched.project.hoop.width, stitched.project.hoop.height])
+    return any(item.hidden for items in _groups(stitched, _item_bounds(blocks), room) for item in items)
 
 
 def _into_the_hoop(stitched: Stitched, blocks: Sequence[MachineBlock]) -> Tuple[Optional[Fix], bool]:
@@ -431,7 +454,8 @@ def _into_the_hoop(stitched: Stitched, blocks: Sequence[MachineBlock]) -> Tuple[
     turns = [_made_to_fit(box[1] - box[0], room) for box in before]
     centers = [np.array([items[0].x, items[0].y]) for items in groups]
     boxes = np.array([center + _turned_and_scaled(box - center, *turn) for box, center, turn in zip(before, centers, turns)])
-    moves = _into_free_places(before, boxes, room)
+    is_tag_group = np.array([bool(items[0].id in stitched.items and stitched.items[items[0].id].pieces) for items in groups])
+    moves = _into_free_places(before, boxes, room, is_tag_group)
     has_room = moves is not None
     if moves is None:
         moves = _moves_inside(boxes, room)
@@ -440,10 +464,10 @@ def _into_the_hoop(stitched: Stitched, blocks: Sequence[MachineBlock]) -> Tuple[
         if factor == 1 and not has_room:
             continue
         for item in items:
+            key, value = _size_of(stitched, item)
             if factor < 1:
-                key, value = _size_of(stitched, item)
                 changes += [_change(item, "rotation", (item.rotation + 90) % 360)] if is_turned else []
-                changes.append(_change(item, key, round(float(value * factor), 1)))
+                changes += [_change(item, key, round(float(value * factor), 1))] if value else []
             [place] = _turned_and_scaled(np.array([[item.x, item.y]]) - center, is_turned, factor)
             changes += _moved_to(item, center + place + move)
     too_big = [items[0] for items, (_is_turned, factor) in zip(groups, turns) if factor < 1]
@@ -496,51 +520,58 @@ def _moves_inside(boxes: np.ndarray, room: np.ndarray) -> np.ndarray:
     return np.asarray(np.maximum(-room / 2 - boxes[:, 0], 0) - np.maximum(boxes[:, 1] - room / 2, 0))
 
 
-def _into_free_places(before: np.ndarray, boxes: np.ndarray, room: np.ndarray) -> Optional[np.ndarray]:
+def _into_free_places(before: np.ndarray, boxes: np.ndarray, room: np.ndarray, is_tag_group: np.ndarray) -> Optional[np.ndarray]:
     """How far each box has to move until all of them are in the hoop and none is on top of another one.  None: they have no room.
 
-    before: where they are.  What lies on something else already may stay there."""
+    before: where they are.  What lies on something else already may stay there.  Two tags need a gap for their fabric: if they have none, they get
+    one or stay together as they are."""
     moves = _moves_inside(boxes, room)
     gaps = _gaps(before)
-    needed = np.where(gaps < 0, -np.inf, np.minimum(gaps, APART_MM)) - SIZE_TOLERANCE_MM
-    if (_gaps(boxes + moves[:, None]) >= needed).all():
+    needed = np.where(gaps >= 0, np.minimum(gaps, APART_MM), np.where(is_tag_group[:, None] & is_tag_group, APART_MM, -np.inf)) - SIZE_TOLERANCE_MM
+    may_stay_together = _gaps(boxes) >= gaps - SIZE_TOLERANCE_MM
+    if (_gaps(boxes + moves[:, None]) >= needed).all(where=~(may_stay_together & _are_close(moves[:, None], moves))):
         return moves
     sizes = boxes[:, 1] - boxes[:, 0]
     by_size = sorted(range(len(boxes)), key=lambda number: -sizes[number].prod())
+    side_by_side = partial(_side_by_side, boxes=boxes, needed=needed, may_stay_together=may_stay_together, room=room)
     # what is in the hoop stays there if that is possible
-    places = _side_by_side(sorted(by_size, key=lambda number: moves[number].any()), boxes[:, 0] + moves, sizes, needed, room)
-    if places is not None:
-        return np.asarray(places - boxes[:, 0])
+    found = side_by_side(sorted(by_size, key=lambda number: moves[number].any()), moves)
+    if found is not None:
+        return found
     for corner in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
         # from the edges sometimes one more fits, because nothing is left over beside them
-        places = _side_by_side(by_size, corner * (room / 2) - sizes * (np.array(corner) > 0), sizes, needed, room)
-        if places is not None:
-            middle = (places.min(axis=0) + (places + sizes).max(axis=0)) / 2
-            return np.asarray(places - middle - boxes[:, 0])
+        found = side_by_side(by_size, corner * (room / 2) - np.where(np.array(corner) > 0, boxes[:, 1], boxes[:, 0]))
+        if found is not None:
+            return np.asarray(found - _around(boxes + found[:, None]).mean(axis=0))
     return None
 
 
-def _side_by_side(order: Sequence[int], wanted: np.ndarray, sizes: np.ndarray, needed: np.ndarray, room: np.ndarray) -> Optional[np.ndarray]:
-    """The upper left corner of each box, one after another as close as possible to the one which is wanted"""
-    places = np.array(wanted)
+def _are_close(moves: np.ndarray, others: np.ndarray) -> np.ndarray:
+    return np.asarray((abs(moves - others) <= SIZE_TOLERANCE_MM).all(axis=-1))
+
+
+def _side_by_side(order: Sequence[int], wanted: np.ndarray, boxes: np.ndarray, needed: np.ndarray, may_stay_together: np.ndarray, room: np.ndarray
+                  ) -> Optional[np.ndarray]:
+    """How far each box has to move, one after another as close as possible to the move which is wanted"""
+    moves = np.array(wanted)
     done: List[int] = []
     for number in order:
-        starts, ends = places[done], places[done] + sizes[done]
-        # at the edges, in line with another one, or beside it
-        lines = np.concatenate([[wanted[number], -room / 2, room / 2 - sizes[number]], starts, ends - sizes[number], ends + APART_MM,
-                                starts - APART_MM - sizes[number]])
-        spots = np.stack(np.meshgrid(*(np.unique(np.round(lines[:, axis], 3)) for axis in (0, 1))), axis=-1).reshape(-1, 2)
-        gaps = np.maximum(starts - (spots + sizes[number])[:, None], spots[:, None] - ends).max(axis=2)
-        is_free = (gaps >= needed[number, done]).all(axis=1)
-        is_free &= ((spots >= -room / 2 - SIZE_TOLERANCE_MM) & (spots + sizes[number] <= room / 2 + SIZE_TOLERANCE_MM)).all(axis=1)
+        (start, end), starts, ends = boxes[number], *np.moveaxis(boxes[done] + moves[done, None], 1, 0)
+        # at the edges, in line with another one, beside it, or together with it
+        lines = np.concatenate([[wanted[number], -room / 2 - start, room / 2 - end], starts - start, ends - end, ends + APART_MM - start,
+                                starts - APART_MM - end, moves[done]])
+        tried = np.stack(np.meshgrid(*(np.unique(np.round(lines[:, axis], 3)) for axis in (0, 1))), axis=-1).reshape(-1, 2)
+        gaps = np.maximum(starts - (tried + end)[:, None], (tried + start)[:, None] - ends).max(axis=2)
+        is_free = ((gaps >= needed[number, done]) | may_stay_together[number, done] & _are_close(tried[:, None], moves[done])).all(axis=1)
+        is_free &= ((tried + start >= -room / 2 - SIZE_TOLERANCE_MM) & (tried + end <= room / 2 + SIZE_TOLERANCE_MM)).all(axis=1)
         if not is_free.any():
             return None
-        places[number] = min(spots[is_free], key=lambda spot: float(np.hypot(*(spot - wanted[number]))))
+        moves[number] = min(tried[is_free], key=lambda move: float(np.hypot(*(move - wanted[number]))))
         done.append(number)
-    return places
+    return moves
 
 
-def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Check]:
+def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock], room: TagRoom) -> List[Check]:
     """Pictures and designs which lie on top of each other, maybe because they were all put into the middle of the hoop."""
     items = [item for item in stitched.project.items if item.id in stitched.items]
     if len(items) < 2:
@@ -551,14 +582,14 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
     shapes = {owner: _without_holes(cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM))) for owner, canvas in drawn.items()}
     near = {owner: cv2.dilate(canvas, _disk(GAP_MM)) > 0 for owner, canvas in drawn.items()}
     tags = {item_id: place.applique for item_id, place in stitched.on_applique.items()}
-    over_edge = _over_edge(stitched)
+    over_edge = _over_edge(room)
     found = []
     for lower, upper in combinations([item for item in items if item.id in shapes], 2):
         if tags.get(lower.id) == upper.id and tags.get(upper.id) != lower.id:
             # it is stitched on this tag, even if it is below in the list
             lower, upper = upper, lower
-        if over_edge.get(upper.id) == lower.id:
-            # that has a check of its own
+        if over_edge.get(upper.id) == lower.id or tags.get(upper.id) == lower.id and not room.touches_lines(upper, lower):
+            # that has a check of its own, or it only lies close to the lines of the tag
             continue
         below, above = int(shapes[lower.id].sum()), int(shapes[upper.id].sum())
         common = shapes[lower.id] & shapes[upper.id]
@@ -576,9 +607,13 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
     lower, upper = found[0]
     others = [item for item in items if any(item in pair for pair in found[1:]) and item not in found[0]]
     more = f" The same happens to {listed([f'“{name_of(item)}”' for item in others])}." if others else ""
+    # the page only looks for a place beside everything else, and there a motif of a tag has no fabric
+    is_on_tag = room.tag_below(upper) and not stitched.items[upper.id].pieces
+    spot = room.spot(upper, _smallest_factor_together(room, upper), beside=lower) if is_on_tag else None
+    fix = _to_the_spot(room, upper, spot, "Find a free place") if spot else None
     return [Check("covered", "warning", f"“{name_of(upper)}” lies on top of “{name_of(lower)}”",
                   "The machine stitches both, one over the other: it gets thick and stiff, and what is below is hidden or hard to recognize. "
-                  f"Move one of them, or put it into a project of its own.{more}", upper.id)]
+                  f"Move one of them, or put it into a project of its own.{more}", upper.id, fix)]
 
 
 def _drawn(blocks: Sequence[MachineBlock], wanted: Set[str], pixels_per_mm: float) -> Dict[str, np.ndarray]:
@@ -682,10 +717,10 @@ def _scale_fix(stitched: Stitched, stats: Stats, factor: float, label: str, turn
 
 
 def _size_of(stitched: Stitched, item: Item) -> Tuple[str, float]:
-    """The setting for the size of an item and its value"""
+    """The setting for the size of an item and its value.  0 if nobody knows how large something is which is hidden."""
     if item.type == "text":
         return "settings.height", text_settings(item).height
-    return "width", item.width or stitched.items[item.id].size[0]
+    return "width", item.width or (stitched.items[item.id].size[0] if item.id in stitched.items else stitched.hidden_widths.get(item.id, 0.0))
 
 
 def _layers(fabric: Fabric, stitches: int) -> int:
@@ -710,63 +745,72 @@ def topping(fabric: Fabric, stitched: Stitched) -> str:
     return kind if small_letters or not fabric.topping.endswith(FOR_SMALL_LETTERS) else ""
 
 
-def _edge_checks(stitched: Stitched) -> List[Check]:
+def _edge_checks(room: TagRoom) -> List[Check]:
     """For example a monogram which is a little too large for its tag"""
-    items = {item.id: item for item in stitched.project.items}
+    items = {item.id: item for item in room.stitched.project.items}
     checks = []
-    for item_id, tag_id in _over_edge(stitched).items():
+    # copies have one button for all of them
+    taken: Dict[Tuple[str, str], List[BaseGeometry]] = {}
+    for item_id, tag_id in _over_edge(room).items():
         item, tag = items[item_id], items[tag_id]
-        fix = _onto_the_fabric(stitched, item, tag)
-        detail = "So it is stitched at the end: over the edge, and through the back if there is one. "
-        if fix:
-            detail += "All of it has to lie on the fabric."
-        elif item.type == "text":
-            detail += f"To fit on the fabric the letters would get too small to read. {_less_room(text_settings(item))}"
+        others = taken.setdefault((name_of(item), name_of(tag)), [])
+        spot = room.spot(item, _smallest_factor_together(room, item), taken=others)
+        if room.stitched.on_applique[item_id].before_step is None:
+            detail = "So it is stitched at the end: over the edge, and through the back if there is one. "
         else:
-            smaller = "look for a smaller version of it" if item.type == "design" else "make it smaller"
-            detail += f"It is too large for the fabric: move it away from there, or {smaller}."
-        checks.append(Check("over-edge", "warning", f"“{name_of(item)}” reaches over the edge of “{name_of(tag)}”", detail, item_id, fix))
+            detail = "Nothing holds the part beside the fabric, and the edge is stitched over it. "
+        if spot:
+            others.append(spot.shape)
+            detail += "All of it has to lie on the fabric."
+        else:
+            detail += _why_it_has_no_place(room, item)
+        checks.append(Check("over-edge", "warning", f"“{name_of(item)}” reaches over the edge of “{name_of(tag)}”", detail, item_id,
+                            spot and _to_the_spot(room, item, spot, "Make it fit")))
     return checks
 
 
-def _over_edge(stitched: Stitched) -> Dict[str, str]:
-    """What reaches over the edge of a tag, and this tag.  If somebody has chosen when it is stitched, it is meant like that."""
-    return {item_id: place.applique for item_id, place in stitched.on_applique.items() if place.over_edge and not place.chosen}
+def _why_it_has_no_place(room: TagRoom, item: Item) -> str:
+    beside = [f"“{name}”" for name in dict.fromkeys(name_of(other) for other in room.neighbors(item))]
+    if beside and room.fits_alone(item, _smallest_factor_together(room, item)):
+        thick = f" {_less_room(text_settings(item))}" if item.type == "text" else ""
+        return f"There is no free place for it beside {listed(beside)}: move one of them, or take it out.{thick}"
+    if item.type == "text":
+        return f"To fit on the fabric the letters would get too small to read. {_less_room(text_settings(item))}"
+    smaller = "look for a smaller version of it" if item.type == "design" else "make it smaller"
+    # beside the tag there is only film
+    away = "" if room.stitched.project.fabric == "film" else "move it away from there, or "
+    return f"It is too large for the fabric: {away}{smaller}."
 
 
-def _onto_the_fabric(stitched: Stitched, item: Item, tag: Item) -> Optional[Fix]:
-    """As large as possible, and then as close as possible to where it is.  None: it would get too small."""
-    shape, fabric = _area_of(stitched, item).convex_hull, _fabric_inside(stitched, tag)
-    neighbors = shapely.union_all([_area_of(stitched, other).convex_hull for other in stitched.project.items if other is not item
-                                   and other.id in stitched.on_applique and stitched.on_applique[other.id].applique == tag.id])
-    lowest = _smallest_factor(stitched, item)
-    factors = [1.0, *np.arange(1 - SIZE_STEP, lowest, -SIZE_STEP), lowest]
-    start, middle = _middle_of(shape), _middle_of(fabric)
-    best: Optional[Tuple[bool, float, np.ndarray]] = None
-    for center in np.linspace(start, middle, 11):
-        for factor in factors:
-            moved = affine_transform(shape, [factor, 0, 0, factor, *(center - factor * start)])
-            if fabric.contains(moved):
-                # a name which gets smaller beside a motif is better than one on top of it
-                is_free = shape.intersects(neighbors) or not moved.intersects(neighbors)
-                if best is None or (is_free, factor) > best[:2]:
-                    best = is_free, factor, center + factor * (np.array([item.x, item.y]) * PIXELS_PER_MM - start)
-                break
-    if best is None:
-        return None
-    _is_free, factor, place = best
-    key, value = _size_of(stitched, item)
-    changes = [_change(item, key, round(float(value * factor), 1))] if factor < 1 else []
-    return Fix("Make it fit", changes + _moved_to(item, place / PIXELS_PER_MM))
+def _over_edge(room: TagRoom) -> Dict[str, str]:
+    """What reaches over the edge of a tag, and this tag.  If somebody has chosen to stitch it after everything else, it is meant like that."""
+    items = {item.id: item for item in room.stitched.project.items}
+    return {item_id: tag.id for item_id, place in room.stitched.on_applique.items() if place.over_edge and (tag := room.tag_below(items[item_id]))}
 
 
-def _fabric_inside(stitched: Stitched, tag: Item) -> BaseGeometry:
-    """Where something can lie on a tag, not too close to the edge"""
-    return fabric_of(stitched.items[tag.id], tag).buffer(-INSIDE_MM * PIXELS_PER_MM)
+def _to_the_spot(room: TagRoom, item: Item, spot: Spot, label: str) -> Fix:
+    """What lies on something goes along and keeps its place on it."""
+    if spot.factor == 1:
+        return Fix(label, _moved_with(room, item, spot.place - (item.x, item.y)))
+    changes = []
+    for other in room.group(item):
+        key, value = _size_of(room.stitched, other)
+        place = spot.place + spot.factor * (np.array([other.x, other.y]) - (item.x, item.y))
+        changes += [_change(other, key, round(float(value * spot.factor), 1)), *_moved_to(other, place)]
+    return Fix(label, changes)
+
+
+def _moved_with(room: TagRoom, item: Item, move: np.ndarray) -> List[Dict[str, Any]]:
+    """Something and what lies on it at another place"""
+    return [change for other in room.group(item) for change in _moved_to(other, np.array([other.x, other.y]) + move)]
 
 
 def _moved_to(item: Item, place: np.ndarray) -> List[Dict[str, Any]]:
     return [_change(item, key, round(float(new), 2)) for key, old, new in zip("xy", (item.x, item.y), place) if abs(new - old) > SIZE_TOLERANCE_MM]
+
+
+def _smallest_factor_together(room: TagRoom, item: Item) -> float:
+    return max(_smallest_factor(room.stitched, other) for other in room.group(item))
 
 
 def _smallest_factor(stitched: Stitched, item: Item) -> float:
@@ -784,17 +828,12 @@ def _area_of(stitched: Stitched, item: Item) -> BaseGeometry:
     return shapely.union_all([unit.geometry for unit in stitched.units if unit.item.id == item.id])
 
 
-def _middle_of(area: BaseGeometry) -> np.ndarray:
-    left, top, right, bottom = area.bounds
-    return np.array([(left + right) / 2, (top + bottom) / 2])
-
-
-def _back_checks(stitched: Stitched) -> List[Check]:
+def _back_checks(room: TagRoom) -> List[Check]:
     """What is stitched after the back is attached goes through it.  It isn't certain that there is one, so this is only a tip."""
-    items = {item.id: item for item in stitched.project.items}
-    over_edge = _over_edge(stitched)
+    items = {item.id: item for item in room.stitched.project.items}
+    over_edge = _over_edge(room)
     checks = []
-    for item_id, place in stitched.on_applique.items():
+    for item_id, place in room.stitched.on_applique.items():
         if item_id in over_edge:
             continue
         # Somebody can choose to stitch it at the end.  A step before that could have been chosen for another design.
@@ -837,16 +876,16 @@ def _touching_checks(stitched: Stitched) -> List[Check]:
     return []
 
 
-def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
+def _film_checks(room: TagRoom, fabric: Fabric) -> List[Check]:
     """Tags and other things which are made in the hoop: there is only film in it, and the fabric is laid on top.  Their edge is stitched
     again after the decoration, an applique on a shirt doesn't do this."""
     film = get_fabric("film")
     if fabric is film:
-        return _loose_letter_checks(stitched)
-    if not _made_in_the_hoop(stitched):
+        return _loose_letter_checks(room)
+    if not _made_in_the_hoop(room.stitched):
         return []
     changes = {"fabric": film.id}
-    if stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
+    if room.stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
         changes["fabric_color"] = film.color
     return [Check("film", "tip", "Is there only film in the hoop?",
                   "This looks like a tag or something else which is made in the hoop. Then you hoop only the film and lay the fabric on top of it.",
@@ -860,11 +899,13 @@ def _made_in_the_hoop(stitched: Stitched) -> Set[str]:
     return with_back | {item_id for item_id, item in stitched.items.items() if any(piece.finish_before is not None for piece in item.pieces)}
 
 
-def _loose_letter_checks(stitched: Stitched) -> List[Check]:
+def _loose_letter_checks(room: TagRoom) -> List[Check]:
     """Lace is made for film.  Letters need something which holds them."""
-    on_tag = {item_id for item_id, place in stitched.on_applique.items() if not place.over_edge} | set(_over_edge(stitched))
-    loose = [item for item in stitched.project.items if item.type == "text" and stitched.items.get(item.id) and stitched.items[item.id].units
-             and item.id not in on_tag and not _is_held(stitched, item)]
+    stitched = room.stitched
+    texts = [item for item in stitched.project.items if item.type == "text" and stitched.items.get(item.id) and stitched.items[item.id].units]
+    on_tag = {item.id for item in texts if (place := stitched.on_applique.get(item.id)) and not place.over_edge and room.is_on_fabric(item)}
+    on_tag |= set(_over_edge(room))
+    loose = [item for item in texts if item.id not in on_tag and not _is_held(stitched, item)]
     return [Check("loose-letters", "warning", f"“{name_of(item)}” falls apart without fabric",
                   "The film is washed out, and then nothing holds the letters. Put them on a tag, or choose the fabric you stitch on.", item.id)
             for item in loose[:1]]
@@ -873,7 +914,9 @@ def _loose_letter_checks(stitched: Stitched) -> List[Check]:
 def _is_held(stitched: Stitched, text: Item) -> bool:
     """Whether each letter lies on the stitches of something else, for example on lace"""
     gap = LACE_GAP_MM / 2 * PIXELS_PER_MM
-    others = shapely.union_all([unit.geometry for unit in stitched.units if unit.item.type != "text"]).buffer(gap).buffer(-gap)
+    is_film = stitched.project.fabric == "film"
+    others = shapely.union_all([outline_of([unit], stitched.items[unit.item.id], is_film) if unit.covered is not None else unit.geometry
+                                for unit in stitched.units if unit.item.type != "text"]).buffer(gap).buffer(-gap)
     letters = shapely.get_parts(shapely.union_all([unit.geometry for unit in stitched.units if unit.item.id == text.id]))
     return bool((shapely.area(shapely.intersection(letters, others)) >= HELD * shapely.area(letters)).all())
 

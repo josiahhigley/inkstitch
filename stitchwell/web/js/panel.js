@@ -10,7 +10,7 @@ import {openCopies} from './copies.js';
 import {openDetails} from './details.js';
 import {classes, h} from './dom.js';
 import {fabricImage} from './fabric.js';
-import {adjustPicture, placeFreely} from './flow.js';
+import {adjustPicture, isMadeInSteps, placeFreely} from './flow.js';
 import {resizeHint} from './hoop.js';
 import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
@@ -483,8 +483,10 @@ export function CheckList(checks, onFix = null) {
   const old = !editor.current;
   const covering = ({id, item: itemId}) => {
     const item = editor.item(itemId);
-    // letters beside a tag would only have film below them
-    return ['covered', 'touching'].includes(id) || (id === 'over-edge' && item?.type !== 'text') ? item : null;
+    const isOnTag = item && editor.preview?.items[itemId]?.on_applique && !isMadeInSteps(editor, item);
+    // beside its tag it would only have film below it
+    if (isOnTag && (item.type === 'text' || editor.project.fabric === 'film')) return null;
+    return ['covered', 'touching', 'over-edge'].includes(id) ? item : null;
   };
   return h('ul', {class: classes('checks', old && 'old')}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
