@@ -7,7 +7,7 @@
 // shown with the stitches which are already there: they are moved, turned, stretched, recolored, copied and hidden.
 
 import {STRIDE} from './renderer.js';
-import {colorDistance, rgb} from './util.js';
+import {chosenThread, colorDistance, plainColor, rgb} from './util.js';
 
 const NOTHING = {blocks: [], items: {}, checks: [], stats: null};
 const NO_BLOCK = 65535;
@@ -40,13 +40,14 @@ export const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] *
 export function itemThreads(item, info, used) {
   const threads = new Map();
   for (const source of info?.colors || []) {
-    const chosen = item.colors?.[source];
+    const chosen = chosenThread(item, source);
+    const own = plainColor(source);
     if (chosen === null) threads.set(source, null);
     else if (chosen) threads.set(source, chosen.toLowerCase());
-    else if (used.has(source) || !used.size) threads.set(source, source);
+    else if (used.has(own) || !used.size) threads.set(source, own);
     else {
       // it shares the thread of a similar color
-      threads.set(source, [...used].reduce((best, color) => (colorDistance(color, source) < colorDistance(best, source) ? color : best)));
+      threads.set(source, [...used].reduce((best, color) => (colorDistance(color, own) < colorDistance(best, own) ? color : best)));
     }
   }
   return threads;
@@ -88,7 +89,7 @@ export class Scene {
         this.known.set(id, entry);
       } else if (entry.info && !entry.item.hidden && old) {
         // nothing is left of it, for example an empty text or all colors are hidden
-        const allHidden = entry.info.colors.length && entry.info.colors.every((source) => entry.item.colors?.[source] === null);
+        const allHidden = entry.info.colors.length && entry.info.colors.every((source) => chosenThread(entry.item, source) === null);
         if (!allHidden) this.known.delete(id);
       }
     }
@@ -125,9 +126,9 @@ export class Scene {
     const wanted = new Map();
     for (const [source, thread] of known.threads) {
       if (thread === null) continue;
-      const before = known.item.colors?.[source];
-      const now = item.colors?.[source];
-      const next = now === before ? thread : now === null ? null : now || source;
+      const before = chosenThread(known.item, source);
+      const now = chosenThread(item, source);
+      const next = now === before ? thread : now === null ? null : now || plainColor(source);
       if (!wanted.has(thread)) wanted.set(thread, new Set());
       wanted.get(thread).add(next);
     }

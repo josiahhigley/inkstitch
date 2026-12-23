@@ -190,16 +190,22 @@ def machine_blocks(plan: Optional[StitchPlan], tag: str = "") -> List[MachineBlo
         blocks.append(MachineBlock(color))
         positions: List[Tuple[float, float]] = []
         owners: List[str] = []
+        stopped_at: Optional[Tuple[float, float]] = None
         for stitch in color_block:
             if stitch.jump or stitch.trim or stitch.stop or stitch.color_change:
                 # after a jump the first stitch is at the same place, so the jump itself isn't needed
                 _finish_run(blocks[-1], positions, owners)
+                stopped_at = (stitch.x, stitch.y) if stitch.stop else None
                 if stitch.stop:
                     blocks[-1].stop = True
                     blocks.append(MachineBlock(color))
             else:
                 if not positions:
                     blocks[-1].applique = int(tagged(stitch, APPLIQUE_TAG) or 0)
+                    if stopped_at not in (None, (stitch.x, stitch.y)):
+                        # it goes on where the needle is already, and the stitch plan leaves out the stitch at this place
+                        positions.append(stopped_at)
+                        owners.append(tagged(stitch, tag) if tag else "")
                 positions.append((stitch.x, stitch.y))
                 owners.append(tagged(stitch, tag) if tag else "")
         _finish_run(blocks[-1], positions, owners)

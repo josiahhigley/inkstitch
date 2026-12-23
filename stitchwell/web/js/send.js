@@ -228,7 +228,8 @@ function AtTheMachine(where) {
   const others = !looks && blocks.some((block) => block.looks) && 'Some colors have other names on the machine: choose the thread by its color. ';
   const next = blocks.some((block) => block.hint) ? 'step' : 'thread';
   return h('ol', {class: 'steps'},
-    h('li', null, h('p', null, h('b', null, `Hoop it with ${words(stabilizerOf(editor))}. `), topping ? `Put ${words(topping)} on top. ` : '', `Needle: ${fabric.needle}.`)),
+    h('li', null, h('p', null, h('b', null, `Hoop ${fabric.id === 'film' ? 'only' : 'it with'} ${words(stabilizerOf(editor))}. `),
+      fabric.id === 'film' && blocks.some((block) => block.hint) ? 'Pieces of fabric go on top when the machine stops. ' : '', topping ? `Put ${words(topping)} on top. ` : '', `Needle: ${fabric.needle}.`)),
     h('li', null, h('p', null, where)),
     position && h('li', null, h('p', null, h('b', null, `${IN_THE_MIDDLE}. `), position)),
     h('li', null, h('p', null, h('b', null, first), others, changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${next}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),

@@ -71,8 +71,9 @@ export function usesOf(steps, step, only = null) {
   return [...unique.values()].filter((use) => !only || only.has(use.item));
 }
 
-// Each step of an applique has a thread of its own, even if some of them are the same
-export const ownUses = (steps, step) => (step.applique ? step.uses : usesOf(steps, step));
+// Each step of an applique has a thread of its own, even if some of them are the same.  So nothing else changes with it, and it doesn't
+// change with anything else.
+export const ownUses = (steps, step) => (step.applique ? step.uses : usesOf(steps.filter((other) => !other.applique), step));
 
 export function nearestThread(threads, color) {
   return threads.reduce((best, thread) => (colorDistance(thread.color, color) < colorDistance(best.color, color) ? thread : best));

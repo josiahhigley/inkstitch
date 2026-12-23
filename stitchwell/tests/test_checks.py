@@ -397,7 +397,29 @@ class ChecksTest(FolderTest):
         # white lace is on the film, not on fabric of this color
         self.assertIn("hard-to-see", self.ids(tag))
         self.assertEqual(self.ids(tag, fabric="film", fabric_color="#ffffff"), [])
-        self.assertNotIn("film", self.ids(item([TAG[0], TAG[1], ("#f64a8a", [satin_circle(29)])])))
+        # appliques on a shirt, the second one has eyes which are stitched before its edge
+        line = ("#0a55a3", [circle(29)])
+        self.assertNotIn("film", self.ids(item([line, line, ("#f64a8a", [satin_circle(29)])])))
+        self.assertNotIn("film", self.ids(item([line, line, ("#111111", [satin_circle(3)]), ("#f64a8a", [satin_circle(29)])])))
+
+    def test_letters_which_only_have_film_below(self) -> None:
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 12})
+        self.assertIn("loose-letters", self.ids(name, fabric="film"))
+        self.assertNotIn("loose-letters", self.ids(name))
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        self.assertEqual(self.ids(Item(type="design", file="tag.pes", name="Tag"), name, fabric="film"), [])
+
+    def test_what_would_go_through_a_back(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes([step for number, step in enumerate(TAG) if number != 2]))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 12})
+        check = self.check("through-back", tag, name)
+        self.assertEqual((check["title"], check["item"]), ("“Leo” would go through a back", name.id))
+        self.assertNotIn("through-back", self.fixed("through-back", tag, name))
+        self.assertEqual(name.before_step, 2)
+        # it was decided that there is none
+        name.before_step = 9
+        self.assertNotIn("through-back", self.ids(tag, name))
 
     def test_similar_colors_of_an_applique_make_the_machine_stop(self) -> None:
         steps = [("#f64a8a", [circle(35)]), ("#f0508c", [circle(35)]), ("#f64a8a", [satin_circle(35)])]

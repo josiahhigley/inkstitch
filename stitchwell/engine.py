@@ -11,7 +11,7 @@ fewest thread changes, and the stitch engine of Ink/Stitch does the rest.
 
 import json
 import logging
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from copy import copy
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
@@ -93,6 +93,10 @@ class OnApplique:
     before_step: Optional[int] = None
     # the user has decided about it
     chosen: bool = False
+    # Before this step there is no fabric which is held
+    first_step: int = 1
+    # the step which holds a back, if there is one: whatever comes later goes through it.  None: nothing looks like that.
+    back_step: Optional[int] = None
 
 
 @dataclass
@@ -240,8 +244,8 @@ def arrange(project: Project, items: Mapping[str, StitchedItem], on_applique: Op
     units = [unit for item in project.items if item.id in items for unit in _place(items[item.id], item)]
     _share_threads(units, SHARE_DISTANCES.get(project.share_threads, 0.0))
     found: Dict[str, OnApplique] = {} if on_applique is None else on_applique
-    units = _in_stitching_order(_fabric_first(units, items, found), project.sort_colors, found)
-    _find_stops(units)
+    units = _in_stitching_order(_fabric_first(units, items, project.fabric == "film", found), project.sort_colors, items, found)
+    _find_stops(units, items, found)
     return units
 
 
@@ -257,8 +261,9 @@ def _place(stitched_item: StitchedItem, item: Item) -> List[Unit]:
         if source == lettering.FRAME_COLOR and source not in item.colors and item.colors.get(lettering.TEXT_COLOR):
             # a frame has the thread of the letters until it gets its own
             source = lettering.TEXT_COLOR
-        chosen = source in item.colors
-        color = item.colors[source] if chosen else unit.color
+        key = item.key_of(source)
+        chosen = key is not None
+        color = unit.color if key is None else item.colors[key]
         if color is not None:
             units.append(replace(unit, item=item, color=color.lower(), chosen=chosen, applique=0 if chosen else unit.applique,
                                  geometry=_moved(unit.geometry, item), covered=unit.covered and _moved(unit.covered, item)))
@@ -290,6 +295,7 @@ def _placed_groups(unit: Unit) -> List[StitchGroup]:
 def _design_units(item: Item, design: Design, placement: inkex.Transform) -> List[Unit]:
     matrix = np.array(placement.matrix)
     units = []
+    colors = Counter(block.color for block in design.blocks)
     for step, block in enumerate(design.blocks):
         groups = []
         for run in block.runs:
@@ -300,6 +306,9 @@ def _design_units(item: Item, design: Design, placement: inkex.Transform) -> Lis
         unit = Unit(item, block.color, block.color, _transformed(block.area, placement), groups=groups)
         if design.applique:
             unit.stop, unit.applique, unit.step, unit.covered = step < len(design.blocks) - 1, block.applique, step, unit.geometry
+            if colors[block.color] > 1:
+                # each step can get a thread of its own
+                unit.source_color = f"{block.color}/{step}"
             # a piece of fabric will cover everything inside of the lines
             unit.geometry = unit.geometry.convex_hull
         units.append(unit)
@@ -383,20 +392,25 @@ def _share_threads(units: List[Unit], max_distance: float) -> None:
             unit.color = "#%02x%02x%02x" % replacement
 
 
-def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], on_applique: Dict[str, OnApplique]) -> List[Unit]:
+def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], is_film: bool, on_applique: Dict[str, OnApplique]) -> List[Unit]:
     """What is stitched inside of an applique before it is made disappears below the piece of fabric.  So it comes after the applique,
     even if it is further down in the project.  But a back of the applique must not be stitched on, so sometimes it comes in between."""
     for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None):
         numbers = [number for number, unit in enumerate(units) if unit.item.id == item_id]
         steps = [units[number] for number in numbers]
         first, last = numbers[0], numbers[-1]
-        hidden = {number for number in range(first) if any(step.geometry.contains(units[number].geometry) for step in steps)}
+        # all of an item or nothing: it must not be torn apart, and the steps of another applique have to stay in their order
+        outside = {unit.item.id for unit in units[:first] if not any(step.geometry.contains(unit.geometry) for step in steps)}
+        hidden = {number for number in range(first) if units[number].item.id not in outside}
         waiting = [*sorted(hidden), *range(last + 1, len(units))]
         early: Dict[int, int] = {}
         for other_id in dict.fromkeys(units[number].item.id for number in waiting):
             others = [number for number, unit in enumerate(units) if unit.item.id == other_id]
-            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces)
+            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces, is_film)
             if place is None or not set(others) <= set(waiting):
+                continue
+            if other_id in on_applique and (place.before_step is None or on_applique[other_id].before_step is not None):
+                # it lies on a small applique which lies on this one or below it, and only one of them gets a back
                 continue
             below = [units[number].geometry for number in waiting if number < others[0] and number not in early]
             if not place.chosen and any(geometry.intersects(units[number].geometry) for geometry in below for number in others):
@@ -416,36 +430,71 @@ def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], on_appli
     return units
 
 
-def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece]) -> Optional[OnApplique]:
-    """When an item has to be stitched which lies on an applique.  None: it doesn't."""
+def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece], is_film: bool) -> Optional[OnApplique]:
+    """When an item has to be stitched which lies on an applique.  None: it doesn't.
+
+    is_film: the design is made in the hoop, so it could have a back even if it looks like an applique on a shirt
+    """
     applique = steps[0].item
     everything = shapely.union_all([unit.geometry for unit in units])
     if not shapely.union_all([step.geometry for step in steps]).convex_hull.contains(everything):
         return None
+    below = [piece for piece in (replace(piece, area=_moved(piece.area, applique)) for piece in pieces) if piece.area.intersects(everything)]
+    backs = [piece.maybe_before if piece.finish_before is None else piece.finish_before for piece in below if is_film or not piece.has_satin_edge]
+    place = OnApplique(applique.id, first_step=min((piece.steps[1] + 1 for piece in below), default=1),
+                       back_step=min((step for step in backs if step is not None), default=None))
     chosen = units[0].item.before_step
     if chosen is not None:
-        return OnApplique(applique.id, chosen if chosen <= steps[-1].step else None, True)
-    below = [(replace(piece, area=_moved(piece.area, applique))) for piece in pieces]
-    before = min((piece.finish_before for piece in below if piece.finish_before is not None and piece.area.contains(everything)), default=None)
+        place.before_step, place.chosen = chosen if chosen <= steps[-1].step else None, True
+        return place
+    allowed = MAX_BELOW_EDGE * everything.area
+    before = min((piece.finish_before for piece in below if piece.finish_before is not None and everything.difference(piece.area).area <= allowed),
+                 default=None)
     if before is not None:
         later = shapely.union_all([step.covered for step in steps if step.step >= before])
         # another piece of fabric or a lot of stitches would come on top of it
-        if (any(piece.step >= before and piece.area.intersects(everything) for piece in below)
-                or later.intersection(everything).area > MAX_BELOW_EDGE * everything.area):
-            before = None
-    return OnApplique(applique.id, before)
+        if not any(piece.step >= before for piece in below) and later.intersection(everything).area <= allowed:
+            place.before_step = before
+    return place
 
 
-def _in_stitching_order(units: List[Unit], sort_colors: bool, on_applique: Mapping[str, OnApplique]) -> List[Unit]:
+def _in_stitching_order(units: List[Unit], sort_colors: bool, items: Mapping[str, StitchedItem],
+                        on_applique: Mapping[str, OnApplique]) -> List[Unit]:
     if len(units) < 2:
         return units
     must_follow = _must_follow(units, on_applique)
+    if sort_colors:
+        must_follow = _fronts_first(units, items, on_applique, must_follow)
     bundles = _same_steps(units, must_follow) if sort_colors else [[index] for index in range(len(units))]
     follows = _between_bundles(bundles, must_follow)
     order = list(range(len(bundles)))
     if sort_colors:
         order = color_sorted_order([(units[bundle[0]].color,) * 2 for bundle in bundles], follows)
     return [units[index] for index in _shorten_travel(units, bundles, order, follows)]
+
+
+def _fronts_first(units: List[Unit], items: Mapping[str, StitchedItem], on_applique: Mapping[str, OnApplique],
+                  must_follow: List[Set[int]]) -> List[Set[int]]:
+    """When the first back is taped under the hoop, somebody could tape all of them.  So the fronts of all appliques are finished before."""
+    fronts, backs = _fronts_and_backs(units, items, on_applique)
+    result = [follows | {front for front in fronts if units[front].item is not unit.item} if index in backs else follows
+              for index, (unit, follows) in enumerate(zip(units, must_follow))]
+    # one can lie on another one
+    return result if _can_be_ordered(result) else must_follow
+
+
+def _fronts_and_backs(units: List[Unit], items: Mapping[str, StitchedItem], on_applique: Mapping[str, OnApplique]) -> Tuple[Set[int], Set[int]]:
+    """What is stitched before the appliques get their backs, and the steps which hold these backs"""
+    first = {item_id: min(steps) for item_id, item in items.items()
+             if (steps := [piece.finish_before for piece in item.pieces if piece.finish_before is not None])}
+    fronts, backs = set(), set()
+    for index, unit in enumerate(units):
+        place = on_applique.get(unit.item.id)
+        if unit.step < first.get(unit.item.id, 0) or place and place.before_step is not None and place.before_step <= first.get(place.applique, 0):
+            fronts.add(index)
+        elif unit.step == first.get(unit.item.id):
+            backs.add(index)
+    return fronts, backs
 
 
 def _same_steps(units: List[Unit], must_follow: List[Set[int]]) -> List[List[int]]:
@@ -473,24 +522,42 @@ def _can_be_ordered(follows: List[Set[int]]) -> bool:
     return True
 
 
-def _find_stops(units: List[Unit]) -> None:
-    """The machine stops for another thread anyway.  Between steps of an applique with the same thread it has to be told."""
+def _find_stops(units: List[Unit], items: Mapping[str, StitchedItem], on_applique: Mapping[str, OnApplique]) -> None:
+    """The machine stops for another thread anyway.  Between steps of an applique with the same thread it has to be told, and also
+    between them and what is stitched on their fabric."""
     pairs = list(zip(units, units[1:]))
     changes = {index for index, (unit, next_unit) in enumerate(pairs) if unit.color != next_unit.color}
     # the machine shows these as steps of their own
     marked = {index for index, (unit, next_unit) in enumerate(pairs) if unit.applique or next_unit.applique}
     stops: Set[int] = set()
     waits = []
+    # the steps which show the place of a piece of fabric or hold it
+    fabric_steps = {(item_id, step) for item_id, item in items.items() for piece in item.pieces for step in piece.steps}
     for index, unit in enumerate(units):
-        next_step = next((number for number in range(index + 1, len(units)) if units[number].item is unit.item), None)
+        later = range(index + 1, len(units))
+        next_step = next((number for number in later if units[number].item is unit.item), None)
         if unit.stop and next_step is not None:
             waits.append((next_step, index))
+            if (unit.item.id, unit.step) in fabric_steps:
+                # somebody has to do something with the fabric before it is stitched on
+                waits += [(number, index) for number in range(index + 1, next_step) if _is_stitched_on(units[number], unit, on_applique)][:1]
+        # a back is attached before the next step of the applique, and then it is too late
+        waits += [(number, index) for number in later if _is_stitched_on(unit, units[number], on_applique)][:1]
+    fronts, backs = _fronts_and_backs(units, items, on_applique)
+    # somebody could attach the backs of all appliques at once
+    waits += [(back, max(before)) for back in backs if (before := [front for front in fronts if front < back])]
     # As late as possible, then one stop is enough for the steps of all copies
     for next_step, index in sorted(waits):
         if not any(index <= number < next_step for number in changes | marked | stops):
             stops.add(next_step - 1)
     for index, unit in enumerate(units):
         unit.stop = index in stops or index in marked
+
+
+def _is_stitched_on(unit: Unit, step: Unit, on_applique: Mapping[str, OnApplique]) -> bool:
+    """Whether a unit lies on the applique with this step, which isn't finished yet"""
+    place = on_applique.get(unit.item.id)
+    return place is not None and place.before_step is not None and place.applique == step.item.id
 
 
 def _must_follow(units: List[Unit], on_applique: Mapping[str, OnApplique]) -> List[Set[int]]:

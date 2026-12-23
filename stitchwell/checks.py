@@ -159,6 +159,7 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
     if blocks:
         checks += _hoop_checks(stitched, stats, blocks)
         checks += _covered_checks(stitched, blocks)
+        checks += _back_checks(stitched)
         if fabric.id != "film":
             checks += _fabric_color_checks(stitched, blocks)
         checks += _limit_checks(stitched, stats)
@@ -202,7 +203,7 @@ def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Option
 
 def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRoom) -> List[Check]:
     result = stitched.items[item.id]
-    name = _name_of(item)
+    name = name_of(item)
     checks = [Check("item-error", "error", f"“{name}” has a problem", message, item.id) for message in result.errors]
     # what makes it hard to stitch is said by the check below
     notes = [note for note in result.notes if (note != NO_COLORS or not item.colors) and not (result.grade == "poor" and note == result.advice)]
@@ -217,7 +218,7 @@ def _item_checks(stitched: Stitched, item: Item, fabric: Fabric, has_room: HasRo
     return checks
 
 
-def _name_of(item: Item) -> str:
+def name_of(item: Item) -> str:
     return item.name or text_settings(item).text or {"text": "The text", "design": "The design"}.get(item.type, "The picture")
 
 
@@ -370,7 +371,7 @@ def _into_the_hoop(stitched: Stitched, blocks: Sequence[MachineBlock]) -> Fix:
             box = box * factor
         moved = center + np.maximum(-room / 2 - (box[0] + center), 0) - np.maximum(box[1] + center - room / 2, 0)
         changes += [_change(item, key, round(float(new), 2)) for key, old, new in zip("xy", center, moved) if abs(new - old) > SIZE_TOLERANCE_MM]
-    label = "Move everything into the hoop" if not too_big else f"Make “{_name_of(too_big[0])}” fit" if len(too_big) == 1 else "Make them fit"
+    label = "Move everything into the hoop" if not too_big else f"Make “{name_of(too_big[0])}” fit" if len(too_big) == 1 else "Make them fit"
     return Fix(label, changes)
 
 
@@ -401,8 +402,8 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
         return []
     lower, upper = found[0]
     others = [item for item in items if any(item in pair for pair in found[1:]) and item not in found[0]]
-    more = f" The same happens to {_listed([_name_of(item) for item in others])}." if others else ""
-    return [Check("covered", "warning", f"“{_name_of(upper)}” lies on top of “{_name_of(lower)}”",
+    more = f" The same happens to {_listed([name_of(item) for item in others])}." if others else ""
+    return [Check("covered", "warning", f"“{name_of(upper)}” lies on top of “{name_of(lower)}”",
                   "The machine stitches both, one over the other: it gets thick and stiff, and what is below is hidden or hard to recognize. "
                   f"Move one of them, or put it into a project of its own.{more}", upper.id)]
 
@@ -541,18 +542,39 @@ def topping(fabric: Fabric, stitched: Stitched) -> str:
     return kind if small_letters or not fabric.topping.endswith(FOR_SMALL_LETTERS) else ""
 
 
+def _back_checks(stitched: Stitched) -> List[Check]:
+    """What is stitched after the back is attached goes through it.  It isn't certain that there is one, so this is only a tip."""
+    items = {item.id: item for item in stitched.project.items}
+    return [Check("through-back", "tip", f"“{name_of(items[item_id])}” would go through a back",
+                  f"It is stitched when “{name_of(items[place.applique])}” is finished. "
+                  "If you tape fabric under the hoop for a back, the stitches show there.",
+                  item_id, Fix("Stitch it before the back", [_change(items[item_id], "before_step", place.back_step)]))
+            for item_id, place in stitched.on_applique.items() if place.before_step is None and place.back_step is not None and not place.chosen]
+
+
 def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
     """Tags and other things which are made in the hoop: there is only film in it, and the fabric is laid on top.  Their edge is stitched
     again after the decoration, an applique on a shirt doesn't do this."""
     film = get_fabric("film")
-    if fabric is film or not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
+    if fabric is film:
+        return _loose_letter_checks(stitched)
+    if not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
         return []
     changes = {"fabric": film.id}
     if stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
         changes["fabric_color"] = film.color
     return [Check("film", "tip", "Is there only film in the hoop?",
-                  "This looks like a tag or something else which is made in the hoop. Then stabilizer, needle and speed are different.",
+                  "This looks like a tag or something else which is made in the hoop. Then you hoop only the film and lay the fabric on top of it.",
                   fix=Fix("Yes, film only", [{"item": None, "key": key, "value": value} for key, value in changes.items()]))]
+
+
+def _loose_letter_checks(stitched: Stitched) -> List[Check]:
+    """Lace is made for film.  Letters need something which holds them."""
+    loose = [item for item in stitched.project.items if item.type == "text" and stitched.items.get(item.id) and stitched.items[item.id].units
+             and item.id not in stitched.on_applique]
+    return [Check("loose-letters", "warning", f"“{name_of(item)}” falls apart without fabric",
+                  "The film is washed out, and then nothing holds the letters. Put them on a tag, or choose the fabric you stitch on.", item.id)
+            for item in loose[:1]]
 
 
 def _stabilizer_checks(stats: Stats, fabric: Fabric) -> List[Check]:
@@ -628,7 +650,7 @@ def _thin_line_checks(stitched: Stitched, blocks: Sequence[MachineBlock], fabric
         if wide.sum() < WIDE_SHARE * solid.sum():
             better = "Use the style “Filled”" if items[owner].type == "picture" else "Use a design with areas instead of lines"
             checks.append(Check("thin-lines", "warning", "Thin lines sink into this fabric",
-                                f"Most of “{_name_of(items[owner])}” is thin lines. The loops or the pile of this fabric ({fabric.name}) hide them, "
+                                f"Most of “{name_of(items[owner])}” is thin lines. The loops or the pile of this fabric ({fabric.name}) hide them, "
                                 f"at the latest after washing. {better}, or a smoother fabric.", owner))
     return checks
 
@@ -702,7 +724,7 @@ def _fabric_color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> 
         thread = _easy_to_see(main, fabric)
         colors = dict(item.colors)
         colors.update({unit.source_color: thread.color for unit in stitched.units if unit.item.id == item.id and unit.color in hidden})
-        checks.append(Check("hard-to-see", "warning", f"“{_name_of(item)}” can hardly be seen on this fabric",
+        checks.append(Check("hard-to-see", "warning", f"“{name_of(item)}” can hardly be seen on this fabric",
                             f"The {names[main]} thread looks nearly like the fabric. "
                             f"Choose a thread which is much {_lighter_or_darker(thread, fabric)}. If your fabric has another color, choose that.",
                             item.id, Fix(f"Use {thread.name}", [_change(item, "colors", colors)])))
@@ -730,7 +752,7 @@ def _with_one_thread(stitched: Stitched, both: Set[str], keep: str) -> Dict[str,
     result: Dict[str, Dict[str, Optional[str]]] = {}
     for unit in stitched.units:
         # Also what only shares one of these threads: the partners for sharing are chosen anew when something changes.
-        if unit.color in both and not unit.applique and not (unit.color == keep and (unit.chosen or unit.source_color == keep)):
+        if unit.color in both and not unit.applique and not (unit.color == keep and (unit.chosen or unit.source_color.startswith(keep))):
             result.setdefault(unit.item.id, dict(unit.item.colors))[unit.source_color] = keep
     return result
 

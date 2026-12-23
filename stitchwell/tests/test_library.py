@@ -111,6 +111,16 @@ class ProjectsTest(LibraryTest):
                     self.library.load("p1")
                 self.assertEqual(self.file_of("p1").read_text(), content)
 
+    def test_steps_of_an_applique(self) -> None:
+        """Which thread a step has, and before which one something is stitched"""
+        values = {"colors": {"#ffffff": "#c8a030", "#ffffff/2": None, "#ffffff/12": "#ed171f"}, "before_step": 3}
+        self.save("p1", items=[{"id": "a", "type": "design", "file": f"{'0' * 32}.pes", **values}])
+        [item] = self.library.load("p1")["items"]
+        self.assertEqual({key: item[key] for key in values}, values)
+        for wrong in ({"before_step": "3"}, {"before_step": True}, {"colors": {"#ffffff/": None}}, {"colors": {"#ffffff/x": 1}}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(LibraryError, "damaged"):
+                self.save("p2", items=[{"id": "a", "type": "design", "file": f"{'0' * 32}.pes", **wrong}])
+
     def test_ids_from_outside(self) -> None:
         outside = self.folder / "secret.json"
         outside.write_text("{}")

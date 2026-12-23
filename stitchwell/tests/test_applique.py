@@ -13,7 +13,7 @@ from stitchwell.applique import BACK, CUT_OUT, PLACE, TRIM, TRIM_IF_TOLD, UNKNOW
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
-from .appliques import TAG, circle, satin_circle, steps_bytes
+from .appliques import TAG, circle, oval, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 BLACK, BLUE, PINK, GREEN = "#000000", "#0a55a3", "#f64a8a", "#237f3a"
@@ -96,6 +96,8 @@ class HintTest(FolderTest):
 
     def test_tag_with_a_back(self) -> None:
         self.assertEqual(self.hints(self.design(TAG)), [PLACE, TRIM_IF_TOLD, BACK, TRIM_IF_TOLD, "", ""])
+        zigzag_oval = oval(69, 45, 1.0) * np.where(np.arange(len(oval(69, 45, 1.0))) % 2, 0.97, 1.03)[:, None]
+        self.assertEqual(self.hints(self.design([*TAG[:3], (GREEN, [zigzag_oval]), *TAG[4:]]))[2], BACK)
         # without a decoration the second line could also be for another reason
         self.assertNotIn(BACK, self.hints(self.design([step for number, step in enumerate(TAG) if number != 2])))
         # Without a step which holds the fabric nobody knows whether it is there already
@@ -103,6 +105,48 @@ class HintTest(FolderTest):
         # The back comes when everything on the front is finished, also what is not part of the design
         motif = self.design([(PINK, [satin_circle(6)]), (GREEN, [satin_circle(3)])], name="motif")
         self.assertEqual(self.hints(self.design(TAG), motif), [PLACE, TRIM_IF_TOLD, "", "", BACK, TRIM_IF_TOLD, "", ""])
+        # it is also a decoration
+        blank = self.design([step for number, step in enumerate(TAG) if number != 2], before_step=None)
+        motif.before_step = 2
+        self.assertEqual(self.hints(blank, motif), [PLACE, TRIM_IF_TOLD, "", BACK, TRIM_IF_TOLD, "", ""])
+
+    def test_finished_front_is_not_covered_with_fabric(self) -> None:
+        """The first line is not stitched or can't be recognized, and the next line which can be is the one for the back."""
+        tag = [*TAG[:4], (PINK, [satin_circle(35) * [1, 23 / 35]])]
+        gaps = [TAG[0][1][0][start:start + 4] for start in range(0, len(TAG[0][1][0]) - 4, 6)]
+        for name, design in (("left out", self.design(tag, colors={TAG[0][0]: None})), ("starts with the second step", self.design(tag[1:])),
+                             ("has gaps", self.design([(BLACK, gaps), *tag[1:]]))):
+            with self.subTest(name=name):
+                hints = self.hints(design)
+                self.assertNotIn(PLACE, hints[1:])
+
+    def test_frame_of_lines_is_no_applique(self) -> None:
+        rose = [satin_circle(8), satin_circle(4)]
+        badge = [(BLUE, [circle(30)]), (GREEN, [circle(31.5)]), (PINK, rose), (BLUE, [circle(28.5)])]
+        self.assertLessEqual(set(self.hints(self.design(badge))), {UNKNOWN, ""})
+
+    def test_thin_line_around_a_finished_applique(self) -> None:
+        self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN]), (GREEN, [EYES]), (BLACK, [LINE])])),
+                         [PLACE, TRIM, "", "", ""])
+
+    def test_hints_for_several_appliques(self) -> None:
+        def hints(first: Item, second: Item, **settings: bool) -> List[str]:
+            first.y, second.y = -45, 45
+            return [block["hint"] for block in self.service.preview(Project(items=[first, second], **settings))["blocks"]]  # type: ignore[arg-type]
+
+        other = [(color, [line * 0.9 for line in lines]) for color, lines in TAG]
+        # all fronts are finished before the first back, because somebody could attach all backs at once
+        both = hints(self.design(TAG, name="Star"), self.design(other, name="Moon"))
+        self.assertEqual([hint for hint in both if BACK in hint], [BACK])
+        # one after another
+        both = hints(self.design(TAG, name="Star"), self.design(other, name="Moon"), sort_colors=False)
+        self.assertEqual([hint for hint in both if BACK in hint], [f"“Star”: {BACK}", f"“Moon”: {BACK}"])
+        # two reasons for the same stop
+        bear = [(BLACK, [LINE]), (BLUE, [LINE]), (PINK, [SATIN])]
+        cat = [(BLUE, [circle(30)]), (GREEN, [circle(30)]), (PINK, [satin_circle(30)])]
+        self.assertEqual(hints(self.design(bear, name="Bear"), self.design(cat, name="A cat with a very long name")),
+                         [PLACE, f"“Bear”: {TRIM}. “A cat with a very long n…”: {PLACE}", TRIM, ""])
+        self.assertEqual(hints(self.design(bear, name="Bear"), self.design(cat, name="Bear"))[1], UNKNOWN)
 
     def test_applique_with_a_decoration_has_no_back(self) -> None:
         self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (BLUE, [LINE]), (GREEN, [EYES]), (PINK, [SATIN])])), [PLACE, TRIM, "", ""])

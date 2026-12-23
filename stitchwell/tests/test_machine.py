@@ -16,6 +16,7 @@ from stitchwell.machine import (HOOP_MM, MAX_STITCH_UNITS, MachineBlock, Machine
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
+from .appliques import circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 
@@ -154,6 +155,14 @@ class PlanTest(FolderTest):
         [result] = self.blocks([(0, 0), (30, 0), (30, 5), (0, 5)])
         steps = np.hypot(*np.diff(np.concatenate([run.points for run in result.runs]), axis=0).T)
         self.assertLessEqual(steps.max(), MAX_STITCH_UNITS)
+
+    def test_step_which_starts_where_the_last_one_ends(self) -> None:
+        line = circle(30)
+        (self.folder / "tag.pes").write_bytes(steps_bytes([("#ffffff", [line]), ("#ffffff", [line]), ("#ffffff", [satin_circle(30)])]))
+        blocks = self.service.result(Project(items=[Item(type="design", file="tag.pes")])).blocks
+        self.assertEqual([len(run.points) for block in blocks[:2] for run in block.runs], [len(line)] * 2)
+        for block in blocks[:2]:
+            np.testing.assert_allclose(block.runs[0].points[0], block.runs[0].points[-1], atol=1)
 
     def test_tiny_stitches_are_left_out(self) -> None:
         points = [(index * 2.0, 0.0) for index in range(12)] + [(24 + index * 0.1, 1.0) for index in range(20)]

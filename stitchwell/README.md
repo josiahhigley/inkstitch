@@ -108,7 +108,7 @@ SVG files stay SVG for both, without scripts.
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
                          "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null,
                          "steps": [{"step": 0, "color": original color}],     the steps of an applique which are stitched, [] for others
-                         "on_applique": null | {"applique": "<item id>", "before_step": 3 | null, "chosen": bool}}}}
+                         "on_applique": null | {"applique": "<item id>", "before_step": 3 | null, "chosen": bool, "first_step": 2, "back_step": 3 | null}}}}
 ```
 
 A name means another color if the plain words for the thread and for the machine's color are of different kinds, for example brown and red
@@ -121,7 +121,12 @@ The machine stops between the steps of an applique, so each of them has its own 
 stitches of this item. Tags and other things which are made in the hoop often get a back: when the front is finished, a piece of fabric is taped
 under the hoop, and the next step holds it. What lies on such a design has to be stitched before that. `on_applique` tells before which step it
 is stitched (null: after the last one), and whether somebody has chosen this with `before_step` of the item (more than the last step: at the
-end). If it isn't clear whether there is a back, it comes last. Copies of an applique are made at the same time, step by step.
+end). Before `first_step` there is no fabric which is held, and `back_step` would hold a back. If it isn't clear whether there is one, the item
+comes last, and the check "through-back" offers to stitch it before the back. Between the front and the step with the back the machine always
+stops. Copies of an applique are made at the same time, step by step, and all fronts are finished before the first back.
+
+`colors` of an item in the project has a thread for each original color. If several steps of an applique have the same color in the file, each
+has a name of its own, for example "#ffffff/2" for the third step. An entry for "#ffffff" is for all of them.
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.

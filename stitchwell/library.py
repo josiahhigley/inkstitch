@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+# an original color, or one of several steps with this color, see Item.key_of
+SOURCE_COLOR = re.compile(r"#[0-9a-fA-F]{6}(/\d{1,3})?")
 MAX_ITEMS = 300
 MAX_SETTINGS_BYTES = 1_000_000
 # Files nobody has used for so long are deleted
@@ -100,7 +102,8 @@ def _check_item(item: Item) -> None:
         raise LibraryError(NEWER)
     # Sizes nobody can stitch are saved, too: service.py tells what is wrong with this item
     _expect(all(_is_number(value, -1e5, 1e5) for value in (item.x, item.y, item.rotation)) and _is_number(item.width, 0, 1e5))
-    _expect(all(COLOR.fullmatch(source) and (color is None or COLOR.fullmatch(color)) for source, color in item.colors.items()))
+    _expect(all(SOURCE_COLOR.fullmatch(source) and (color is None or COLOR.fullmatch(color)) for source, color in item.colors.items()))
+    _expect(item.before_step is None or isinstance(item.before_step, int) and not isinstance(item.before_step, bool))
     settings = item.settings
     _expect(isinstance(settings, dict) and len(json.dumps(settings)) < 100_000)
     for name, low, high in (("height", 0, 1e5), ("letter_spacing", -50, 100), ("line_spacing", 0, 10), ("curve_amount", 0, 1),

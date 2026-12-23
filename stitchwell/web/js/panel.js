@@ -17,9 +17,9 @@ import {openSend} from './send.js';
 import {itemName, pictureSettings} from './session.js';
 import {app, fabricOf, said, setSetting, stabilizerOf, toppingOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
-import {hiddenColors, isThread, ownUses, stepBlocks, stiffness, threadName, threadSteps, usesOf} from './threads.js';
+import {hiddenColors, isThread, nearestThread, ownUses, stepBlocks, stiffness, threadName, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
-import {capital, debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plural, sizeText} from './util.js';
+import {capital, chosenThread, debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plainColor, plural, sizeText} from './util.js';
 
 const FABRIC_COLORS = [
   ['#ffffff', 'White'], ['#e6e2d9', 'Natural'], ['#c9ccd1', 'Gray'], ['#4a4d52', 'Charcoal'], ['#1d1d20', 'Black'], ['#22304d', 'Navy'], ['#5b708d', 'Denim blue'],
@@ -206,6 +206,7 @@ function WhenStitched(item) {
   const blocks = stepBlocks(preview, place.applique);
   // the numbers are the ones in the list of threads
   const choices = steps.map(({step}, index) => ({step, number: blocks[index] + 1, block: preview.blocks[blocks[index]]})).filter(({block}) => block);
+  const forBack = choices.find(({step}) => step === place.back_step);
   const next = place.before_step === null ? null : choices.find(({step}) => step >= place.before_step);
   const change = (value) => editor.change('Change when it is stitched', (project) => { project.items.find(({id}) => id === item.id).before_step = value; });
   const last = steps.at(-1).step + 1;
@@ -213,20 +214,24 @@ function WhenStitched(item) {
     {label: 'Choose for me', checked: !place.chosen, action: () => change(null)},
     '-',
     {heading: `Stitch it before a step of “${itemName(editor.item(place.applique) || {type: 'design'})}”`},
-    ...choices.slice(1).map(({step, number: count, block}) => ({
-      label: `Before ${count}, ${threadName(block)}`, color: block.color, checked: place.chosen && next?.step === step, action: () => change(step),
+    // before that there is no fabric which is held
+    ...choices.filter(({step}) => step >= place.first_step).map(({step, number: count, block}) => ({
+      label: `Before ${count}, ${threadName(block)}${step === forBack?.step ? ' (if it gets a back)' : ''}`, color: block.color, checked: place.chosen && next?.step === step, action: () => change(step),
     })),
     {label: 'After everything', checked: place.chosen && !next, action: () => change(last)},
   ], 'When it is stitched');
   return h('div', {class: 'when-stitched'},
     h('button', {type: 'button', class: 'link', 'aria-label': `When it is stitched: ${next ? `before thread ${next.number}` : 'last'}`, onClick: open},
       next ? `Stitched before thread ${next.number}` : 'Stitched after the design below it', icon('chevronDown', 14)),
-    h('p', {class: 'hint'}, next && !place.chosen ? 'So it doesn’t go through the back, if the design gets one.' : !next && !place.chosen && steps.length > 2 ? 'If the design gets a back, choose the step before that.' : null));
+    h('p', {class: 'hint'}, place.chosen ? null : next ? 'So it doesn’t go through the back, if the design gets one.' : forBack ? `If the design gets a back, choose “Before ${forBack.number}”.` : null));
 }
 
 // ----------------------------------------------------------------------------------------------------------- threads
 
 let threadDrag = null;
+
+// The threads of colors which are left out, so they are there again when somebody changes their mind
+const leftOut = new Map();
 
 // How many thread changes a project has.  sort: another setting of the switch
 const comparisonKey = ({items, share_threads: share, fabric, sort_colors: now}, sort = now) => JSON.stringify([items.filter((item) => !item.hidden), sort, share, fabric]);
@@ -270,16 +275,36 @@ function ThreadSection(steps) {
     !preview && h('p', {class: 'hint'}, 'Waiting for the stitches…'),
     preview && !steps.length && h('p', {class: 'hint'}, 'Nothing is stitched yet'),
     h('ol', {class: classes('thread-list', threadDrag?.moved && 'dragging'), onPointerleave: () => light(-1)}, steps.map((step, position) => ThreadRow(steps, step, position, selected))),
-    hidden.length > 0 && h('div', {class: 'thread-hidden'}, h('h3', null, 'Not stitched'), h('div', {class: 'thread-row'}, hidden.map(({item, source}) => h('button', {
-      type: 'button', key: `${item} ${source}`, class: 'thread-dot hidden', style: {'--thread': source}, title: 'Stitch this color again', 'aria-label': `Stitch ${source} again`,
-      onClick: () => editor.edit('Stitch the color again', [editor.item(item)], (target) => { delete target.colors[source]; }),
-    })))),
+    hidden.length > 0 && h('div', {class: 'thread-hidden'}, h('h3', null, 'Not stitched'), h('div', {class: 'thread-row'}, hidden.map(({item, source}) => {
+      const thread = threadBefore(item, source);
+      const color = thread || plainColor(source);
+      return h('button', {
+        type: 'button', key: `${item} ${source}`, class: 'thread-dot hidden', style: {'--thread': color}, title: isStep(item) ? 'Stitch this step again' : 'Stitch this color again',
+        'aria-label': `Stitch ${nearestThread(app.info.threads, color).name} again`,
+        onClick: () => editor.edit('Stitch the color again', [editor.item(item)], (target) => {
+          if (thread) target.colors[source] = thread;
+          else delete target.colors[source];
+        }),
+      });
+    }))),
     (steps.length > 2 || !project.sort_colors) && FewerChanges(),
     project.items.length > 1 && steps.length > 1 && h('div', {class: 'row stacked'}, h('span', null, 'Use one thread for'), Segmented({
       label: 'Use one thread for', value: project.share_threads, compact: true, options: [['exact', 'Same'], ['close', 'Close'], ['similar', 'Similar colors']],
       onChange: (value) => editor.change('Share threads', (next) => { next.share_threads = value; }),
     })),
     threadDrag?.moved && h('div', {class: 'thread-ghost', style: {left: `${threadDrag.x}px`, top: `${threadDrag.y}px`}}, Swatch({color: threadDrag.color, size: 26})));
+}
+
+const isStep = (id) => Boolean(app.editor.preview?.items[id]?.steps?.length);
+
+// The thread of something which is left out.  The colors of an applique are only stops, so after opening it again it gets the thread which
+// most of the other steps have.
+function threadBefore(id, source) {
+  if (leftOut.has(`${id} ${source}`)) return leftOut.get(`${id} ${source}`);
+  if (!isStep(id)) return undefined;
+  const threads = Object.values(app.editor.item(id).colors).filter(Boolean);
+  const count = (color) => threads.filter((other) => other === color).length;
+  return threads.reduce((best, color) => (best && count(best) >= count(color) ? best : color), undefined);
 }
 
 function FewerChanges() {
@@ -302,6 +327,7 @@ export function recolor(uses, color) {
   editor.change(color === null ? 'Leave out a color' : 'Change thread', (project) => {
     for (const {item, source} of uses) {
       const target = project.items.find((entry) => entry.id === item);
+      if (color === null) leftOut.set(`${item} ${source}`, chosenThread(target, source) || undefined);
       target.colors = {...target.colors, [source]: color};
     }
   });
@@ -373,23 +399,23 @@ function dropThread(steps, step) {
   if (target && target.color !== step.color) recolor(ownUses(steps, step), target.color);
 }
 
-// "all", "step" (of an applique) or "one": only what is selected
+// "all", "here": only what this row is about, or "one": only what is selected
 let where = 'all';
 
 function openThread(anchor, steps, step) {
   resetPicker();
   const {editor} = app;
   const all = usesOf(steps, step);
-  const items = [...new Set(all.map((use) => use.item))];
   const own = ownUses(steps, step);
-  const hasSteps = own.length < all.length;
-  where = items.length > 1 && [...editor.selection].some((id) => items.includes(id)) ? 'one' : hasSteps ? 'step' : 'all';
+  const items = [...new Set(own.map((use) => use.item))];
+  const isElsewhere = own.length < all.length;
+  where = items.length > 1 && [...editor.selection].some((id) => items.includes(id)) ? 'one' : isElsewhere ? 'here' : 'all';
   openPopover({anchor, side: 'left', label: 'Change thread', width: 292, content: () => {
     const chosen = items.filter((id) => editor.selection.has(id));
     const some = chosen.length ? chosen : [items[0]];
-    const uses = {all, step: own, one: own.filter((use) => some.includes(use.item))}[where];
+    const uses = {all, here: own, one: own.filter((use) => some.includes(use.item))}[where];
     const names = some.map((id) => `“${itemName(editor.item(id) || {type: 'design'})}”`).join(', ');
-    const places = [['all', 'Everywhere'], hasSteps && ['step', 'Only this step'], items.length > 1 && ['one', `Only ${names}`]].filter(Boolean);
+    const places = [['all', 'Everywhere'], isElsewhere && ['here', 'Only here'], items.length > 1 && ['one', isElsewhere ? names : `Only ${names}`]].filter(Boolean);
     return ThreadPicker({
       title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
       onPick: (color) => recolor(uses, color),

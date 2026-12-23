@@ -149,7 +149,7 @@ class Service:
             blocks = machine_blocks(stitched.plan, ITEM_TAG)
             stats = _stats(blocks, project)
             stats.topping = checks.topping(get_fabric(project.fabric), stitched)
-            hints = applique.stop_hints(blocks, _applique_steps(stitched))
+            hints = _stop_hints(stitched, blocks)
             result = _judged(stitched, blocks, hints, stats)
             self._results.put(key, result)
         elif result.stitched.project.fabric_color != project.fabric_color:
@@ -576,16 +576,23 @@ def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
     return result
 
 
-def _applique_steps(stitched: Stitched) -> Dict[str, List[int]]:
-    """For each item which is an applique the entries of the steps which are stitched."""
-    steps = {item.id: [unit.applique for unit in _applique_units(stitched, item.id)] for item in stitched.project.items if item.id in stitched.items}
-    return {item_id: entries for item_id, entries in steps.items() if entries}
+def _stop_hints(stitched: Stitched, blocks: List[MachineBlock]) -> List[str]:
+    """What has to be done with the fabric after each block"""
+    items = {item.id: item for item in stitched.project.items if item.id in stitched.items}
+    entries = {item_id: [unit.applique for unit in units] for item_id in items if (units := _applique_units(stitched, item_id))}
+    decorations: Dict[str, List[str]] = {}
+    for item_id, place in stitched.on_applique.items():
+        if place.before_step is not None:
+            decorations.setdefault(place.applique, []).append(item_id)
+    return applique.stop_hints(blocks, entries, decorations, {item_id: checks.name_of(items[item_id]) for item_id in entries})
 
 
 def _applique_units(stitched: Stitched, item_id: str) -> List[Unit]:
     """The steps of an applique which are stitched, in their order.  Nothing for other items."""
-    colors = next(item.colors for item in stitched.project.items if item.id == item_id)
-    return [unit for unit in stitched.items[item_id].units if unit.covered is not None and colors.get(unit.source_color, unit.color) is not None]
+    item = next(item for item in stitched.project.items if item.id == item_id)
+    # a color which is left out has an entry without a thread
+    return [unit for unit in stitched.items[item_id].units
+            if unit.covered is not None and item.colors.get(item.key_of(unit.source_color) or "", unit.color) is not None]
 
 
 def _stats(blocks: List[MachineBlock], project: Project) -> checks.Stats:

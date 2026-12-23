@@ -57,6 +57,11 @@ class Item:
     # For something on an applique: the step of the applique before which it is stitched.  None: this is found out.
     before_step: Optional[int] = None
 
+    def key_of(self, color: str) -> Optional[str]:
+        """The entry of colors for a color of the original, None: it keeps its own thread.  When several steps of an applique have the same
+        color, each of them has a name of its own like "#ffffff/2".  An entry for "#ffffff" is for all of them."""
+        return next((key for key in (color, color.partition("/")[0]) if key in self.colors), None)
+
 
 @dataclass
 class PictureSettings:

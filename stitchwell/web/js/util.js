@@ -132,3 +132,9 @@ export function byHue(threads) {
   };
   return [...threads].map((thread) => [place(thread), thread]).sort(([p], [q]) => p[0] - q[0] || p[1] - q[1]).map(([, thread]) => thread);
 }
+
+// Several steps of an applique can have the same color in the file, then they are called “#ffffff/2”
+export const plainColor = (source) => source.slice(0, 7);
+
+// The thread somebody has chosen for a color of an item.  null: it isn't stitched, undefined: nobody has chosen one
+export const chosenThread = ({colors = {}}, source) => (source in colors ? colors[source] : colors[plainColor(source)]);
