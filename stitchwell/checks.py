@@ -22,7 +22,7 @@ from .digitize.color import to_lab
 from .digitize.grade import PALE_LINES
 from .digitize.words import is_rough
 from .engine import Stitched, arrange, count_thread_changes
-from .fabrics import FOR_SMALL_LETTERS, Fabric, get_fabric
+from .fabrics import FABRICS, FOR_SMALL_LETTERS, Fabric, get_fabric
 from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, Project, text_settings
@@ -159,12 +159,13 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
     if blocks:
         checks += _hoop_checks(stitched, stats, blocks)
         checks += _covered_checks(stitched, blocks)
-        checks += _fabric_color_checks(stitched, blocks)
+        if fabric.id != "film":
+            checks += _fabric_color_checks(stitched, blocks)
         checks += _limit_checks(stitched, stats)
         checks += _density_checks(stitched, [run.points / UNITS_PER_MM for block in blocks for run in block.runs])
         checks += _stitch_checks(blocks)
         checks += _thin_line_checks(stitched, blocks, fabric)
-        checks += _stabilizer_checks(stats, fabric)
+        checks += _film_checks(stitched, fabric) or _stabilizer_checks(stats, fabric)
         checks += _color_checks(stitched, blocks)
         checks += _name_checks(stitched, blocks)
     order = {"error": 0, "warning": 1, "tip": 2}
@@ -538,6 +539,20 @@ def topping(fabric: Fabric, stitched: Stitched) -> str:
     small_letters = any(item.type == "text" and text_settings(item).height < SMALL_LETTERS_MM
                         for item in stitched.project.items if item.id in stitched.items)
     return kind if small_letters or not fabric.topping.endswith(FOR_SMALL_LETTERS) else ""
+
+
+def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
+    """Tags and other things which are made in the hoop: there is only film in it, and the fabric is laid on top.  Their edge is stitched
+    again after the decoration, an applique on a shirt doesn't do this."""
+    film = get_fabric("film")
+    if fabric is film or not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
+        return []
+    changes = {"fabric": film.id}
+    if stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
+        changes["fabric_color"] = film.color
+    return [Check("film", "tip", "Is there only film in the hoop?",
+                  "This looks like a tag or something else which is made in the hoop. Then stabilizer, needle and speed are different.",
+                  fix=Fix("Yes, film only", [{"item": None, "key": key, "value": value} for key, value in changes.items()]))]
 
 
 def _stabilizer_checks(stats: Stats, fabric: Fabric) -> List[Check]:

@@ -30,7 +30,7 @@ If Terminal says "Possible malware, Paste blocked", click Paste Anyway. macOS 26
 | `checks.py` | the quick review: problems in plain words, with fixes; the stabilizer and the place on the machine |
 | `thread_words.py` | plain words for the thread colors, because the machine has only 61 names and some of them mean another color |
 | `layers.py` | what lies on top of what, so fewer thread changes are needed |
-| `applique.py` | what has to be done with the fabric when the machine stops |
+| `applique.py` | designs which are made in steps: what has to be done with the fabric when the machine stops, and when it is too late to stitch on it |
 | `render.py` | realistic pictures of stitches |
 | `progress.py` | what slow code tells the user meanwhile |
 | `service.py` | everything above as functions which return JSON |
@@ -106,7 +106,9 @@ SVG files stay SVG for both, without scripts.
                                                                what the stitches tell, and only the most important advice
  "items": {"<item id>": {"width", "height", "natural_width", "natural_height", "colors": [original colors in stitching order],
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
-                         "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null}}}
+                         "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null,
+                         "steps": [{"step": 0, "color": original color}],     the steps of an applique which are stitched, [] for others
+                         "on_applique": null | {"applique": "<item id>", "before_step": 3 | null, "chosen": bool}}}}
 ```
 
 A name means another color if the plain words for the thread and for the machine's color are of different kinds, for example brown and red
@@ -114,6 +116,12 @@ A name means another color if the plain words for the thread and for the machine
 adds the button "Find a free place" itself. This check compares whole shapes: a sketch counts with everything between its lines, but not
 a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
 "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
+
+The machine stops between the steps of an applique, so each of them has its own block: the first entry of `steps` belongs to the first block with
+stitches of this item. Tags and other things which are made in the hoop often get a back: when the front is finished, a piece of fabric is taped
+under the hoop, and the next step holds it. What lies on such a design has to be stitched before that. `on_applique` tells before which step it
+is stitched (null: after the last one), and whether somebody has chosen this with `before_step` of the item (more than the last step: at the
+end). If it isn't clear whether there is a back, it comes last. Copies of an applique are made at the same time, step by step.
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.

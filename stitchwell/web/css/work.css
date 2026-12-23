@@ -211,6 +211,7 @@
 .size-buttons { display: flex; align-items: center; gap: 6px; }
 .size-buttons .icon-button { width: 32px; background: var(--raised); box-shadow: var(--shadow-1), 0 0 0 0.5px var(--line-strong); }
 .size-buttons .button { margin-left: auto; }
+.when-stitched { display: grid; gap: 2px; justify-items: start; }
 
 .thread-list { margin: 0 -8px; }
 .thread { position: relative; display: flex; align-items: center; height: 42px; border-radius: 9px; }

@@ -21,7 +21,7 @@ from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
 
-from .appliques import circle, satin_circle, steps_bytes
+from .appliques import TAG, circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes, picture_bytes
 
 
@@ -383,6 +383,21 @@ class ChecksTest(FolderTest):
         # The greens are above and below of red, so one thread for both saves nothing
         flower = self.design(20, 20, ["#459846", "#f4191d", "#41a53f"], name="Flower", item={"x": 40})
         self.assertEqual(self.ids(leaf, flower), [])
+
+    def test_tag_needs_film_in_the_hoop(self) -> None:
+        def item(steps: List[Any]) -> Item:
+            content = steps_bytes(steps)
+            (self.folder / f"{len(steps)}.pes").write_bytes(content)
+            return Item(type="design", file=f"{len(steps)}.pes", name="Tag", colors={color: "#f0f0f0" for color, _lines in steps})
+
+        tag = item(TAG)
+        fix = self.check("film", tag)["fix"]
+        self.assertEqual({change["key"]: change["value"] for change in fix["changes"]}, {"fabric": "film", "fabric_color": get_fabric("film").color})
+        self.assertNotIn("fabric_color", [change["key"] for change in self.check("film", tag, fabric_color="#123456")["fix"]["changes"]])
+        # white lace is on the film, not on fabric of this color
+        self.assertIn("hard-to-see", self.ids(tag))
+        self.assertEqual(self.ids(tag, fabric="film", fabric_color="#ffffff"), [])
+        self.assertNotIn("film", self.ids(item([TAG[0], TAG[1], ("#f64a8a", [satin_circle(29)])])))
 
     def test_similar_colors_of_an_applique_make_the_machine_stop(self) -> None:
         steps = [("#f64a8a", [circle(35)]), ("#f0508c", [circle(35)]), ("#f64a8a", [satin_circle(35)])]

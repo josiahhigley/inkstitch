@@ -362,6 +362,64 @@ test('the steps of Brother’s software have the names which the machine shows',
   closeDialog();
 });
 
+// A tag in white with a motif on it which is stitched before the last step of the tag
+function openTag(place) {
+  const tag = newItem('design', {name: 'Tag', file: 'tag.pes', colors: {'#111111': '#f0f0f0', '#222222': '#f0f0f0'}});
+  const motif = newItem('design', {name: 'Scissors', file: 'scissors.pes'});
+  const white = (values) => block('#f0f0f0', 'White', tag.id, values);
+  const project = {...newProject(), items: [tag, motif]};
+  const editor = open(project, {blocks: [white({stop: true}), white(), block('#c8a030', 'Deep Gold', motif.id), block('#333333', 'Gray', tag.id)], thread_changes: 3});
+  Object.assign(editor.preview.items[tag.id], {colors: ['#111111', '#222222', '#333333'], steps: ['#111111', '#222222', '#333333'].map((color, step) => ({step, color}))});
+  Object.assign(editor.preview.items[motif.id], {colors: ['#c8a030'], steps: [], on_applique: {applique: tag.id, before_step: 2, chosen: false, ...place}});
+  editor.scene.load(editor.preview, project);
+  editor.scene.sync(project);
+  return {editor, tag, motif};
+}
+
+test('each step of an applique has a thread of its own', () => {
+  const {editor, tag} = openTag();
+  const threads = () => editor.item(tag.id).colors;
+  // both are white now, but only one of them gets another thread
+  click(Panel(), 'More for White');
+  app.popover.menu.find(({label}) => label === 'Don’t stitch this step').action();
+  assert.deepEqual(threads(), {'#111111': null, '#222222': '#f0f0f0'});
+  editor.undo();
+  const change = (where) => {
+    const [, second] = byClass(Panel(), 'thread-main');
+    second.props.onClick({currentTarget: element()});
+    const picker = app.popover.content();
+    assert.match(textOf(picker), /Everywhere Only this step/);
+    if (where) all(picker, ({props}) => props.role === 'radio' && props['aria-label'] === where)[0].props.onClick();
+    all(app.popover.content(), ({props}) => props.class === 'thread-dot' && props['aria-pressed'] === 'false')[0].props.onClick();
+  };
+  change();
+  assert.equal(threads()['#111111'], '#f0f0f0');
+  assert.notEqual(threads()['#222222'], '#f0f0f0');
+  editor.undo();
+  change('Everywhere');
+  assert.notEqual(threads()['#111111'], '#f0f0f0');
+  assert.equal(threads()['#111111'], threads()['#222222']);
+});
+
+test('when something on an applique is stitched can be seen and changed', () => {
+  const {editor, tag, motif} = openTag();
+  editor.select([tag.id]);
+  assert.equal(byClass(Panel(), 'when-stitched').length, 0);
+  editor.select([motif.id]);
+  assert.match(textOf(byClass(Panel(), 'when-stitched')), /^Stitched before thread 4 So it doesn’t go through the back/);
+  const open = () => button(Panel(), 'When it is stitched: before thread 4').props.onClick({currentTarget: element()});
+  open();
+  const {menu} = app.popover;
+  assert.deepEqual(menu.map(({label, heading}) => label || heading).filter(Boolean),
+    ['Choose for me', 'Stitch it before a step of “Tag”', 'Before 2, White', 'Before 4, Gray', 'After everything']);
+  assert.deepEqual(menu.filter(({checked}) => checked).map(({label}) => label), ['Choose for me']);
+  const choose = (label) => { menu.find((entry) => entry.label === label).action(); return editor.item(motif.id).before_step; };
+  assert.deepEqual(['Before 2, White', 'After everything', 'Choose for me'].map(choose), [1, 3, null]);
+  // nobody knows whether this one has a back
+  Object.assign(editor.preview.items[motif.id].on_applique, {before_step: null});
+  assert.match(textOf(byClass(Panel(), 'when-stitched')), /^Stitched after the design below it If the design gets a back, choose the step before that\.$/);
+});
+
 test('the steps at the machine say what to do with the fabric', async () => {
   answers['POST /api/export'] = () => ({file: 'Bear.pes', place: 'Downloads', safe_to_unplug: false, note: ''});
   openApplique(['Black', 'Black']);

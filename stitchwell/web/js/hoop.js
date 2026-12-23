@@ -156,7 +156,7 @@ function Layer(item, index, count) {
       openMenu({x: event.clientX, y: event.clientY}, itemMenu(editor.selected), name);
     },
   },
-  renaming === item.id ? h('div', {class: 'layer-main'}, h('span', {class: 'layer-picture', mount: thumbnail(item)}), h('input', {
+  renaming === item.id ? h('div', {class: 'layer-main'}, h('span', {class: 'layer-picture', style: {'background-color': editor.project.fabric_color}, mount: thumbnail(item)}), h('input', {
     type: 'text', class: 'layer-rename', value: name, 'aria-label': 'Name', ref: (input) => input?.select(),
     onPointerdown: (event) => event.stopPropagation(),
     onKeydown: (event) => {
@@ -181,7 +181,7 @@ function Layer(item, index, count) {
       app.stage.draw();
     },
     onDblclick: () => { renaming = item.id; app.update(); },
-  }, h('span', {class: 'layer-picture', mount: thumbnail(item)}), h('span', {class: 'layer-text'}, h('b', null, name), h('span', null, problem ? 'Has a problem' : item.hidden ? 'Not stitched' : kind))),
+  }, h('span', {class: 'layer-picture', style: {'background-color': editor.project.fabric_color}, mount: thumbnail(item)}), h('span', {class: 'layer-text'}, h('b', null, name), h('span', null, problem ? 'Has a problem' : item.hidden ? 'Not stitched' : kind))),
   IconButton({label: item.hidden ? `Show ${name}` : `Hide ${name}`, icon: item.hidden ? 'eyeOff' : 'eye', size: 18, class: classes('layer-eye', item.hidden && 'off'),
     onPointerdown: (event) => event.stopPropagation(), onClick: () => editor.hide([item], !item.hidden)}));
 }

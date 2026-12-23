@@ -78,6 +78,9 @@ FABRICS: List[Fabric] = [
            "Only soft caps fit a flat hoop. Keep the design below 45 mm high.", 500, 10000, "#6b7280"),
     Fabric("silk", "Silk / satin", 0.22, 0.44, 0.15, (90,), 0.7, "center", 1.0, 6, 6, "Tear-away, light, 2 layers", "", "75/11 sharp",
            "Needle holes stay forever, so test first. Avoid large areas.", 500, 8000, "#e9dfe6"),
+    # The fabric of a tag is a piece of cotton on top of the film, so what is stitched on it gets the values for cotton
+    Fabric("film", "Film only (lace, tags)", 0.20, 0.40, 0.20, (90,), 0.6, "center", 1.0, 7, 6, FILM + ", heavy, 2 layers", "", "75/11 embroidery",
+           "Hoop only the film, tight as a drum. Pieces of fabric go on top when the machine stops.", 550, 60000, "#b4c2c6"),
 ]
 
 

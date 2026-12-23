@@ -54,6 +54,8 @@ class Item:
     colors: Dict[str, Optional[str]] = field(default_factory=dict)
     # settings for this type of item, see PictureSettings and TextSettings
     settings: Dict[str, Any] = field(default_factory=dict)
+    # For something on an applique: the step of the applique before which it is stitched.  None: this is found out.
+    before_step: Optional[int] = None
 
 
 @dataclass

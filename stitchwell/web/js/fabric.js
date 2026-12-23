@@ -156,6 +156,12 @@ function sheen() {
   return (u, v) => 0.5 + (folds(u, v) - 0.5) * 0.14 + Math.sin(v * 128 * TAU) * 0.012 + (fine(u, v) - 0.5) * 0.05;
 }
 
+// Film has no threads, only a little dullness
+function smooth() {
+  const fine = smoothNoise(71, 192);
+  return (u, v) => 0.5 + (fine(u, v) - 0.5) * 0.035;
+}
+
 const PATTERNS = {
   cotton: () => plainWeave(40, 0.1, 0.2),
   tshirt: () => knit(20, 24, 0.24, 0.03),
@@ -169,6 +175,7 @@ const PATTERNS = {
   linen: () => plainWeave(26, 0.3, 0.26),
   cap: () => ribs(9, 0.24, 0.14),
   silk: sheen,
+  film: smooth,
 };
 
 const tiles = new Map();

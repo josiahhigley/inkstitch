@@ -174,6 +174,8 @@ class Service:
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
                 "colors": item.colors, "notes": item.notes, "errors": item.errors,
                 "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed, "part": parts.get(item_id),
+                "steps": [{"step": unit.step, "color": unit.source_color} for unit in _applique_units(result.stitched, item_id)],
+                "on_applique": asdict(result.stitched.on_applique[item_id]) if item_id in result.stitched.on_applique else None,
             } for item_id, item in result.stitched.items.items()},
         }
 
@@ -576,12 +578,14 @@ def blocks_to_json(blocks: List[MachineBlock]) -> List[Dict[str, Any]]:
 
 def _applique_steps(stitched: Stitched) -> Dict[str, List[int]]:
     """For each item which is an applique the entries of the steps which are stitched."""
-    steps = {}
-    for item in stitched.project.items:
-        units = stitched.items[item.id].units if item.id in stitched.items else []
-        if any(unit.stop for unit in units):
-            steps[item.id] = [unit.applique for unit in units if item.colors.get(unit.source_color, unit.color) is not None]
-    return steps
+    steps = {item.id: [unit.applique for unit in _applique_units(stitched, item.id)] for item in stitched.project.items if item.id in stitched.items}
+    return {item_id: entries for item_id, entries in steps.items() if entries}
+
+
+def _applique_units(stitched: Stitched, item_id: str) -> List[Unit]:
+    """The steps of an applique which are stitched, in their order.  Nothing for other items."""
+    colors = next(item.colors for item in stitched.project.items if item.id == item_id)
+    return [unit for unit in stitched.items[item_id].units if unit.covered is not None and colors.get(unit.source_color, unit.color) is not None]
 
 
 def _stats(blocks: List[MachineBlock], project: Project) -> checks.Stats:

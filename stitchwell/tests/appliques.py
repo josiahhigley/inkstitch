@@ -25,6 +25,17 @@ def satin_circle(radius: float, x: float = 0.0, y: float = 0.0, width: float = 3
     return center + points * (1 + sides * width / 2 / radius)[:, None]
 
 
+def oval(width: float, height: float, stitch: float = 2.0) -> np.ndarray:
+    return circle(1, stitch=4 * stitch / (width + height)) * [width / 2, height / 2]
+
+
+# A tag which is made in the hoop: where the fabric goes, what holds it, a decoration, what holds the fabric for the back, the edge of lace and
+# a line inside of it
+TAG: List[Tuple[str, List[np.ndarray]]] = [
+    ("#0a55a3", [oval(70, 46)]), ("#0e1f7c", [oval(69, 45)]), ("#878787", [oval(56, 34)]), ("#00673e", [np.concatenate([oval(70, 46)] * 2)]),
+    ("#ffd911", [np.concatenate([oval(70 + size, 46 + size, 1.0) for size in range(0, 12, 2)])]), ("#e49acb", [oval(62, 38, 1.0)])]
+
+
 def steps_bytes(steps: List[Tuple[str, List[np.ndarray]]], indexes: Sequence[int] = ()) -> bytes:
     """A PES file.  steps: the color and the lines of stitches in mm, indexes: the entries in the table of the machine"""
     pattern = pystitch.EmbPattern()

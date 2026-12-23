@@ -1,5 +1,6 @@
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from unittest import TestCase
@@ -15,7 +16,7 @@ from stitchwell.machine import APPLIQUE_ENTRIES, assign_machine_threads, block_t
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
-from .appliques import circle, satin_circle, steps_bytes
+from .appliques import TAG, circle, oval, satin_circle, steps_bytes
 
 
 def write_design(path: str, blocks: List, size: int = 100, stop: bool = False) -> None:
@@ -140,6 +141,108 @@ class EngineTest(TestCase):
             self.assertEqual(pattern.count_color_changes() + pattern.count_stitch_commands(pystitch.STOP), 2)
         bear.colors = red
         self.assertEqual(len(self.service.preview(Project(items=[bear, name]))["blocks"]), 3)
+
+    def order(self, *items: Item, **settings: object) -> List[str]:
+        """The names of what is stitched between the stops, the steps of tags have numbers"""
+        names = {item.id: item.name for item in items}
+        done: Dict[str, int] = {}
+        result = []
+        for block in self.service.preview(Project(items=list(items), **settings))["blocks"]:  # type: ignore[arg-type]
+            owners = sorted({run["item"] for run in block["runs"]}, key=lambda item_id: names[item_id])
+            done.update({owner: done.get(owner, 0) + 1 for owner in owners})
+            result.append(" ".join(f"{names[owner]}{done[owner]}" if names[owner].startswith("tag") else names[owner] for owner in owners))
+        return result
+
+    def tag(self, name: str = "tag", steps: Sequence[Tuple[str, List[np.ndarray]]] = TAG, **item: object) -> Item:
+        return replace(self.applique(f"tag{len(steps)}.pes", list(steps)), name=name, **item)  # type: ignore[arg-type]
+
+    def motif(self, radius: float = 6, colors: Sequence[str] = ("#c8a030",), **item: object) -> Item:
+        steps = [(color, [satin_circle(radius - 3 * number)]) for number, color in enumerate(colors)]
+        return replace(self.applique(f"motif{radius}{len(colors)}.pes", steps), name="motif", **item)  # type: ignore[arg-type]
+
+    def test_motif_on_a_tag_does_not_go_through_its_back(self) -> None:
+        # the fourth step holds the back
+        expected = ["tag1", "tag2", "tag3", "motif", "tag4", "tag5", "tag6"]
+        for changes in ({}, {"x": 20.0, "y": -50.0, "rotation": 90.0}, {"width": 60.0}, {"mirrored": True}):
+            for sort_colors in (True, False):
+                with self.subTest(changes=changes, sort_colors=sort_colors):
+                    tag = self.tag(**changes)
+                    motif = self.motif(x=tag.x, y=tag.y)
+                    self.assertEqual(self.order(tag, motif, sort_colors=sort_colors), expected)
+                    self.assertEqual(self.order(motif, tag, sort_colors=sort_colors), expected)
+        name = Item(type="text", name="name", settings={"text": "Leo", "font": "venezia", "height": 12})
+        self.assertEqual(self.order(self.tag(), name), ["tag1", "tag2", "tag3", "name", "tag4", "tag5", "tag6"])
+        self.assertEqual(self.order(self.tag(), self.motif(colors=("#c8a030", "#a08020"))), [*expected[:4], "motif", *expected[4:]])
+
+    def test_motif_which_has_to_be_on_top_of_the_tag(self) -> None:
+        last = ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "motif"]
+        # It would disappear below the edge, or it is not only on the fabric
+        self.assertEqual(self.order(self.tag(), self.motif(x=30)), last)
+        self.assertEqual(self.order(self.tag(), self.motif(x=38)), last)
+        # only its edge touches the line inside of the lace
+        self.assertEqual(self.order(self.tag(), self.motif(radius=8, x=22.5))[3], "motif")
+        # below the motif there is something else which can't be stitched so early
+        band = replace(self.applique("band.pes", [("#ed171f", [oval(120, 8, 1.0)])]), name="band")
+        self.assertEqual(self.order(self.tag(), band, self.motif()), [*last[:6], "band", "motif"])
+        # a second piece of fabric comes on top of the place of the motif
+        patch = [("#237f3a", [circle(12)]), ("#f64a8a", [circle(12)]), ("#ed171f", [satin_circle(12)])]
+        self.assertEqual(self.order(self.tag(steps=[*TAG, *patch]), self.motif())[-1], "motif")
+
+    def test_nobody_knows_whether_a_tag_without_decoration_has_a_back(self) -> None:
+        blank = [step for number, step in enumerate(TAG) if number != 2]
+        tag, motif = self.tag(steps=blank), self.motif()
+        self.assertEqual(self.order(tag, motif)[-1], "motif")
+        place = self.service.preview(Project(items=[tag, motif]))["items"][motif.id]["on_applique"]
+        self.assertEqual(place, {"applique": tag.id, "before_step": None, "chosen": False})
+
+    def test_when_a_motif_is_stitched_can_be_chosen(self) -> None:
+        tag, motif = self.tag(), self.motif()
+        for step in range(1, 6):
+            motif.before_step = step
+            for sort_colors in (True, False):
+                self.assertEqual(self.order(tag, motif, sort_colors=sort_colors).index("motif"), step)
+        motif.before_step = 6
+        self.assertEqual(self.order(tag, motif)[-1], "motif")
+        self.assertTrue(self.service.preview(Project(items=[tag, motif]))["items"][motif.id]["on_applique"]["chosen"])
+        # the step is not stitched, and the choice means nothing beside of the tag
+        motif.before_step = 3
+        tag.colors = {TAG[3][0]: None}
+        self.assertEqual(self.order(tag, motif), ["tag1", "tag2", "tag3", "motif", "tag4", "tag5"])
+        motif.y = 70
+        self.assertIsNone(self.service.preview(Project(items=[tag, motif]))["items"][motif.id]["on_applique"])
+
+    def test_copies_of_a_tag_are_made_at_the_same_time(self) -> None:
+        white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in TAG}
+        gold: Dict[str, Optional[str]] = {"#c8a030": "#c8a030"}
+        together = [f"tagA{number} tagB{number}" for number in range(1, 7)]
+        for colors in ({}, white):
+            first, second = (self.tag(name, y=y, colors=dict(colors)) for name, y in (("tagA", -40), ("tagB", 40)))
+            self.assertEqual(self.order(first, second), together)
+            motifs = [self.motif(y=item.y, colors=("#c8a030",)) for item in (first, second)]
+            for motif in motifs:
+                motif.colors = dict(gold)
+            self.assertEqual(self.order(first, second, *motifs), [*together[:3], "motif motif", *together[3:]])
+            self.assertEqual(self.order(first, motifs[0], second, motifs[1]), [*together[:3], "motif motif", *together[3:]])
+        # the machine stops for each step and only once for both tags
+        path = os.path.join(self.directory, "out.pes")
+        self.service.write(Project(items=[first, second]), path)
+        pattern = pystitch.read(path)
+        self.assertEqual(pattern.count_color_changes() + pattern.count_stitch_commands(pystitch.STOP), 5)
+        # the second one gets other threads for its edge
+        second.colors = {**white, TAG[4][0]: "#ed171f"}
+        self.assertEqual(self.order(first, second)[:4], together[:4])
+        self.assertEqual(self.order(first, second, sort_colors=False)[0], "tagA1")
+
+    def test_copies_which_can_not_be_made_at_the_same_time(self) -> None:
+        white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in TAG}
+        first, second = (self.tag(name, y=y, colors=dict(white)) for name, y in (("tagA", -10), ("tagB", 10)))
+        order = self.order(first, second)
+        self.assertLess(*(order.index(next(names for names in order if step in names)) for step in ("tagA6", "tagB2")))
+        # something lies on the first and below the second one
+        first.y, second.y = -40, 40
+        band = replace(self.applique("band.pes", [("#ed171f", [np.stack([np.zeros(40), np.linspace(-30, 30, 40)], axis=1)])]), name="band")
+        order = self.order(first, band, second)
+        self.assertGreater(order.index("band"), order.index("tagA6"))
 
     def test_no_stop_if_the_thread_changes_anyway(self) -> None:
         bear = self.applique("bear.pes", [("#000000", [circle(35)]), ("#0a55a3", [circle(35)])])

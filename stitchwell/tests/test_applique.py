@@ -9,11 +9,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from stitchwell.applique import CUT_OUT, PLACE, TRIM, UNKNOWN
+from stitchwell.applique import BACK, CUT_OUT, PLACE, TRIM, TRIM_IF_TOLD, UNKNOWN
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
-from .appliques import circle, satin_circle, steps_bytes
+from .appliques import TAG, circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 BLACK, BLUE, PINK, GREEN = "#000000", "#0a55a3", "#f64a8a", "#237f3a"
@@ -93,6 +93,19 @@ class HintTest(FolderTest):
                 ("a stop for another reason", [(BLACK, [LINE]), (BLACK, [EYES]), (PINK, [SATIN])], [UNKNOWN, "", ""])):
             with self.subTest(name=name):
                 self.assertEqual(self.hints(self.design(steps)), hints)
+
+    def test_tag_with_a_back(self) -> None:
+        self.assertEqual(self.hints(self.design(TAG)), [PLACE, TRIM_IF_TOLD, BACK, TRIM_IF_TOLD, "", ""])
+        # without a decoration the second line could also be for another reason
+        self.assertNotIn(BACK, self.hints(self.design([step for number, step in enumerate(TAG) if number != 2])))
+        # Without a step which holds the fabric nobody knows whether it is there already
+        self.assertNotIn(PLACE, self.hints(self.design([TAG[0], TAG[0], *TAG[1:]])))
+        # The back comes when everything on the front is finished, also what is not part of the design
+        motif = self.design([(PINK, [satin_circle(6)]), (GREEN, [satin_circle(3)])], name="motif")
+        self.assertEqual(self.hints(self.design(TAG), motif), [PLACE, TRIM_IF_TOLD, "", "", BACK, TRIM_IF_TOLD, "", ""])
+
+    def test_applique_with_a_decoration_has_no_back(self) -> None:
+        self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (BLUE, [LINE]), (GREEN, [EYES]), (PINK, [SATIN])])), [PLACE, TRIM, "", ""])
 
     def test_normal_designs_have_no_hint(self) -> None:
         (self.folder / "rose.pes").write_bytes(design_bytes(60, 60, [BLACK, PINK, BLUE], spacing=0.4))

@@ -22,8 +22,15 @@ export function threadSteps(session) {
   const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
   const steps = preview.blocks.flatMap((block, index) => {
     const uses = [];
+    let applique = false;
     for (const id of new Set(block.runs.map((run) => run.item))) {
       if (!present.has(id)) continue;
+      const step = appliqueStep(preview, id, index);
+      if (step) {
+        uses.push({item: id, source: step.color});
+        applique = true;
+        continue;
+      }
       for (const [source, thread] of scene.known.get(id)?.threads || []) if (thread === block.color) uses.push({item: id, source});
     }
     const changed = uses.map(({item}) => scene.changes?.get(item)?.get(block.color));
@@ -32,7 +39,7 @@ export function threadSteps(session) {
     if (!uses.length || color === null) return [];
     const first = preview.blocks.findIndex((other) => sameThread(other, block));
     return {
-      index, block, uses, color, hint: block.hint, sameAs: first < index ? first : undefined,
+      index, block, uses, applique, color, hint: block.hint, sameAs: first < index ? first : undefined,
       name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
       // looks: what it is called instead, see threadName
       shade: color === block.color ? block.shade || '' : '',
@@ -42,6 +49,15 @@ export function threadSteps(session) {
   });
   return steps;
 }
+
+// Which step of an applique is stitched in this block.  The machine stops between them, so there is only one.
+function appliqueStep(preview, id, index) {
+  const {steps} = preview.items[id] || {};
+  return steps?.length ? steps[stepBlocks(preview, id).indexOf(index)] : undefined;
+}
+
+// The numbers of the blocks which have stitches of an item
+export const stepBlocks = (preview, id) => preview.blocks.flatMap((block, index) => (block.runs.some((run) => run.item === id) ? index : []));
 
 export function hiddenColors(project) {
   return project.items.flatMap((item) => Object.entries(item.colors || {}).filter(([, thread]) => thread === null)
@@ -54,6 +70,9 @@ export function usesOf(steps, step, only = null) {
   const unique = new Map(uses.map((use) => [`${use.item} ${use.source}`, use]));
   return [...unique.values()].filter((use) => !only || only.has(use.item));
 }
+
+// Each step of an applique has a thread of its own, even if some of them are the same
+export const ownUses = (steps, step) => (step.applique ? step.uses : usesOf(steps, step));
 
 export function nearestThread(threads, color) {
   return threads.reduce((best, thread) => (colorDistance(thread.color, color) < colorDistance(best.color, color) ? thread : best));

@@ -19,7 +19,10 @@ export function resetPicker() {
 }
 
 const wordsOf = (text) => text.trim().toLowerCase().split(/\s+/).filter(Boolean);
-const search = (text) => sorted.filter((thread) => wordsOf(text).every((word) => `${thread.name} ${thread.number}`.toLowerCase().includes(word)));
+// “Red” comes before “Amber Red”
+const isExactly = (thread, text) => [thread.name.toLowerCase(), thread.number].includes(wordsOf(text).join(' '));
+const search = (text) => sorted.filter((thread) => wordsOf(text).every((word) => `${thread.name} ${thread.number}`.toLowerCase().includes(word)))
+  .sort((thread, other) => isExactly(other, text) - isExactly(thread, text));
 
 // The colors of the machine as a thread chart.  inUse: threads of this design, which cost no additional thread change.
 export function ThreadPicker({title, current, inUse = [], onPick, before = null, after = null}) {

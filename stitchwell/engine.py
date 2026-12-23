@@ -14,10 +14,12 @@ import logging
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from graphlib import CycleError, TopologicalSorter
+from typing import Callable, Dict, Hashable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import inkex
 import numpy as np
+import shapely
 from inkex import Color
 from lib.color_order import color_sorted_order
 from lib.elements import nodes_to_elements
@@ -34,6 +36,7 @@ from shapely.affinity import affine_transform, translate
 from shapely.geometry.base import BaseGeometry
 
 from . import lettering
+from .applique import Piece, pieces_of
 from .artwork import ArtShape, Artwork
 from .designs import Design, load_design
 from .fabrics import Fabric, get_fabric
@@ -47,6 +50,8 @@ logger = logging.getLogger(__name__)
 TRIM_DISTANCE_MM = 3.0
 # Every stitch knows its item by a tag
 ITEM_TAG = "item:"
+# So much of something on an applique may be covered by its edge, for example the tip of a leaf
+MAX_BELOW_EDGE = 0.15
 
 LEFT_OUT = "A small part could not be stitched and has been left out."
 
@@ -74,6 +79,20 @@ class Unit:
     applique: int = 0
     # the user has chosen the thread
     chosen: bool = False
+    # which step of its applique this is
+    step: int = 0
+    # what the stitches of a step of an applique cover, its geometry is everything inside of its lines
+    covered: Optional[BaseGeometry] = None
+
+
+@dataclass
+class OnApplique:
+    """When something is stitched which lies on an applique."""
+    applique: str
+    # before this step of the applique, None: when it is finished
+    before_step: Optional[int] = None
+    # the user has decided about it
+    chosen: bool = False
 
 
 @dataclass
@@ -88,6 +107,8 @@ class StitchedItem:
     grade: str = ""
     advice: str = ""
     background_removed: bool = False
+    # the pieces of fabric of an applique, their areas are in pixels of the document
+    pieces: List[Piece] = field(default_factory=list)
 
     @property
     def colors(self) -> List[str]:
@@ -103,6 +124,8 @@ class Stitched:
     items: Dict[str, StitchedItem] = field(default_factory=dict)
     # everything in stitching order, see arrange
     units: List[Unit] = field(default_factory=list)
+    # for each item which lies on an applique when it is stitched
+    on_applique: Dict[str, OnApplique] = field(default_factory=dict)
 
 
 # Turns the picture of an item into artwork.  It is passed in, because it needs the uploaded files.
@@ -124,7 +147,7 @@ class Engine:
         for item in project.items:
             if not item.hidden:
                 result.items[item.id] = self.stitch_item(item, get_fabric(project.fabric))
-        result.units = arrange(project, result.items)
+        result.units = arrange(project, result.items, result.on_applique)
         groups: List[StitchGroup] = []
         for unit in result.units:
             unit_groups = _placed_groups(unit)
@@ -172,7 +195,10 @@ class Engine:
         scale = item.width / design.width if item.width and design.width else 1.0
         result.natural_size = (design.width, design.height)
         result.size = (design.width * scale, design.height * scale)
-        result.units = _design_units(item, design, _placement(item) @ inkex.Transform(scale=scale * PIXELS_PER_MM))
+        placement = _placement(item) @ inkex.Transform(scale=scale * PIXELS_PER_MM)
+        result.units = _design_units(item, design, placement)
+        if design.applique:
+            result.pieces = [replace(piece, area=_transformed(piece.area, placement)) for piece in pieces_of(design.blocks)]
 
     def _stitch_text(self, item: Item, fabric: Fabric, result: StitchedItem) -> None:
         text = lettering.stitch(text_settings(item), fabric, _placement(item))
@@ -206,11 +232,15 @@ def _new_group(transform: inkex.Transform) -> inkex.Group:
     return group
 
 
-def arrange(project: Project, items: Mapping[str, StitchedItem]) -> List[Unit]:
-    """The units of all items at their places, with their threads and in stitching order."""
+def arrange(project: Project, items: Mapping[str, StitchedItem], on_applique: Optional[Dict[str, OnApplique]] = None) -> List[Unit]:
+    """The units of all items at their places, with their threads and in stitching order.
+
+    on_applique: here it tells about the items which lie on an applique
+    """
     units = [unit for item in project.items if item.id in items for unit in _place(items[item.id], item)]
     _share_threads(units, SHARE_DISTANCES.get(project.share_threads, 0.0))
-    units = _in_stitching_order(_fabric_first(units), project.sort_colors)
+    found: Dict[str, OnApplique] = {} if on_applique is None else on_applique
+    units = _in_stitching_order(_fabric_first(units, items, found), project.sort_colors, found)
     _find_stops(units)
     return units
 
@@ -231,8 +261,13 @@ def _place(stitched_item: StitchedItem, item: Item) -> List[Unit]:
         color = item.colors[source] if chosen else unit.color
         if color is not None:
             units.append(replace(unit, item=item, color=color.lower(), chosen=chosen, applique=0 if chosen else unit.applique,
-                                 geometry=translate(unit.geometry, item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)))
+                                 geometry=_moved(unit.geometry, item), covered=unit.covered and _moved(unit.covered, item)))
     return units
+
+
+def _moved(area: BaseGeometry, item: Item) -> BaseGeometry:
+    """From the center of the hoop to the place of the item"""
+    return translate(area, item.x * PIXELS_PER_MM, item.y * PIXELS_PER_MM)
 
 
 def _placed_groups(unit: Unit) -> List[StitchGroup]:
@@ -255,20 +290,25 @@ def _placed_groups(unit: Unit) -> List[StitchGroup]:
 def _design_units(item: Item, design: Design, placement: inkex.Transform) -> List[Unit]:
     matrix = np.array(placement.matrix)
     units = []
-    for block in design.blocks:
+    for step, block in enumerate(design.blocks):
         groups = []
         for run in block.runs:
             points = run.points @ matrix[:, :2].T + matrix[:, 2]
             groups.append(StitchGroup(color=Color(block.color), stitches=[Point(x, y) for x, y in points],
                                       trim_after=run.trim))
         groups[-1].trim_after = False
-        geometry = affine_transform(block.area, [*matrix[:, :2].ravel(), *matrix[:, 2]])
+        unit = Unit(item, block.color, block.color, _transformed(block.area, placement), groups=groups)
         if design.applique:
+            unit.stop, unit.applique, unit.step, unit.covered = step < len(design.blocks) - 1, block.applique, step, unit.geometry
             # a piece of fabric will cover everything inside of the lines
-            geometry = geometry.convex_hull
-        units.append(Unit(item, block.color, block.color, geometry, groups=groups, stop=design.applique and block is not design.blocks[-1],
-                          applique=block.applique))
+            unit.geometry = unit.geometry.convex_hull
+        units.append(unit)
     return units
+
+
+def _transformed(area: BaseGeometry, transform: inkex.Transform) -> BaseGeometry:
+    matrix = np.array(transform.matrix)
+    return affine_transform(area, [*matrix[:, :2].ravel(), *matrix[:, 2]])
 
 
 def _text_units(item: Item, text: lettering.StitchedText) -> List[Unit]:
@@ -343,41 +383,117 @@ def _share_threads(units: List[Unit], max_distance: float) -> None:
             unit.color = "#%02x%02x%02x" % replacement
 
 
-def _fabric_first(units: List[Unit]) -> List[Unit]:
+def _fabric_first(units: List[Unit], items: Mapping[str, StitchedItem], on_applique: Dict[str, OnApplique]) -> List[Unit]:
     """What is stitched inside of an applique before it is made disappears below the piece of fabric.  So it comes after the applique,
-    even if it is further down in the project."""
-    for item_id in dict.fromkeys(unit.item.id for unit in units if unit.stop):
-        steps = [index for index, unit in enumerate(units) if unit.item.id == item_id]
-        hidden = [index for index in range(steps[0]) if any(units[step].geometry.contains(units[index].geometry) for step in steps)]
-        order = [index for index in range(steps[-1] + 1) if index not in hidden] + hidden
-        units = [units[index] for index in order] + units[steps[-1] + 1:]
+    even if it is further down in the project.  But a back of the applique must not be stitched on, so sometimes it comes in between."""
+    for item_id in dict.fromkeys(unit.item.id for unit in units if unit.covered is not None):
+        numbers = [number for number, unit in enumerate(units) if unit.item.id == item_id]
+        steps = [units[number] for number in numbers]
+        first, last = numbers[0], numbers[-1]
+        hidden = {number for number in range(first) if any(step.geometry.contains(units[number].geometry) for step in steps)}
+        waiting = [*sorted(hidden), *range(last + 1, len(units))]
+        early: Dict[int, int] = {}
+        for other_id in dict.fromkeys(units[number].item.id for number in waiting):
+            others = [number for number, unit in enumerate(units) if unit.item.id == other_id]
+            place = _place_on_applique([units[number] for number in others], steps, items[item_id].pieces)
+            if place is None or not set(others) <= set(waiting):
+                continue
+            below = [units[number].geometry for number in waiting if number < others[0] and number not in early]
+            if not place.chosen and any(geometry.intersects(units[number].geometry) for geometry in below for number in others):
+                # it lies on something else which is stitched later
+                place.before_step = None
+            on_applique[other_id] = place
+            if place.before_step is not None:
+                early.update(dict.fromkeys(others, place.before_step))
+        order: List[int] = []
+        for number in range(last + 1):
+            if number in numbers:
+                order += [other for other, step in early.items() if step <= units[number].step and other not in order]
+            if number not in hidden:
+                order.append(number)
+        order += [number for number in [*early, *waiting] if number not in order]
+        units = [units[number] for number in dict.fromkeys(order)]
     return units
 
 
-def _in_stitching_order(units: List[Unit], sort_colors: bool) -> List[Unit]:
+def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece]) -> Optional[OnApplique]:
+    """When an item has to be stitched which lies on an applique.  None: it doesn't."""
+    applique = steps[0].item
+    everything = shapely.union_all([unit.geometry for unit in units])
+    if not shapely.union_all([step.geometry for step in steps]).convex_hull.contains(everything):
+        return None
+    chosen = units[0].item.before_step
+    if chosen is not None:
+        return OnApplique(applique.id, chosen if chosen <= steps[-1].step else None, True)
+    below = [(replace(piece, area=_moved(piece.area, applique))) for piece in pieces]
+    before = min((piece.finish_before for piece in below if piece.finish_before is not None and piece.area.contains(everything)), default=None)
+    if before is not None:
+        later = shapely.union_all([step.covered for step in steps if step.step >= before])
+        # another piece of fabric or a lot of stitches would come on top of it
+        if (any(piece.step >= before and piece.area.intersects(everything) for piece in below)
+                or later.intersection(everything).area > MAX_BELOW_EDGE * everything.area):
+            before = None
+    return OnApplique(applique.id, before)
+
+
+def _in_stitching_order(units: List[Unit], sort_colors: bool, on_applique: Mapping[str, OnApplique]) -> List[Unit]:
     if len(units) < 2:
         return units
-    must_follow = _must_follow(units)
-    order = list(range(len(units)))
+    must_follow = _must_follow(units, on_applique)
+    bundles = _same_steps(units, must_follow) if sort_colors else [[index] for index in range(len(units))]
+    follows = _between_bundles(bundles, must_follow)
+    order = list(range(len(bundles)))
     if sort_colors:
-        order = color_sorted_order([(unit.color, unit.color) for unit in units], must_follow)
-    order = _shorten_travel(units, order, must_follow)
-    return [units[index] for index in order]
+        order = color_sorted_order([(units[bundle[0]].color,) * 2 for bundle in bundles], follows)
+    return [units[index] for index in _shorten_travel(units, bundles, order, follows)]
+
+
+def _same_steps(units: List[Unit], must_follow: List[Set[int]]) -> List[List[int]]:
+    """Two copies of an applique are made at the same time: first their lines, then all pieces of fabric are laid down, and so on.  So the
+    same steps are stitched one after another, and the machine stops only once for them."""
+    bundles: Dict[Hashable, List[int]] = {}
+    for index, unit in enumerate(units):
+        bundles.setdefault(index if unit.covered is None else (unit.item.file, unit.step, unit.color), []).append(index)
+    result = list(bundles.values())
+    # If one copy lies on the other one, or something is stitched between them, it isn't possible
+    return result if _can_be_ordered(_between_bundles(result, must_follow)) else [[index] for index in range(len(units))]
+
+
+def _between_bundles(bundles: List[List[int]], must_follow: List[Set[int]]) -> List[Set[int]]:
+    number = {index: number for number, bundle in enumerate(bundles) for index in bundle}
+    # inside of a bundle the units keep their order
+    return [{number[other] for index in bundle for other in must_follow[index]} - {own} for own, bundle in enumerate(bundles)]
+
+
+def _can_be_ordered(follows: List[Set[int]]) -> bool:
+    try:
+        list(TopologicalSorter(dict(enumerate(follows))).static_order())
+    except CycleError:
+        return False
+    return True
 
 
 def _find_stops(units: List[Unit]) -> None:
     """The machine stops for another thread anyway.  Between steps of an applique with the same thread it has to be told."""
+    pairs = list(zip(units, units[1:]))
+    changes = {index for index, (unit, next_unit) in enumerate(pairs) if unit.color != next_unit.color}
+    # the machine shows these as steps of their own
+    marked = {index for index, (unit, next_unit) in enumerate(pairs) if unit.applique or next_unit.applique}
+    stops: Set[int] = set()
+    waits = []
     for index, unit in enumerate(units):
-        following = units[index + 1:]
-        if unit.stop:
-            next_step = next((number for number, other in enumerate(following) if other.item is unit.item), None)
-            unit.stop = next_step is not None and all(other.color == unit.color for other in following[:next_step + 1])
-        if following and (unit.applique or following[0].applique):
-            # the machine shows it as a step of its own
-            unit.stop = True
+        next_step = next((number for number in range(index + 1, len(units)) if units[number].item is unit.item), None)
+        if unit.stop and next_step is not None:
+            waits.append((next_step, index))
+    # As late as possible, then one stop is enough for the steps of all copies
+    for next_step, index in sorted(waits):
+        if not any(index <= number < next_step for number in changes | marked | stops):
+            stops.add(next_step - 1)
+    for index, unit in enumerate(units):
+        unit.stop = index in stops or index in marked
 
 
-def _must_follow(units: List[Unit]) -> List[Set[int]]:
+def _must_follow(units: List[Unit], on_applique: Mapping[str, OnApplique]) -> List[Set[int]]:
     """For each unit the units which have to be stitched before, because it lies on top of them."""
     must_follow = shapes_below([unit.geometry for unit in units], OVERLAP_MM * PIXELS_PER_MM)
     # The steps of an applique stay in their order
@@ -386,27 +502,43 @@ def _must_follow(units: List[Unit]) -> List[Set[int]]:
             for later in range(index + 1, len(units)):
                 if units[later].item is unit.item:
                     must_follow[later].add(index)
+        place = on_applique.get(unit.item.id)
+        if place and place.before_step is not None:
+            for number, step in enumerate(units):
+                if step.item.id == place.applique:
+                    if step.step >= place.before_step:
+                        must_follow[number].add(index)
+                    elif place.chosen:
+                        must_follow[index].add(number)
     return must_follow
 
 
-def _shorten_travel(units: List[Unit], order: List[int], must_follow: List[Set[int]]) -> List[int]:
+def _shorten_travel(units: List[Unit], bundles: List[List[int]], order: List[int], follows: List[Set[int]]) -> List[int]:
     """Always go to the closest unit of the same color.  This saves trims and doesn't cost thread changes."""
     result: List[int] = []
     done: Set[int] = set()
-    position = None
+    position: Optional[BaseGeometry] = None
+
+    def distance(index: int) -> float:
+        return units[index].geometry.distance(position) if position is not None else 0.0
+
     start = 0
     while start < len(order):
         end = start
-        while end < len(order) and units[order[end]].color == units[order[start]].color:
+        while end < len(order) and units[bundles[order[end]][0]].color == units[bundles[order[start]][0]].color:
             end += 1
         waiting = order[start:end]
         while waiting:
-            ready = [index for index in waiting if must_follow[index] <= done] or waiting[:1]
-            index = ready[0] if position is None else min(ready, key=lambda i: units[i].geometry.distance(position))
-            waiting.remove(index)
-            done.add(index)
-            result.append(index)
-            position = units[index].geometry.centroid
+            ready = [number for number in waiting if follows[number] <= done] or waiting[:1]
+            number = min(ready, key=lambda number: min(distance(index) for index in bundles[number]))
+            waiting.remove(number)
+            done.add(number)
+            bundle = list(bundles[number])
+            while bundle:
+                index = min(bundle, key=distance)
+                bundle.remove(index)
+                result.append(index)
+                position = units[index].geometry.centroid
         start = end
     return result
 
