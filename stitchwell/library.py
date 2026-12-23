@@ -48,6 +48,8 @@ COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 SOURCE_COLOR = re.compile(r"#[0-9a-fA-F]{6}(/\d{1,3})?")
 MAX_ITEMS = 300
 MAX_SETTINGS_BYTES = 1_000_000
+# More than the page allows
+MAX_NOTE_LENGTH = 500
 # Files nobody has used for so long are deleted
 UNUSED_DAYS = 60
 PROJECT_PICTURE_SIZE = 480
@@ -103,6 +105,7 @@ def _check_item(item: Item) -> None:
     # Sizes nobody can stitch are saved, too: service.py tells what is wrong with this item
     _expect(all(_is_number(value, -1e5, 1e5) for value in (item.x, item.y, item.rotation)) and _is_number(item.width, 0, 1e5))
     _expect(all(SOURCE_COLOR.fullmatch(source) and (color is None or COLOR.fullmatch(color)) for source, color in item.colors.items()))
+    _expect(all(SOURCE_COLOR.fullmatch(source) and isinstance(note, str) and len(note) <= MAX_NOTE_LENGTH for source, note in item.notes.items()))
     _expect(item.before_step is None or isinstance(item.before_step, int) and not isinstance(item.before_step, bool))
     settings = item.settings
     _expect(isinstance(settings, dict) and len(json.dumps(settings)) < 100_000)

@@ -52,6 +52,8 @@ class Item:
     hidden: bool = False
     # the thread for each original color of the item: {"#ff0000": "#c70156"}.  None: do not stitch this color.
     colors: Dict[str, Optional[str]] = field(default_factory=dict)
+    # what somebody has written about the stops for these colors, for example which fabric comes next: {"#ff0000": "gingham, not the cream"}
+    notes: Dict[str, str] = field(default_factory=dict)
     # settings for this type of item, see PictureSettings and TextSettings
     settings: Dict[str, Any] = field(default_factory=dict)
     # For something on an applique: the step of the applique before which it is stitched.  None: this is found out.
@@ -61,6 +63,10 @@ class Item:
         """The entry of colors for a color of the original, None: it keeps its own thread.  When several steps of an applique have the same
         color, each of them has a name of its own like "#ffffff/2".  An entry for "#ffffff" is for all of them."""
         return next((key for key in (color, color.partition("/")[0]) if key in self.colors), None)
+
+    def note_of(self, color: str) -> str:
+        """The note about a color of the original, or "".  As with threads, one for "#ffffff" is for all steps with this color."""
+        return self.notes.get(color, self.notes.get(color.partition("/")[0], ""))
 
 
 @dataclass

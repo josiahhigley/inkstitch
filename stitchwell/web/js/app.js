@@ -17,7 +17,7 @@ import {refreshCanvases} from './snapshot.js';
 import {Stage} from './stage.js';
 import {chooseFiles, StartScreen} from './start.js';
 import {app, setSetting, unit} from './state.js';
-import {Button, closeDialog, closePopover, DialogHost, isSecondClick, openDialog, openMenu, PAIR, placePopover, PopoverHost, SewingLine, toast, ToastHost} from './ui.js';
+import {Button, cancelPopover, closeDialog, closePopover, DialogHost, isSecondClick, openDialog, openMenu, PAIR, placePopover, PopoverHost, SewingLine, toast, ToastHost} from './ui.js';
 import {isMac, MM_PER_INCH} from './util.js';
 
 const root = document.getElementById('app');
@@ -146,7 +146,7 @@ window.addEventListener('keydown', (event) => {
   const command = isMac ? event.metaKey : event.ctrlKey || event.metaKey;
   if (key === 'Escape') {
     if (app.stage.cancel()) event.preventDefault();
-    else if (app.popover) closePopover();
+    else if (app.popover) cancelPopover();
     else if (app.dialog) closeDialog();
     else if (app.player.active) app.player.close();
     else if (app.stage.tool !== 'select') app.stage.setTool('select');

@@ -7,7 +7,7 @@
 // the result will be.
 
 import {app, threadOf} from './state.js';
-import {capital, colorDistance} from './util.js';
+import {capital, colorDistance, noteOf} from './util.js';
 
 // The steps of an applique from Brother's software have names of their own, even if something else has the same color,
 // and nobody can look for a thread with such a name
@@ -19,7 +19,7 @@ const sameThread = (block, other) => block.color === other.color && block.machin
 export function threadSteps(session) {
   const {preview, scene, project} = session;
   if (!preview) return [];
-  const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
+  const present = new Map(project.items.filter((item) => !item.hidden).map((item) => [item.id, item]));
   const steps = preview.blocks.flatMap((block, index) => {
     const uses = [];
     let applique = false;
@@ -44,11 +44,28 @@ export function threadSteps(session) {
       // looks: what it is called instead, see threadName
       shade: color === block.color ? block.shade || '' : '',
       looks: color === block.color ? capital(block.looks || '') : '',
+      notes: notesAbout(uses, present, preview),
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
   });
   return steps;
 }
+
+// What somebody has written about the things in a row, each note once.  about: which of them it is for if it isn't for all, because the wrong
+// fabric on a tag ruins it.  service.notes_of does the same for the sheet.
+function notesAbout(uses, items, preview) {
+  const owners = new Map();
+  const place = ({item}) => items.get(item);
+  // Copies take turns, so that the way is short.  The notes have the same order at every stop.
+  for (const {item, source} of [...uses].sort((a, b) => place(a).y - place(b).y || place(a).x - place(b).x)) {
+    const text = noteOf(items.get(item), source);
+    if (text) owners.set(text, (owners.get(text) || new Set()).add(item));
+  }
+  return [...owners].map(([text, some]) => ({text, about: some.size < countItems(uses) ? calledIn(preview, some) : ''}));
+}
+
+export const countItems = (uses) => new Set(uses.map(({item}) => item)).size;
+export const calledIn = (preview, ids) => [...ids].map((id) => preview.items[id].called).join(' and ');
 
 // Which step of an applique is stitched in this block.  The machine stops between them, so there is only one.
 function appliqueStep(preview, id, index) {

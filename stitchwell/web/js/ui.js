@@ -128,9 +128,11 @@ export function SewingLine(done = null) {
 
 let opener = null;
 
-// anchor: an element or {x, y}.  around: an element with the anchor in it, then the popover is beside that
+// anchor: an element or {x, y}, around: an element with the anchor in it, then the popover is beside that, onClose: keeps what was typed
 export function openPopover(popover) {
   if (!app.popover) opener = document.activeElement;
+  // something may have been typed into the one before
+  app.popover?.onClose?.();
   app.popover = {side: 'bottom', opened: performance.now(), ...popover};
   app.update();
 }
@@ -145,10 +147,18 @@ export function closePopover(focusBack = true) {
   app.update();
 }
 
+// Esc leaves everything as it was, wherever the focus is
+export function cancelPopover() {
+  if (app.popover) app.popover.onClose = null;
+  closePopover();
+}
+
 export function placePopover() {
   const element = document.querySelector('.popover');
   if (!element || !app.popover) return;
   const {anchor, side, around = anchor} = app.popover;
+  // new stitches can replace the row to which it belongs, then it stays where it is
+  if (anchor instanceof Element && !around.isConnected && element.style.left) return;
   const target = anchor instanceof Element ? around.getBoundingClientRect() : {left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0};
   const {offsetWidth: width, offsetHeight: height} = element;
   const [gap, edge] = [anchor instanceof Element ? 8 : 2, 10];

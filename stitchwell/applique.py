@@ -189,10 +189,7 @@ def stop_hints(blocks: Sequence[MachineBlock], appliques: Mapping[str, Sequence[
             if hints_of_step:
                 found[number].setdefault(item_id, set()).update(hints_of_step)
     several_backs = sum(any(BACK in hints for hints in items.values()) for items in found) > 1
-    if is_turned:
-        # like machine.turned: somebody looks at the hoop, not at the screen
-        places = {item_id: np.array([-y, x]) for item_id, (x, y) in places.items()}
-    called = _told_apart(names, places, " in the hoop" if is_turned else "")
+    called = _told_apart(names, places, is_turned)
     # after the last block the machine is finished
     return [_one_hint(items, block.stop, called, several_backs) if number < len(blocks) else ""
             for number, (block, items) in enumerate(zip(blocks, found), 1)]
@@ -219,8 +216,17 @@ def _one_hint(found: Mapping[str, Set[str]], stop: bool, names: Mapping[str, str
     return ". ".join(text[0].upper() + text[1:] for text in texts)
 
 
-def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray], where_it_is: str = "") -> Dict[str, str]:
+def called_in_notes(names: Mapping[str, str], centers: Mapping[str, Tuple[float, float]], is_turned: bool) -> Dict[str, str]:
+    """What things in the hoop are called if a note isn't about all of them: “Tag”, or the upper “Tag” if there are two of them"""
+    told_apart = _told_apart(names, {item_id: np.array(center) for item_id, center in centers.items()}, is_turned)
+    return {item_id: name or f"one “{_short(names[item_id])}”" for item_id, name in told_apart.items()}
+
+
+def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray], is_turned: bool) -> Dict[str, str]:
     """What the appliques are called in hints.  Each needs a name of its own, because a back under the wrong one ruins it."""
+    if is_turned:
+        # like machine.turned: somebody looks at the hoop, not at the screen
+        places = {item_id: np.array([-y, x]) for item_id, (x, y) in places.items()}
     called = {item_id: _short(names[item_id]) for item_id in places if names.get(item_id)}
     for same in _same_names(called):
         # the files of a set are often different only at the end
@@ -228,7 +234,7 @@ def _told_apart(names: Mapping[str, str], places: Mapping[str, np.ndarray], wher
     result = {item_id: f"“{name}”" for item_id, name in called.items()}
     for same in _same_names(called):
         where = _where([places[item_id] for item_id in same])
-        result.update({item_id: f"the {word} “{called[item_id]}”{where_it_is}" if len(set(where)) == len(same) else ""
+        result.update({item_id: f"the {word} “{called[item_id]}”{' in the hoop' if is_turned else ''}" if len(set(where)) == len(same) else ""
                        for item_id, word in zip(same, where)})
     return result
 

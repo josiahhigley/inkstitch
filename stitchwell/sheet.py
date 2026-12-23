@@ -10,13 +10,13 @@ The picture has the real size, so it can be cut out and laid on the fabric to fi
 
 from base64 import b64encode
 from html import escape
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .checks import Stats, must_be_turned, whole_mm
 from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name
-from .service import Result, blocks_to_json
+from .service import Result, blocks_to_json, notes_of
 from .thread_words import thread_words
 from .units import duration, in_unit
 
@@ -30,6 +30,8 @@ PICTURE_MARGIN_MM = 3.0
 MAX_ROWS_AND_RECIPE = 15
 MAX_ROWS = 21
 MAX_ROWS_WIDE = 12
+# the one in icons.js
+PENCIL = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.9 4.1l3 3-8.6 8.6-3.8.8.8-3.8zM10.9 6.1l3 3"/></svg>'
 
 STYLE = """
 @page { size: portrait; margin: 9mm 12mm; }
@@ -58,7 +60,7 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads { list-style: none; margin: 0 0 4mm; padding: 0; }
 .wide .threads { columns: 3; column-gap: 7mm; }
 .threads li { display: flex; gap: 2mm; align-items: center; padding: 1mm 0; border-bottom: 0.15mm solid #d9d4ca; break-inside: avoid; }
-.threads .number { width: 5mm; text-align: right; font-variant-numeric: tabular-nums; color: #57534c; }
+.threads .number { flex: none; width: 5mm; text-align: right; font-variant-numeric: tabular-nums; color: #57534c; }
 .threads .swatch { width: 7mm; height: 7mm; border-radius: 1mm; border: 0.2mm solid #0005; flex: none; }
 .threads b { display: block; font-weight: 600; line-height: 1.2; }
 .note { margin: 0 0 1mm; color: #57534c; font-size: 8pt; line-height: 1.25; }
@@ -68,7 +70,12 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .compact .threads li div { display: flex; flex: 1; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 2mm; }
 .compact .threads small span { display: none; }
 .threads small.hint { color: #1f1d1a; font-weight: 600; }
-.compact .threads small.hint, .compact .threads small.remark { flex-basis: 100%; }
+/* in her own words */
+.threads small.own { color: #1f1d1a; font-style: italic; padding-left: 3.6mm; position: relative; overflow-wrap: anywhere; }
+.threads small.own i { color: #57534c; font-style: normal; }
+.threads small.own svg { position: absolute; left: 0; top: 0.3mm; width: 2.9mm; height: 2.9mm; fill: none; stroke: currentColor; stroke-width: 1.5;
+  stroke-linecap: round; stroke-linejoin: round; }
+.compact .threads small.hint, .compact .threads small.remark, .compact .threads small.own { flex-basis: 100%; }
 .fabric { display: grid; grid-template-columns: auto 1fr; gap: 0.8mm 3mm; margin: 0; }
 .wide .fabric { grid-template-columns: auto 1fr auto 1fr; }
 .fabric dt { color: #57534c; } .fabric dd { margin: 0; }
@@ -81,11 +88,12 @@ def color_sheet(result: Result, unit: str = "in") -> str:
     project, stats = result.stitched.project, result.stats
     fabric = get_fabric(project.fabric)
     blocks = blocks_to_json(result.blocks)
-    rows = len(blocks) + sum(1 for block, hint in zip(blocks, result.hints) if hint or block["looks"] or block["shade"])
+    notes = notes_of(result)
+    rows = len(blocks) + sum(1 for block, hint in zip(blocks, result.hints) if hint or block["looks"] or block["shade"]) + sum(map(len, notes))
     wide = stats.width + 2 * PICTURE_MARGIN_MM > NARROW_MM
     layout = ("wide" if wide else "") + (" compact" if rows > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
-    threads = f"<h2>Threads in order</h2>{_about_numbers(result)}<ol class=\"threads\">{''.join(_threads(blocks, result.hints, unit))}</ol>"
+    threads = f"<h2>Threads in order</h2>{_about_numbers(result)}<ol class=\"threads\">{''.join(_threads(blocks, result.hints, notes, unit))}</ol>"
     recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats, unit)}</dl>"
     left, side = ("", threads + recipe) if wide or rows <= MAX_ROWS_AND_RECIPE else (recipe, threads)
     turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
@@ -116,10 +124,10 @@ def _picture(result: Result) -> str:
             f'<img alt="" src="data:image/png;base64,{b64encode(image).decode()}">{marks}</div>')
 
 
-def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[str]:
+def _threads(blocks: List[Dict[str, Any]], hints: List[str], notes: List[List[Tuple[str, str]]], unit: str) -> List[str]:
     rows = []
     previous: Dict[str, Any] = {}
-    for index, (block, hint) in enumerate(zip(blocks, hints)):
+    for index, (block, hint, own) in enumerate(zip(blocks, hints, notes)):
         name = block["machine_name"]
         detail = f"{block['stitches']:,}<span> stitches, {_thread_length(block['thread_length'], unit)}</span>"
         if previous.get("stop"):
@@ -134,9 +142,15 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
                     f'<div><b>{escape(title)}</b><small>{detail}</small>'
                     + (f'<small class="remark">{remark}</small>' if remark else "")
-                    + (f'<small class="hint">{escape(hint)}</small>' if hint else "") + '</div></li>')
+                    + (f'<small class="hint">{escape(hint)}</small>' if hint else "")
+                    + "".join(_own_words(about, note) for about, note in own) + '</div></li>')
         previous = block
     return rows
+
+
+def _own_words(about: str, note: str) -> str:
+    label = f"<i>{escape(_upper(about))}:</i> " if about else ""
+    return f'<small class="own">{PENCIL}{label}{escape(note)}</small>'
 
 
 def _about_numbers(result: Result) -> str:

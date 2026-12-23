@@ -183,6 +183,15 @@ function paintThreads() {
   session.scene.sync(project);
 }
 
+// Another font can have other colors, then a note goes on with the thread in the same place
+function keptNotes({id, notes = {}}) {
+  const [before, now] = [app.editor, draft.session].map(({preview}) => sourcesOf(preview?.items[id]).filter((source) => source !== FRAME_COLOR));
+  const places = Object.entries(notes).map(([source, note]) => [now[before.indexOf(source)], source, note]);
+  // the ones whose thread is gone come first, so they never replace another one
+  places.sort(([a], [b]) => Boolean(a) - Boolean(b));
+  return Object.fromEntries(places.map(([place, source, note]) => [place || source, note]));
+}
+
 // The height is the best one for the font, until another one was chosen
 const heightFor = (font) => round(clamp(draft.height || font.size || textSettings(letter()).height, font.min, font.max), 1);
 
@@ -224,6 +233,7 @@ async function finish() {
     setSetting('small_letters', Boolean(settings.small_letters));
   }
   setSetting('text_thread', draft.threads[0] || null);
+  const notes = isNew ? {} : keptNotes(original);
   const known = session.problem ? null : session.scene.known.get(id);
   closeDialog();
   if (isNew && !app.editor) startProject();
@@ -237,7 +247,7 @@ async function finish() {
     app.stage.setTool('select');
     openHoop();
   } else {
-    app.editor.editText(original.id, {settings, colors});
+    app.editor.editText(original.id, {settings, colors, notes});
   }
 }
 
