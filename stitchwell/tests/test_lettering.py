@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+import tracemalloc
 from pathlib import Path
 from time import process_time
 from typing import List
@@ -300,12 +301,47 @@ class HandStitchedTest(TestCase):
         plus = points(stitched("+", font="sacramarif", height=14, line="bold"))
         self.assertGreater(np.ptp(plus, axis=0).min(), 4.5)
 
+    def test_dots_and_accents_of_sacramento(self) -> None:
+        """Dots which are drawn in one go with the letter would be a scribble, and the roof of â is not a dot."""
+        def parts(character: str) -> List[np.ndarray]:
+            text = stitched(character, font="sacramarif", height=20, line="bold")
+            return [np.array([(stitch.x, stitch.y) for stitch in group.stitches]) / PIXELS_PER_MM for group in text.layers[0].groups]
+
+        for character in "ëöäü":
+            above = [part for part in parts(character) if part[:, 1].max() < -2]
+            self.assertEqual(2, len(above), character)
+            # closely filled from one side to the other
+            self.assertTrue(all(len(part) > 8 and np.ptp(part, axis=0).max() < 3 for part in above), character)
+        for character in "âôû":
+            [roof] = [part for part in parts(character) if part[:, 1].max() < -2]
+            # the lower ends are far from each other, a dot is round
+            low = roof[roof[:, 1] > np.quantile(roof[:, 1], 0.7), 0]
+            self.assertGreater(np.ptp(low), 0.7 * np.ptp(roof[:, 0]), character)
+
     def test_signs_of_another_font_have_the_same_line(self) -> None:
         for font in ("nick_ainley", "sacramarif"):
             for character in '"-.ñå':
                 [letter] = placed(character, font=font, line="bold")
                 self.assertTrue(letter.info.bold)
                 self.assertFalse(any(stroke.is_satin or stroke.filled for stroke in letter.glyph.strokes), (font, character))
+
+    def test_quotes_and_dashes(self) -> None:
+        """A Mac writes these signs by itself."""
+        for font in LINES:
+            for line in ("thin", "bold") if font == "nick_ainley" else ("bold",):
+                letters, notes = layout(TextSettings("“Leo” – Rose…", font=font, line=line))
+                self.assertEqual((13, []), (len(letters), notes), (font, line))
+        # projects which are there already stay as they are
+        self.assertEqual(3, len(placed("“Leo”", font="sacramarif")))
+
+    def test_very_large_letters(self) -> None:
+        """A slip while a corner is pulled must not need gigabytes."""
+        tracemalloc.start()
+        try:
+            stitched("B", font="sacramarif", height=162, line="bold")
+            self.assertLess(tracemalloc.get_traced_memory()[1], 100e6)
+        finally:
+            tracemalloc.stop()
 
     def test_smallest_height(self) -> None:
         cotton = get_fabric("cotton")

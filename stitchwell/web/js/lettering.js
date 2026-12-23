@@ -53,7 +53,7 @@ export async function loadFonts() {
 export function openLettering({item = null, at = null} = {}) {
   loadFonts();
   const isNew = !item;
-  const start = item ? copy(item) : newItem('text', {settings: {text: '', font: app.settings.font || '', height: 20, letter_spacing: 0, curve: 'straight', monogram: 'none', line: usualLine()}});
+  const start = item ? copy(item) : newItem('text', {settings: {text: '', font: app.settings.font || '', height: 20, letter_spacing: 0, curve: 'straight', monogram: 'none', small_letters: Boolean(app.settings.small_letters), line: usualLine()}});
   const base = app.editor?.project || newProject(app.settings.defaults);
   const settings = textSettings(start);
   start.settings = settings;
@@ -196,7 +196,8 @@ function changeLine(line) {
   const {font, height} = textSettings(letter());
   const {min, max} = withLine(fontOf(font), line);
   draft.line = line;
-  set({line, height: clamp(height, min, max)}, 'now');
+  // the height which was chosen comes back with the line it was chosen for
+  set({line, height: clamp(draft.height || height, min, max)}, 'now');
 }
 
 async function finish() {
@@ -217,6 +218,11 @@ async function finish() {
   const {settings, colors, id} = letter();
   setSetting('font', settings.font);
   if (fontOf(settings.font)?.bold) setSetting('line', textSettings(letter()).line);
+  // the next tag often gets the same kind of monogram
+  if (draft.mode === 'monogram') {
+    setSetting('monogram', settings.monogram);
+    setSetting('small_letters', Boolean(settings.small_letters));
+  }
   setSetting('text_thread', draft.threads[0] || null);
   const known = session.problem ? null : session.scene.known.get(id);
   closeDialog();
@@ -291,7 +297,7 @@ function Lettering() {
       h('div', {class: 'lettering-form'},
         Segmented({label: 'Kind', value: mode, options: [['name', 'Name'], ['monogram', 'Monogram']], onChange: changeMode}),
         mode === 'name' ? NameInput(settings) : MonogramInput(settings),
-        font?.bold && h('div', {class: 'row'}, h('span', null, 'Line'), Segmented({label: 'Line', value: settings.line, compact: true, options: LINES, onChange: changeLine})),
+        font?.bold && h('div', {class: 'row'}, h('span', null, 'Stitches'), Segmented({label: 'Stitches', value: settings.line, compact: true, options: LINES, onChange: changeLine})),
         Slider({
           label: 'Letter height', value: settings.height, min: font?.min || 5, max: font?.max || 60, step: 0.5, text: unit() === 'mm' ? `${settings.height} mm` : `${inches(settings.height)} in`,
           onInput: (height) => { draft.height = height; set({height}, 'no'); }, onChange: (height) => set({height}, 'now'),
@@ -325,10 +331,12 @@ function Lettering() {
 
 function changeMode(mode) {
   const {letters} = draft;
-  draft.fonts[draft.mode] = textSettings(letter()).font;
+  const current = textSettings(letter()).font;
+  draft.fonts[draft.mode] = current;
   draft.mode = mode;
-  // most fonts for names don't look good as a monogram
-  const font = app.fonts?.find((entry) => (draft.fonts[mode] ? entry.id === draft.fonts[mode] : mode === 'name' || entry.monogram));
+  // most fonts for names don't look good as a monogram, the other ones stay
+  const wanted = draft.fonts[mode] || (mode === 'monogram' && fontOf(current)?.monogram && current);
+  const font = app.fonts?.find((entry) => (wanted ? entry.id === wanted : mode === 'name' || entry.monogram));
   if (font) {
     draft.line = chosenLine();
     Object.assign(letter().settings, {font: font.id, height: heightFor(withLine(font, draft.line)), ...(font.bold && {line: draft.line})});
@@ -343,7 +351,7 @@ function changeMode(mode) {
       if (words.length > 1) letters.last = words[words.length - 1];
       if (words.length > 2) [, letters.middle] = words;
     }
-    changeMonogram('classic');
+    changeMonogram(MONOGRAMS[app.settings.monogram] ? app.settings.monogram : 'classic');
   } else set({text: draft.name ?? textSettings(letter()).text, monogram: 'none', frame: 'none'}, 'now');
   app.update();
   focusText();

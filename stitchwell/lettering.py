@@ -74,6 +74,9 @@ REPLACEMENTS = {"ß": "ss", "ẞ": "SS", "ø": "o", "Ø": "O", "æ": "ae", "Æ":
                 "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i", "’": "'", "‘": "'", "´": "'", "`": "'", "“": '"', "”": '"', "„": '"',
                 "–": "-", "—": "-", "…": "...", "·": ".", "•": "."}
 
+# Letters whose dots are drawn in one go with the letter.  Only thin lines look right like this, for thick ones the dots of another letter are used.
+JOINED_DOTS = {"sacramarif": "ëö"}
+
 MONOGRAMS: List[Dict[str, Any]] = [
     {"id": "none", "name": "Name or text", "letters": 0, "help": ""},
     {"id": "classic", "name": "Classic, big last name", "letters": 3, "example": "ESM",
@@ -315,7 +318,7 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
 
     if info.capitals_only and len(character.upper()) == 1:
         character = character.upper()
-    letters = find(character)
+    letters = [] if info.bold and character in JOINED_DOTS.get(info.id, "") else find(character)
     companion = info.companion or COMPANIONS[info.script]
     if not letters:
         glyph = file.accented(character, font_file(companion))
@@ -327,7 +330,9 @@ def _letters(info: FontInfo, character: str, height: float, remarks: Remarks) ->
             # typographic quotes and dashes are not worth a remark
             if letters and character.isalpha() and replacement != character.upper():
                 remarks.replaced[character] = replacement
-    if not letters and plain in PUNCTUATION and info.id != companion:
+    # Fonts with a companion of their own get “ and – from it too.  Other ones still leave them out, so that no old project changes.
+    is_sign = plain in PUNCTUATION or bool(info.companion) and plain in REPLACEMENTS and not plain.isalpha()
+    if not letters and is_sign and info.id != companion:
         other = get_font(companion)
         return _letters(other.with_bold_lines() if info.bold else other, plain, height, remarks)
     if not letters and character not in remarks.missing:

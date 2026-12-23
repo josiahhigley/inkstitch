@@ -18,6 +18,8 @@ from typing import List, Sequence, Tuple
 import numpy as np
 from lib.stitches.running_stitch import even_running_stitch
 from lib.utils.geometry import Point
+from shapely import STRtree
+from shapely import points as shapely_points
 
 Line = np.ndarray
 
@@ -77,13 +79,20 @@ def _drawn_again(lines: Sequence[Line]) -> List[Tuple[np.ndarray, Line]]:
     length = np.maximum(np.hypot(*steps.T), 1e-9)
     along = steps / length[:, None]
     way = np.cumsum(length)
-    distances = np.hypot(*(middles[:, None] - middles[None]).transpose(2, 0, 1))
-    direction = along @ along.T
-    later = way[None] - way[:, None]
+    # only steps which are close to each other: all pairs of a very large letter would need gigabytes
+    dots = np.array(shapely_points(middles), dtype=object)
+    first, second = STRtree(dots.tolist()).query(dots, predicate="dwithin", distance=SAME_LINE_MM)
+    direction = (along[first] * along[second]).sum(axis=1)
+    later = way[second] - way[first]
     # what follows directly is the line itself, but not if it goes back
-    same = (distances < SAME_LINE_MM) & ((direction < -SAME_DIRECTION) & (later > 0) | (direction > SAME_DIRECTION) & (later > 2 * SAME_LINE_MM))
-    again = same.any(axis=1)
-    nearest = np.where(again[:, None], middles[np.where(same, distances, np.inf).argmin(axis=1)], middles)
+    same = (direction < -SAME_DIRECTION) & (later > 0) | (direction > SAME_DIRECTION) & (later > 2 * SAME_LINE_MM)
+    first, second = first[same], second[same]
+    order = np.lexsort((second, np.hypot(*(middles[first] - middles[second]).T), first))
+    drawn_again, closest = np.unique(first[order], return_index=True)
+    again = np.zeros(len(middles), dtype=bool)
+    again[drawn_again] = True
+    nearest = middles.copy()
+    nearest[drawn_again] = middles[second[order[closest]]]
     ends = np.cumsum([len(line) - 1 for line in lines])[:-1]
     return list(zip(np.split(again, ends), np.split(nearest, ends)))
 
@@ -103,8 +112,11 @@ def _dots(line: Line, height: float) -> List[Line]:
         # like the ones of ë
         each = min(bottom - top, size / 2)
         return [_dot(x, middle, each) for x in (left + each / 2, right - each / 2)]
-    if size < (DOT_SIZE * height if is_scribble else DOT_MM[1]) and short > 0.6 * long:
-        return [_dot((left + right) / 2, middle, size)]
+    center = np.array([(left + right) / 2, middle])
+    # an accent like the one of â goes there and back too, but not through its middle
+    is_accent = is_scribble and np.hypot(*(line - center).T).min() > 0.1 * size
+    if size < (DOT_SIZE * height if is_scribble else DOT_MM[1]) and short > 0.6 * long and not is_accent:
+        return [_dot(*center, size)]
     return []
 
 
