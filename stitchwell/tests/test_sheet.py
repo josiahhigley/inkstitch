@@ -17,7 +17,7 @@ from stitchwell.service import Service
 from stitchwell.sheet import color_sheet
 from stitchwell.units import duration, in_unit
 
-from .appliques import circle, satin_circle, steps_bytes
+from .appliques import TAG, circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 
@@ -129,6 +129,13 @@ class SheetTest(FolderTest):
             for text in words:
                 self.assertIn(text, row)
         self.assertEqual(sheet.count('class="hint"'), 2)
+
+    def test_names_in_hints(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tags = [Item(type="design", file="tag.pes", name=name, y=y) for name, y in (("Mia <s>old", -40), ("Tom & <br>x", 40))]
+        sheet = color_sheet(Service(str(self.folder)).result(Project(items=tags, sort_colors=False)))
+        self.assertIn("“Mia &lt;s&gt;old”: If it gets a back", sheet)
+        self.assertIn("“Tom &amp; &lt;br&gt;x”: If it gets a back", sheet)
 
     def test_time_is_rounded_as_in_the_app(self) -> None:
         for minutes, text in ((1, "1 minute"), (45, "45 minutes"), (60, "1 hour"), (83, "1 hour 25 minutes"), (118, "2 hours"),

@@ -7,7 +7,7 @@
 
 import {BusyNote, PlayerBar, StageBox, Tools, ZoomControls} from './canvas.js';
 import {classes, h} from './dom.js';
-import {adjustPicture, goHome} from './flow.js';
+import {adjustPicture, duplicate, goHome} from './flow.js';
 import {openLettering} from './lettering.js';
 import {Panel} from './panel.js';
 import {itemName} from './session.js';
@@ -263,7 +263,7 @@ export function itemMenu(items) {
     ...(single && item.type === 'picture' ? [{label: 'Adjust picture…', action: () => adjustPicture(item)}, '-'] : []),
     {label: 'Copy', shortcut: `${keys.command}C`, action: () => copyItems(items)},
     ...(clipboard.length ? [{label: 'Paste', shortcut: `${keys.command}V`, action: () => pasteItems()}] : []),
-    {label: 'Duplicate', shortcut: `${keys.command}D`, action: () => editor.duplicate(items)},
+    {label: 'Duplicate', shortcut: `${keys.command}D`, action: () => duplicate(items)},
     ...(single ? [{label: 'Rename', action: () => renameItem(item)}] : []),
     {label: items.every((entry) => entry.hidden) ? 'Show' : 'Hide', action: () => editor.hide(items, !items.every((entry) => entry.hidden))},
     '-',

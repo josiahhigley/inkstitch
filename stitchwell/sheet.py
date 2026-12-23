@@ -134,7 +134,7 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
                     f'<div><b>{escape(title)}</b><small>{detail}</small>'
                     + (f'<small class="remark">{remark}</small>' if remark else "")
-                    + (f'<small class="hint">{hint}</small>' if hint else "") + '</div></li>')
+                    + (f'<small class="hint">{escape(hint)}</small>' if hint else "") + '</div></li>')
         previous = block
     return rows
 

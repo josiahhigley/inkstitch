@@ -34,7 +34,7 @@ const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
 const {openDetails} = await load('details');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicate, duplicateProject, finishSetup, goHome, loadProjects, openFiles, openFromFinder} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -451,10 +451,92 @@ test('steps with the same color in the file are different steps', () => {
   assert.deepEqual(threads(), {'#111111': '#f0f0f0', '#111111/0': null});
   // it gets the thread back which it had
   const [dot] = byClass(Panel(), 'hidden');
-  assert.deepEqual([dot.props.title, dot.props.style['--thread']], ['Stitch this step again', '#f0f0f0']);
-  assert.match(dot.props['aria-label'], /^Stitch [A-Z][A-Za-z ]+ again$/);
+  assert.deepEqual([dot.props.title, dot.props.style['--thread']], ['Stitch step 1 of “Tag” again', '#f0f0f0']);
+  assert.match(dot.props['aria-label'], /^Stitch step 1 of “Tag”, [A-Z][A-Za-z ]+, again$/);
   dot.props.onClick();
   assert.deepEqual(threads(), {'#111111': '#f0f0f0', '#111111/0': '#f0f0f0'});
+});
+
+test('a step which was left out long ago comes back in the right thread', async () => {
+  const {editor, tag} = openTag();
+  const back = (colors) => {
+    editor.project.items[0].colors = colors;
+    editor.scene.sync(editor.project);
+    return byClass(Panel(), 'hidden')[0].props.style['--thread'];
+  };
+  // most of the tag is white
+  Object.assign(editor.preview.items[tag.id], {steps: ['#111111', '#222222', '#333333', '#444444'].map((color, step) => ({step, color}))});
+  assert.equal(back({'#111111': '#f0f0f0', '#222222': '#f0f0f0', '#333333': '#f0f0f0', '#444444': null}), '#f0f0f0');
+  // only one step was changed
+  assert.equal(back({'#111111': '#ed171f', '#444444': null}), '#444444');
+});
+
+test('what is left out has a name if a row is about several things', () => {
+  const {editor, tag, motif} = openTag();
+  const {preview} = editor;
+  // the motif has the thread of the second step, so the machine doesn't stop between them
+  preview.blocks = [preview.blocks[0], {...preview.blocks[1], runs: [...preview.blocks[1].runs, ...preview.blocks[2].runs]}, preview.blocks[3]];
+  editor.project.items[1].colors = {'#c8a030': '#f0f0f0'};
+  editor.scene.load(preview, editor.project);
+  editor.scene.sync(editor.project);
+  const colors = () => editor.project.items.map((item) => item.colors);
+  const before = colors();
+  const more = (label) => {
+    byClass(Panel(), 'thread-more')[1].props.onClick({currentTarget: element()});
+    const entries = app.popover.menu.filter((entry) => /^Don’t stitch/.test(entry.label));
+    assert.deepEqual(entries.map((entry) => entry.label), ['Don’t stitch this step of “Tag”', 'Don’t stitch “Scissors”']);
+    entries.find((entry) => entry.label === label).action();
+  };
+  more('Don’t stitch this step of “Tag”');
+  assert.deepEqual(colors(), [{...before[0], '#222222': null}, before[1]]);
+  editor.undo();
+  more('Don’t stitch “Scissors”');
+  assert.deepEqual(colors(), [before[0], {'#c8a030': null}]);
+  editor.undo();
+  // the button in the list of threads says what it does
+  editor.select([motif.id]);
+  byClass(Panel(), 'thread-main')[1].props.onClick({currentTarget: element()});
+  const label = (place) => {
+    const picker = app.popover.content();
+    all(picker, ({props}) => props.role === 'radio' && props['aria-label'] === place)[0].props.onClick();
+    return textOf(byClass(app.popover.content(), 'thread-extra')).match(/Don’t stitch.*/)[0];
+  };
+  assert.deepEqual(['Everywhere', 'Only here', '“Scissors”'].map(label), ['Don’t stitch this color', 'Don’t stitch this step', 'Don’t stitch “Scissors”']);
+});
+
+test('the copy of a tag is beside it, together with what is stitched on it', () => {
+  const {editor, tag, motif} = openTag();
+  const {hoop} = editor.project;
+  const setSize = (half, small) => {
+    for (const {runs} of editor.preview.blocks) for (const run of runs) run.points = run.item === tag.id ? [-40, -half, 40, half] : [-small, -small, small, small];
+    Object.assign(editor.preview.items[tag.id], {width: 80, height: 2 * half});
+    Object.assign(editor.preview.items[motif.id], {width: 2 * small, height: 2 * small});
+    editor.scene.load(editor.preview, editor.project);
+    editor.scene.sync(editor.project);
+  };
+  const places = () => editor.project.items.map(({name, x, y}) => [name, x, y]);
+  setSize(28, 8);
+  editor.select([tag.id, motif.id]);
+  const before = places();
+  duplicate();
+  const [[, , y], [, , motifY], [, , copyY], [, , motifCopyY]] = places();
+  assert.deepEqual(places().map(([name, x]) => [name, x]), [['Tag', 0], ['Scissors', 0], ['Tag', 0], ['Scissors', 0]]);
+  assert.ok(motifY === y && motifCopyY === copyY && copyY - y > 56, JSON.stringify(places()));
+  assert.ok(Math.max(Math.abs(y), Math.abs(copyY)) + 28 <= hoop.height / 2, JSON.stringify(places()));
+  assert.deepEqual([...editor.selection], editor.project.items.slice(2).map(({id}) => id));
+  editor.undo();
+  assert.deepEqual(places(), before);
+  // no room for two of them, and nothing gets smaller
+  setSize(50, 8);
+  editor.select([tag.id, motif.id]);
+  duplicate();
+  assert.deepEqual(places(), [...before, ['Tag', 6, 6], ['Scissors', 6, 6]]);
+  editor.undo();
+  // a motif alone is copied like everything else
+  setSize(28, 8);
+  editor.select([motif.id]);
+  duplicate();
+  assert.deepEqual(places(), [...before, ['Scissors', 6, 6]]);
 });
 
 test('when something on an applique is stitched can be seen and changed', () => {
@@ -476,6 +558,8 @@ test('when something on an applique is stitched can be seen and changed', () => 
   assert.match(textOf(byClass(Panel(), 'when-stitched')), /^Stitched after the design below it If the design gets a back, choose “Before 4”\.$/);
   Object.assign(editor.preview.items[motif.id].on_applique, {back_step: null});
   assert.equal(textOf(byClass(Panel(), 'when-stitched')), 'Stitched after the design below it');
+  editor.preview.items[motif.id].on_applique.is_unclear = true;
+  assert.equal(textOf(byClass(Panel(), 'when-stitched')), 'Stitched after the design below it If the design gets a back, choose the step which holds it.');
 });
 
 test('the steps at the machine say what to do with the fabric', async () => {

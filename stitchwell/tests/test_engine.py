@@ -17,7 +17,7 @@ from stitchwell.machine import APPLIQUE_ENTRIES, assign_machine_threads, block_t
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
-from .appliques import TAG, circle, oval, satin_circle, steps_bytes
+from .appliques import TAG, TAG_WITH_BATTING, circle, oval, satin_circle, steps_bytes
 
 
 def write_design(path: str, blocks: List, size: int = 100, stop: bool = False) -> None:
@@ -267,13 +267,44 @@ class EngineTest(TestCase):
         tag, motif = self.tag(steps=blank), self.motif()
         self.assertEqual(self.order(tag, motif)[-1], "motif")
         place = self.service.preview(Project(items=[tag, motif]))["items"][motif.id]["on_applique"]
-        self.assertEqual(place, {"applique": tag.id, "before_step": None, "chosen": False, "first_step": 2, "back_step": 2})
+        self.assertEqual(place, {"applique": tag.id, "before_step": None, "chosen": False, "first_step": 2, "back_step": 2, "is_unclear": False})
         # satin around the edge is for shirts, but not if there is only film in the hoop
         blank[-2:] = [("#ffd911", [satin_circle(35) * [1, 23 / 35]])]
         tag = self.tag(steps=blank)
         for fabric, back_step in (("cotton", None), ("film", 2)):
             place = self.service.preview(Project(items=[tag, motif], fabric=fabric))["items"][motif.id]["on_applique"]
             self.assertEqual((place["before_step"], place["back_step"]), (None, back_step))
+
+    def test_tag_with_batting(self) -> None:
+        """The second step which holds something could be for the fabric on top of the batting.  A motif before it would disappear."""
+        tag, motif = self.tag(steps=TAG_WITH_BATTING), self.motif()
+        for fabric in ("cotton", "film"):
+            place = self.service.preview(Project(items=[tag, motif], fabric=fabric))["items"][motif.id]["on_applique"]
+            self.assertEqual((place["before_step"], place["back_step"], place["is_unclear"]), (None, None, True))
+        motif.before_step = 3
+        self.assertEqual(self.order(tag, motif).index("motif"), 3)
+
+    def test_fronts_of_tags_without_decoration(self) -> None:
+        """Somebody has chosen that the motifs come before the back.  Then this is also true for the back of the other tag."""
+        blank = [step for number, step in enumerate(TAG) if number != 2]
+        white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in blank}
+        first, second = self.tag("tagA", blank, x=-32, width=60), self.tag("tagB", blank, x=32, width=60)
+        first.colors, second.colors = dict(white), {**white, TAG[4][0]: "#f64a8a"}
+        for color in ("#ed171f", "#f64a8a"):
+            motifs = [self.motif(x=-32, before_step=2), self.motif(x=32, before_step=2, colors=(color,))]
+            order = self.order(first, second, *motifs)
+            last = max(index for index, names in enumerate(order) if "motif" in names)
+            self.assertTrue(all("tagA3" not in names and "tagB3" not in names for names in order[:last + 1]), order)
+            hints = [block["hint"] for block in self.service.preview(Project(items=[first, second, *motifs]))["blocks"]]
+            self.assertEqual([index for index, hint in enumerate(hints) if BACK in hint][0], last, hints)
+
+    def test_no_stop_which_nobody_needs(self) -> None:
+        """A motif and the decoration of the tag are both on the front."""
+        flower = [(color, [satin_circle(5, x=-12)] if number == 2 else lines) for number, (color, lines) in enumerate(TAG)]
+        white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in TAG}
+        for x in (-12, 12):
+            order = self.assert_back_is_last(self.tag("tag", [*flower], colors=dict(white)), self.motif(5, ("#f0f0f0",), x=x and 12))
+            self.assertEqual(order, ["tag1", "tag2", "motif tag3", "tag4", "tag5", "tag6"])
 
     def test_when_a_motif_is_stitched_can_be_chosen(self) -> None:
         tag, motif = self.tag(), self.motif()

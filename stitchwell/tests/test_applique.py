@@ -4,7 +4,10 @@
 # Licensed under the GNU GPL version 3.0 or later.  See the file LICENSE for details.
 
 import hashlib
+import shutil
 import time
+from dataclasses import replace
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -13,7 +16,7 @@ from stitchwell.applique import BACK, CUT_OUT, PLACE, TRIM, TRIM_IF_TOLD, UNKNOW
 from stitchwell.model import Item, Project
 from stitchwell.service import Service
 
-from .appliques import TAG, circle, oval, satin_circle, steps_bytes
+from .appliques import TAG, TAG_WITH_BATTING, circle, oval, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes
 
 BLACK, BLUE, PINK, GREEN = "#000000", "#0a55a3", "#f64a8a", "#237f3a"
@@ -146,7 +149,64 @@ class HintTest(FolderTest):
         cat = [(BLUE, [circle(30)]), (GREEN, [circle(30)]), (PINK, [satin_circle(30)])]
         self.assertEqual(hints(self.design(bear, name="Bear"), self.design(cat, name="A cat with a very long name")),
                          [PLACE, f"“Bear”: {TRIM}. “A cat with a very long n…”: {PLACE}", TRIM, ""])
-        self.assertEqual(hints(self.design(bear, name="Bear"), self.design(cat, name="Bear"))[1], UNKNOWN)
+        self.assertEqual(hints(self.design(bear, name="Bear"), self.design(cat, name="Bear"))[1],
+                         f"The upper “Bear”: {TRIM}. The lower “Bear”: {PLACE}")
+
+    def test_each_tag_has_its_own_name_in_hints(self) -> None:
+        """A back under the wrong tag ruins it."""
+        white: Dict[str, Optional[str]] = {color: "#f0f0f0" for color, _lines in TAG}
+
+        def backs(names: List[str], places: List[Tuple[float, float]]) -> List[str]:
+            colors = [white, {color: "#c8a030" for color in white}, {color: "#0a55a3" for color in white}]
+            items = [self.design(TAG, name=name, width=45.0) for name in names]
+            for item, (x, y), threads in zip(items, places, colors):
+                item.x, item.y, item.colors = x, y, dict(threads)
+            hints = [block["hint"] for block in self.service.preview(Project(items=items))["blocks"]]
+            return sorted(hint.removesuffix(f": {BACK}") for hint in hints if BACK in hint)
+
+        copies = ["Lace Tag"] * 2
+        self.assertEqual(backs(copies, [(0, -30), (0, 30)]), ["The lower “Lace Tag”", "The upper “Lace Tag”"])
+        self.assertEqual(backs(copies, [(-28, 0), (28, 5)]), ["The left “Lace Tag”", "The right “Lace Tag”"])
+        self.assertEqual(backs(copies, [(28, -30), (-28, 30)]), ["The lower left “Lace Tag”", "The upper right “Lace Tag”"])
+        # the hint is about the tag whose next step holds the back
+        upper, lower = (self.design(TAG, name="Lace Tag", y=y, colors={color: thread for color in white})
+                        for y, thread in ((-30, "#c8a030"), (30, "#f0f0f0")))
+        blocks = self.service.preview(Project(items=[lower, upper]))["blocks"]
+        told = {block["hint"].split(" ")[1]: {run["item"] for run in after["runs"]}
+                for block, after in zip(blocks, blocks[1:]) if BACK in block["hint"]}
+        self.assertEqual(told, {"upper": {upper.id}, "lower": {lower.id}})
+        # nothing tells them apart
+        self.assertEqual(backs(["Lace Tag"] * 3, [(0, -50), (0, 0), (0, 50)]), [BACK] * 3)
+        # the files of a set are only different at the end
+        self.assertEqual(backs([f"Vintage Lace Gift Tag Design {number}" for number in (1, 2)], [(0, -30), (0, 30)]),
+                         ["“Vintage Lace…Tag Design 1”", "“Vintage Lace…Tag Design 2”"])
+
+    def test_hints_do_not_depend_on_the_size(self) -> None:
+        for steps in (TAG, [step for number, step in enumerate(TAG) if number != 2]):
+            motif = self.design([("#c8a030", [satin_circle(4)])], name="Motif")
+            motif.before_step = len(steps) - 3
+            expected = self.hints(self.design(steps), motif)
+            self.assertIn(BACK, expected)
+            for width in (45.0, 60.0, 120.0):
+                self.assertEqual(self.hints(self.design(steps, width=width), motif), expected)
+
+    def test_tag_with_batting(self) -> None:
+        """Two steps hold something before the motif, and the design doesn't tell which one holds the back."""
+        tag = self.design(TAG_WITH_BATTING, name="Tag")
+        motif = self.design([("#c8a030", [satin_circle(6)])], name="Motif")
+        for step, expected in ((2, None), (3, 3), (None, None)):
+            motif.before_step = step
+            hints = [block["hint"] for block in self.service.preview(Project(items=[tag, motif], fabric="film"))["blocks"]]
+            self.assertEqual([number for number, hint in enumerate(hints) if BACK in hint], [] if expected is None else [expected], hints)
+
+    def test_files_for_trying_it_out(self) -> None:
+        """These are in the instructions for somebody who tests the app on a Mac."""
+        for name in ("lace-tag", "scissors"):
+            shutil.copy(Path(__file__).parent.parent / "mac" / "samples" / f"{name}.pes", self.folder)
+        tag, scissors = (Item(type="design", file=f"{name}.pes", name=name) for name in ("lace-tag", "scissors"))
+        self.assertEqual(self.hints(tag, scissors), [PLACE, TRIM_IF_TOLD, "", "", BACK, TRIM_IF_TOLD, "", ""])
+        copies = [replace(item, id=f"{item.id}{y}", y=y) for y in (-31, 31) for item in (tag, scissors)]
+        self.assertEqual(self.hints(*copies), self.hints(tag, scissors))
 
     def test_applique_with_a_decoration_has_no_back(self) -> None:
         self.assertEqual(self.hints(self.design([(BLACK, [LINE]), (BLUE, [LINE]), (GREEN, [EYES]), (PINK, [SATIN])])), [PLACE, TRIM, "", ""])

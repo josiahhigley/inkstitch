@@ -223,7 +223,7 @@ function WhenStitched(item) {
   return h('div', {class: 'when-stitched'},
     h('button', {type: 'button', class: 'link', 'aria-label': `When it is stitched: ${next ? `before thread ${next.number}` : 'last'}`, onClick: open},
       next ? `Stitched before thread ${next.number}` : 'Stitched after the design below it', icon('chevronDown', 14)),
-    h('p', {class: 'hint'}, place.chosen ? null : next ? 'So it doesn’t go through the back, if the design gets one.' : forBack ? `If the design gets a back, choose “Before ${forBack.number}”.` : null));
+    h('p', {class: 'hint'}, place.chosen ? null : next ? 'So it doesn’t go through the back, if the design gets one.' : forBack ? `If the design gets a back, choose “Before ${forBack.number}”.` : place.is_unclear ? 'If the design gets a back, choose the step which holds it.' : null));
 }
 
 // ----------------------------------------------------------------------------------------------------------- threads
@@ -279,8 +279,8 @@ function ThreadSection(steps) {
       const thread = threadBefore(item, source);
       const color = thread || plainColor(source);
       return h('button', {
-        type: 'button', key: `${item} ${source}`, class: 'thread-dot hidden', style: {'--thread': color}, title: isStep(item) ? 'Stitch this step again' : 'Stitch this color again',
-        'aria-label': `Stitch ${nearestThread(app.info.threads, color).name} again`,
+        type: 'button', key: `${item} ${source}`, class: 'thread-dot hidden', style: {'--thread': color}, title: isStep(item) ? `Stitch ${stepName(item, source)} again` : 'Stitch this color again',
+        'aria-label': `Stitch ${isStep(item) ? `${stepName(item, source)}, ` : ''}${nearestThread(app.info.threads, color).name}, again`,
         onClick: () => editor.edit('Stitch the color again', [editor.item(item)], (target) => {
           if (thread) target.colors[source] = thread;
           else delete target.colors[source];
@@ -295,16 +295,18 @@ function ThreadSection(steps) {
     threadDrag?.moved && h('div', {class: 'thread-ghost', style: {left: `${threadDrag.x}px`, top: `${threadDrag.y}px`}}, Swatch({color: threadDrag.color, size: 26})));
 }
 
+const stepName = (id, source) => `step ${app.editor.preview.items[id].colors.indexOf(source) + 1} of “${itemName(app.editor.item(id))}”`;
 const isStep = (id) => Boolean(app.editor.preview?.items[id]?.steps?.length);
 
 // The thread of something which is left out.  The colors of an applique are only stops, so after opening it again it gets the thread which
-// most of the other steps have.
+// more than half of the other steps have.
 function threadBefore(id, source) {
   if (leftOut.has(`${id} ${source}`)) return leftOut.get(`${id} ${source}`);
   if (!isStep(id)) return undefined;
-  const threads = Object.values(app.editor.item(id).colors).filter(Boolean);
+  const {steps} = app.editor.preview.items[id];
+  const threads = steps.map(({color}) => chosenThread(app.editor.item(id), color)).filter(Boolean);
   const count = (color) => threads.filter((other) => other === color).length;
-  return threads.reduce((best, color) => (best && count(best) >= count(color) ? best : color), undefined);
+  return threads.find((color) => count(color) > steps.length / 2);
 }
 
 function FewerChanges() {
@@ -333,6 +335,15 @@ export function recolor(uses, color) {
   });
 }
 
+// The menu of a row: with several things in it somebody wants to leave out one of them
+function leaveOut(step, uses) {
+  const items = [...new Set(uses.map((use) => use.item))];
+  if (!step.applique || items.length < 2) return [{label: step.applique ? 'Don’t stitch this step' : 'Don’t stitch this color', action: () => recolor(uses, null)}];
+  return items.map((id) => ({
+    label: `Don’t stitch ${isStep(id) ? 'this step of ' : ''}“${itemName(app.editor.item(id) || {type: 'design'})}”`, action: () => recolor(uses.filter((use) => use.item === id), null),
+  }));
+}
+
 function ThreadRow(steps, step, position, selected) {
   const {editor} = app;
   const name = step.looks || step.name;
@@ -348,7 +359,7 @@ function ThreadRow(steps, step, position, selected) {
   };
   const menu = (anchor) => openMenu(anchor, [
     {label: 'Change thread…', action: () => pick(anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`))},
-    {label: step.applique ? 'Don’t stitch this step' : 'Don’t stitch this color', action: () => recolor(ownUses(steps, step), null)},
+    ...leaveOut(step, ownUses(steps, step)),
     ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
       label: other.looks || other.name, color: other.color, action: () => recolor(ownUses(steps, step), other.color),
     }))] : []),
@@ -420,7 +431,7 @@ function openThread(anchor, steps, step) {
       title: 'Change thread', current: step.color, inUse: [...new Set(steps.map((other) => other.color))].filter((color) => color !== step.color),
       onPick: (color) => recolor(uses, color),
       before: places.length > 1 && Segmented({label: 'Where', value: where, compact: true, options: places, onChange: (value) => { where = value; app.update(); }}),
-      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: step.applique ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
+      after: h('div', {class: 'thread-extra'}, Direction(all), Button({label: where === 'one' ? `Don’t stitch ${names}` : step.applique && !(isElsewhere && where === 'all') ? 'Don’t stitch this step' : 'Don’t stitch this color', icon: 'eyeOff', small: true, kind: 'plain', onClick: () => { closePopover(); recolor(uses, null); }})),
     });
   }});
 }
@@ -447,7 +458,7 @@ function Direction(uses) {
 export function CheckList(checks, onFix = null) {
   const {editor} = app;
   const old = !editor.current;
-  const covering = ({id, item}) => id === 'covered' && editor.item(item);
+  const covering = ({id, item}) => ['covered', 'touching'].includes(id) && editor.item(item);
   return h('ul', {class: classes('checks', old && 'old')}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
     h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, said(check.title)), check.detail && h('p', null, said(check.detail)),

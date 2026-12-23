@@ -6,7 +6,7 @@
 import {api} from './api.js';
 import {h, render} from './dom.js';
 import {dropped} from './drop.js';
-import {goHome, loadProjects, openFiles, openFromFinder, openProject, showHoop} from './flow.js';
+import {duplicate, goHome, loadProjects, openFiles, openFromFinder, openProject, showHoop} from './flow.js';
 import {copyItems, editItem, HoopScreen, itemMenu, pasteItems, resizeHint, selectAll} from './hoop.js';
 import {loadFonts, onLetteringDone, openLettering} from './lettering.js';
 import {Player} from './player.js';
@@ -69,7 +69,7 @@ const COMMANDS = {
   print: () => printSheet(),
   undo: () => app.editor.undo(),
   redo: () => app.editor.redo(),
-  duplicate: () => app.editor.duplicate(),
+  duplicate: () => duplicate(),
   delete: () => app.editor.remove(),
   'select-all': () => selectAll(),
   'zoom-in': () => app.stage.zoomStep(1),

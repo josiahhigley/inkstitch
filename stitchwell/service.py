@@ -584,7 +584,9 @@ def _stop_hints(stitched: Stitched, blocks: List[MachineBlock]) -> List[str]:
     for item_id, place in stitched.on_applique.items():
         if place.before_step is not None:
             decorations.setdefault(place.applique, []).append(item_id)
-    return applique.stop_hints(blocks, entries, decorations, {item_id: checks.name_of(items[item_id]) for item_id in entries})
+    natural = {item_id: stitched.items[item_id].natural_size[0] for item_id in entries}
+    scales = {item_id: (items[item_id].width or width) / width for item_id, width in natural.items() if width}
+    return applique.stop_hints(blocks, entries, decorations, {item_id: checks.name_of(items[item_id]) for item_id in entries}, scales)
 
 
 def _applique_units(stitched: Stitched, item_id: str) -> List[Unit]:

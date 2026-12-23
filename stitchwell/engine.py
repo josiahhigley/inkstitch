@@ -97,6 +97,8 @@ class OnApplique:
     first_step: int = 1
     # the step which holds a back, if there is one: whatever comes later goes through it.  None: nothing looks like that.
     back_step: Optional[int] = None
+    # several steps could hold a back
+    is_unclear: bool = False
 
 
 @dataclass
@@ -442,7 +444,8 @@ def _place_on_applique(units: List[Unit], steps: List[Unit], pieces: List[Piece]
     below = [piece for piece in (replace(piece, area=_moved(piece.area, applique)) for piece in pieces) if piece.area.intersects(everything)]
     backs = [piece.maybe_before if piece.finish_before is None else piece.finish_before for piece in below if is_film or not piece.has_satin_edge]
     place = OnApplique(applique.id, first_step=min((piece.steps[1] + 1 for piece in below), default=1),
-                       back_step=min((step for step in backs if step is not None), default=None))
+                       back_step=min((step for step in backs if step is not None), default=None),
+                       is_unclear=any(piece.is_unclear for piece in below if is_film or not piece.has_satin_edge))
     chosen = units[0].item.before_step
     if chosen is not None:
         place.before_step, place.chosen = chosen if chosen <= steps[-1].step else None, True
@@ -487,6 +490,10 @@ def _fronts_and_backs(units: List[Unit], items: Mapping[str, StitchedItem], on_a
     """What is stitched before the appliques get their backs, and the steps which hold these backs"""
     first = {item_id: min(steps) for item_id, item in items.items()
              if (steps := [piece.finish_before for piece in item.pieces if piece.finish_before is not None])}
+    for place in on_applique.values():
+        if place.before_step is not None and (place.is_unclear or place.before_step == place.back_step):
+            # nothing in the design tells about a back, but somebody has decided that there is one
+            first.setdefault(place.applique, place.before_step)
     fronts, backs = set(), set()
     for index, unit in enumerate(units):
         place = on_applique.get(unit.item.id)
@@ -542,7 +549,8 @@ def _find_stops(units: List[Unit], items: Mapping[str, StitchedItem], on_appliqu
                 # somebody has to do something with the fabric before it is stitched on
                 waits += [(number, index) for number in range(index + 1, next_step) if _is_stitched_on(units[number], unit, on_applique)][:1]
         # a back is attached before the next step of the applique, and then it is too late
-        waits += [(number, index) for number in later if _is_stitched_on(unit, units[number], on_applique)][:1]
+        waits += [(number, index) for number in later
+                  if _is_stitched_on(unit, units[number], on_applique) and units[number].step >= on_applique[unit.item.id].before_step][:1]
     fronts, backs = _fronts_and_backs(units, items, on_applique)
     # somebody could attach the backs of all appliques at once
     waits += [(back, max(before)) for back in backs if (before := [front for front in fronts if front < back])]

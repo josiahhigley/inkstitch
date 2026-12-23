@@ -36,6 +36,10 @@ TAG: List[Tuple[str, List[np.ndarray]]] = [
     ("#ffd911", [np.concatenate([oval(70 + size, 46 + size, 1.0) for size in range(0, 12, 2)])]), ("#e49acb", [oval(62, 38, 1.0)])]
 
 
+# The same without a decoration, but with batting below the fabric, which is held by a step of its own
+TAG_WITH_BATTING = [*TAG[:2], ("#878787", [oval(69, 45)]), *TAG[3:]]
+
+
 def steps_bytes(steps: List[Tuple[str, List[np.ndarray]]], indexes: Sequence[int] = ()) -> bytes:
     """A PES file.  steps: the color and the lines of stitches in mm, indexes: the entries in the table of the machine"""
     pattern = pystitch.EmbPattern()

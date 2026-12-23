@@ -21,7 +21,7 @@ from stitchwell.machine import MachineBlock, MachineRun, bounds
 from stitchwell.model import HOOPS, Hoop, Item, Project
 from stitchwell.service import Service
 
-from .appliques import TAG, circle, satin_circle, steps_bytes
+from .appliques import TAG, TAG_WITH_BATTING, circle, satin_circle, steps_bytes
 from .helpers import FolderTest, design_bytes, picture_bytes
 
 
@@ -408,6 +408,18 @@ class ChecksTest(FolderTest):
         self.assertNotIn("loose-letters", self.ids(name))
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
         self.assertEqual(self.ids(Item(type="design", file="tag.pes", name="Tag"), name, fabric="film"), [])
+        # lace holds letters, but only those which lie on it
+        lines = [np.stack([np.full(21, at), np.linspace(-25, 25, 21)], axis=1) for at in np.arange(-25.0, 26.0, 2.5)]
+        mesh = [*lines, *[line[:, ::-1] for line in lines], satin_circle(35)]
+        (self.folder / "lace.pes").write_bytes(steps_bytes([("#ffffff", mesh)]))
+        lace = Item(type="design", file="lace.pes", name="Lace")
+        self.assertNotIn("loose-letters", self.ids(lace, name, fabric="film"))
+        name.x = 38
+        self.assertIn("loose-letters", self.ids(lace, name, fabric="film"))
+        # nothing is inside of a ring
+        (self.folder / "ring.pes").write_bytes(steps_bytes([("#ffffff", [satin_circle(35)])]))
+        name.x = 0
+        self.assertIn("loose-letters", self.ids(Item(type="design", file="ring.pes", name="Ring"), name, fabric="film"))
 
     def test_what_would_go_through_a_back(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes([step for number, step in enumerate(TAG) if number != 2]))
@@ -417,9 +429,46 @@ class ChecksTest(FolderTest):
         self.assertEqual((check["title"], check["item"]), ("“Leo” would go through a back", name.id))
         self.assertNotIn("through-back", self.fixed("through-back", tag, name))
         self.assertEqual(name.before_step, 2)
+        # somebody who wants this has a tag
+        self.assertIn("film", self.ids(tag, name))
+        # it was chosen for another tag, whose back comes later
+        name.before_step = 3
+        self.assertIn("nearly finished", self.check("through-back", tag, name)["detail"])
         # it was decided that there is none
         name.before_step = 9
         self.assertNotIn("through-back", self.ids(tag, name))
+        self.assertNotIn("film", self.ids(tag, name))
+
+    def test_nobody_knows_which_step_holds_the_back(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG_WITH_BATTING))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 12})
+        check = self.check("through-back", tag, name, fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("The instructions of “Tag” say which step holds the back", check["detail"])
+        name.before_step = 3
+        self.assertNotIn("through-back", self.ids(tag, name, fabric="film"))
+
+    def test_tags_need_a_gap(self) -> None:
+        content = steps_bytes([(color, [line * 0.8 for line in lines]) for color, lines in TAG])
+        (self.folder / "tag.pes").write_bytes(content)
+
+        def tags(distance: float, *names: str) -> List[Item]:
+            return [Item(type="design", file="tag.pes", name=name, y=y) for name, y in zip(names, (-distance / 2, distance / 2))]
+
+        for distance in (40, 44.8):
+            check = self.check("touching", *tags(distance, "Tag", "Tag"), fabric="film")
+            self.assertEqual((check["level"], check["title"]), ("warning", "Two “Tag” touch each other"))
+        self.assertEqual(self.check("touching", *tags(40, "Star", "Moon"))["title"], "“Star” and “Moon” touch each other")
+        self.assertNotIn("touching", self.ids(*tags(48, "Tag", "Tag"), fabric="film"))
+        # one warning is enough
+        self.assertEqual(len({"touching", "covered"} & set(self.ids(*tags(6, "Tag", "Tag"), fabric="film"))), 1)
+        # appliques on a shirt can lie on each other, and small ones on a tag
+        steps = [(color, [line]) for color, line in (("#0a55a3", circle(8)), ("#0e1f7c", circle(8)), ("#f64a8a", satin_circle(8)))]
+        (self.folder / "heart.pes").write_bytes(steps_bytes(steps))
+        hearts = [Item(type="design", file="heart.pes", name="Heart", x=x) for x in (0, 14)]
+        self.assertNotIn("touching", self.ids(*hearts))
+        self.assertNotIn("touching", self.ids(tags(0, "Tag", "Tag")[0], hearts[0], fabric="film"))
 
     def test_similar_colors_of_an_applique_make_the_machine_stop(self) -> None:
         steps = [("#f64a8a", [circle(35)]), ("#f0508c", [circle(35)]), ("#f64a8a", [satin_circle(35)])]

@@ -537,12 +537,12 @@ function settle(editor, id) {
   return {x: round(item.x + x - box.center[0], 1), y: round(item.y + y - box.center[1], 1)};
 }
 
-// To where nothing else is, for something which lies on top of other things.  If those are in the way there, they make room.
-export function placeFreely(item) {
-  const {editor} = app;
+// Where things have the most room beside the rest.  If the rest is in the way there, it makes room.
+// patience: so much smaller they may be before the rest is moved
+function besideTheRest(editor, items, rest, patience) {
   const {hoop} = editor.project;
-  const rest = others(editor, [item.id]);
-  const [box, around] = [editor.scene.around([item]), editor.scene.around(rest)];
+  const own = new Set(items.map(({id}) => id));
+  const [box, around] = [editor.scene.around(items), editor.scene.around(rest)];
   const [left, top] = around.center;
   const [whole] = freeAreas(hoop, null);
   let [room, factor, across, down] = [null, 0, 0, 0];
@@ -550,25 +550,57 @@ export function placeFreely(item) {
     const place = placeIn(whole, around, [x, y]);
     const [dx, dy] = x === left && y === top ? [0, 0] : [place.x - left, place.y - top];
     const best = bestArea(freeAreas(hoop, moved(around, dx, dy)), box);
-    // rather a little smaller than everything somewhere else
-    if (best && factorFor(box, best) > factor + 0.1) [room, factor, across, down] = [best, factorFor(box, best), dx, dy];
+    if (best && factorFor(box, best) > factor + patience) [room, factor, across, down] = [best, factorFor(box, best), dx, dy];
   }
-  if (factor < Math.max(0.5, app.stage.resizeLimits([item]).low)) {
-    toast('There is not enough room beside it. Make something smaller first, or use a new project.');
-    return;
-  }
+  if (!room) return {factor: 0};
   const size = {width: box.width * factor, height: box.height * factor};
   const [from, to] = [box.center, placeIn(room, size, box.center)];
   // what has moved anyway can be in the middle together: the machine stitches it there
   const isMoved = across || down;
   const [x, y] = isMoved ? middleOf(bothOf(moved(around, across, down), {
     left: to.x - size.width / 2, right: to.x + size.width / 2, top: to.y - size.height / 2, bottom: to.y + size.height / 2})) : [0, 0];
-  editor.edit('Move to a free place', isMoved ? [item, ...rest] : [item], (target) => {
-    const isIt = target.id === item.id;
+  return {factor, isMoved, move: (target) => {
+    const isIt = own.has(target.id);
     if (isIt && factor < 1) editor.scale(target, factor, ...from);
     target.x = round(target.x - x + (isIt ? to.x - from[0] : across));
     target.y = round(target.y - y + (isIt ? to.y - from[1] : down));
-  });
+  }};
+}
+
+const isMadeInSteps = (editor, {id}) => Boolean(editor.preview?.items[id]?.steps?.length);
+
+// To where nothing else is, for something which lies on top of other things
+export function placeFreely(item) {
+  const {editor} = app;
+  const {items: known} = editor.preview;
+  const isTag = isMadeInSteps(editor, item);
+  // a tag takes along what is stitched on it, and its size is right for the fabric
+  const items = editor.project.items.filter(({id}) => id === item.id || known[id]?.on_applique?.applique === item.id);
+  const rest = others(editor, items.map(({id}) => id));
+  // rather a little smaller than everything somewhere else
+  const {factor, isMoved, move} = besideTheRest(editor, items, rest, isTag ? 0 : 0.1);
+  if (factor < (isTag ? 1 : Math.max(0.5, app.stage.resizeLimits(items).low))) {
+    toast('There is not enough room beside it. Make something smaller first, or use a new project.');
+    return;
+  }
+  editor.edit('Move to a free place', isMoved ? [...items, ...rest] : items, move);
+}
+
+// The copy of a tag has to be beside it: both are made at the same time, and their fabric needs room
+export function duplicate(items = app.editor.selected) {
+  const {editor} = app;
+  if (items.some((item) => !item.hidden && isMadeInSteps(editor, item))) {
+    const copies = editor.copies(items);
+    const rest = others(editor, []);
+    const {factor, move} = besideTheRest(editor, copies, rest, 0);
+    if (factor === 1) {
+      const ids = new Set(rest.map(({id}) => id));
+      copies.forEach(move);
+      editor.addItems(copies, 'Duplicate', {prepare: (project) => project.items.filter(({id}) => ids.has(id)).forEach(move)});
+      return;
+    }
+  }
+  editor.duplicate(items);
 }
 
 const moved = ({left, top, right, bottom}, x, y) => ({left: left + x, top: top + y, right: right + x, bottom: bottom + y});

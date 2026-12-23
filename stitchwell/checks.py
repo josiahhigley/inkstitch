@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
+import shapely
+from lib.svg import PIXELS_PER_MM
 from lib.threads.similar import CLOSE_COLORS, color_distance
 
 from . import machine
@@ -23,6 +25,7 @@ from .digitize.grade import PALE_LINES
 from .digitize.words import is_rough
 from .engine import Stitched, arrange, count_thread_changes
 from .fabrics import FABRICS, FOR_SMALL_LETTERS, Fabric, get_fabric
+from .layers import OVERLAP_MM
 from .lettering import smallest_height
 from .machine import UNITS_PER_MM, MachineBlock
 from .model import Hoop, Item, Project, text_settings
@@ -133,6 +136,8 @@ THIN_MM, WIDE_SHARE = 1.2, 0.3
 GAP_MM = 8
 # Two things only cover each other if both have stitches near this share of what they have in common.  A wreath around a picture has not.
 TOUCHING = 0.4
+# Lace has holes up to this size (mm).  It holds a letter which has this much of itself on the lace.
+LACE_GAP_MM, HELD = 4.0, 0.5
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 # A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
@@ -158,7 +163,7 @@ def run_checks(stitched: Stitched, stats: Stats, blocks: Sequence[MachineBlock])
             checks += _item_checks(stitched, item, fabric, has_room)
     if blocks:
         checks += _hoop_checks(stitched, stats, blocks)
-        checks += _covered_checks(stitched, blocks)
+        checks += _covered_checks(stitched, blocks) or _touching_checks(stitched)
         checks += _back_checks(stitched)
         if fabric.id != "film":
             checks += _fabric_color_checks(stitched, blocks)
@@ -545,11 +550,43 @@ def topping(fabric: Fabric, stitched: Stitched) -> str:
 def _back_checks(stitched: Stitched) -> List[Check]:
     """What is stitched after the back is attached goes through it.  It isn't certain that there is one, so this is only a tip."""
     items = {item.id: item for item in stitched.project.items}
-    return [Check("through-back", "tip", f"“{name_of(items[item_id])}” would go through a back",
-                  f"It is stitched when “{name_of(items[place.applique])}” is finished. "
-                  "If you tape fabric under the hoop for a back, the stitches show there.",
-                  item_id, Fix("Stitch it before the back", [_change(items[item_id], "before_step", place.back_step)]))
-            for item_id, place in stitched.on_applique.items() if place.before_step is None and place.back_step is not None and not place.chosen]
+    checks = []
+    for item_id, place in stitched.on_applique.items():
+        # Somebody can choose to stitch it at the end.  A step before that could have been chosen for another design.
+        is_too_late = not place.chosen if place.before_step is None else place.back_step is not None and place.before_step > place.back_step
+        if not is_too_late or place.back_step is None and not place.is_unclear:
+            continue
+        name, below = name_of(items[item_id]), name_of(items[place.applique])
+        detail = (f"It is stitched when “{below}” is {'finished' if place.before_step is None else 'nearly finished'}. "
+                  "If you tape fabric under the hoop for a back, the stitches show there.")
+        fix = None
+        if place.is_unclear:
+            detail += (f" The instructions of “{below}” say which step holds the back. Select “{name}”, click “Stitched after the design below it” "
+                       "and choose this step.")
+        else:
+            fix = Fix("Stitch it before the back", [_change(items[item_id], "before_step", place.back_step)])
+        checks.append(Check("through-back", "tip", f"“{name}” would go through a back", detail, item_id, fix))
+    return checks
+
+
+def _touching_checks(stitched: Stitched) -> List[Check]:
+    """Tags need a gap between them, because the fabric of one would be laid over the other one."""
+    is_film = stitched.project.fabric == "film"
+    tags = [item_id for item_id, result in stitched.items.items()
+            if result.units and any(piece.finish_before is not None or is_film for piece in result.pieces)]
+    shapes = {item_id: shapely.union_all([unit.geometry for unit in stitched.units if unit.item.id == item_id]) for item_id in tags}
+    items = {item.id: item for item in stitched.project.items}
+    for lower, upper in combinations(shapes, 2):
+        # a small applique can lie on a large one
+        is_on_it = any(place.applique == other for item_id, other in ((lower, upper), (upper, lower)) if (place := stitched.on_applique.get(item_id)))
+        if is_on_it or not shapely.dwithin(shapes[lower], shapes[upper], OVERLAP_MM * PIXELS_PER_MM):
+            continue
+        name, other = name_of(items[lower]), name_of(items[upper])
+        return [Check("touching", "warning", f"Two “{name}” touch each other" if name == other else f"“{name}” and “{other}” touch each other",
+                      "The fabric of one would lie on the edge of the other. Leave a gap between them."
+                      + (" Then the machine also makes both at the same time, with fewer stops." if items[lower].file == items[upper].file else ""),
+                      upper)]
+    return []
 
 
 def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
@@ -558,7 +595,10 @@ def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
     film = get_fabric("film")
     if fabric is film:
         return _loose_letter_checks(stitched)
-    if not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
+    # somebody who stitches something before the back wants to have one
+    has_back = any(place.chosen and place.before_step is not None and place.back_step is not None and place.before_step <= place.back_step
+                   for place in stitched.on_applique.values())
+    if not has_back and not any(piece.finish_before is not None for item in stitched.items.values() for piece in item.pieces):
         return []
     changes = {"fabric": film.id}
     if stitched.project.fabric_color in [fabric.color for fabric in FABRICS]:
@@ -571,10 +611,18 @@ def _film_checks(stitched: Stitched, fabric: Fabric) -> List[Check]:
 def _loose_letter_checks(stitched: Stitched) -> List[Check]:
     """Lace is made for film.  Letters need something which holds them."""
     loose = [item for item in stitched.project.items if item.type == "text" and stitched.items.get(item.id) and stitched.items[item.id].units
-             and item.id not in stitched.on_applique]
+             and item.id not in stitched.on_applique and not _is_held(stitched, item)]
     return [Check("loose-letters", "warning", f"“{name_of(item)}” falls apart without fabric",
                   "The film is washed out, and then nothing holds the letters. Put them on a tag, or choose the fabric you stitch on.", item.id)
             for item in loose[:1]]
+
+
+def _is_held(stitched: Stitched, text: Item) -> bool:
+    """Whether each letter lies on the stitches of something else, for example on lace"""
+    gap = LACE_GAP_MM / 2 * PIXELS_PER_MM
+    others = shapely.union_all([unit.geometry for unit in stitched.units if unit.item.type != "text"]).buffer(gap).buffer(-gap)
+    letters = shapely.get_parts(shapely.union_all([unit.geometry for unit in stitched.units if unit.item.id == text.id]))
+    return bool((shapely.area(shapely.intersection(letters, others)) >= HELD * shapely.area(letters)).all())
 
 
 def _stabilizer_checks(stats: Stats, fabric: Fabric) -> List[Check]:
