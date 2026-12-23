@@ -33,7 +33,7 @@ const {Editor, Session, newItem, newProject} = await load('session');
 const {Panel, recolor} = await load('panel');
 const {openSend} = await load('send');
 const {openLettering} = await load('lettering');
-const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, openFiles} = await load('flow');
+const {adjustPicture, cancelSetup, changePicture, cropPicture, duplicateProject, finishSetup, goHome, loadProjects, openFiles} = await load('flow');
 const {motifOf, placeOf, rememberFiles} = await load('pictures');
 const {SetupScreen} = await load('setup');
 const {PlayerBar} = await load('canvas');
@@ -249,6 +249,53 @@ test('checks of old stitches do not say that everything is fine', () => {
   assert.match(textOf(Panel()), /Everything looks good/);
   editor.problem = 'Stitchwell is not answering.';
   assert.doesNotMatch(textOf(Panel()), /Everything looks good/);
+});
+
+test('only another color of the fabric is checked, too', async () => {
+  const dark = {id: 'hard-to-see', level: 'warning', title: '“Mia” can hardly be seen on this fabric', detail: '', item: null, fix: {label: 'Use White', changes: []}};
+  let ready = [];
+  answers['POST /api/stitch'] = (project) => new Promise((resolve) => {
+    ready.push(() => resolve(stitchesFor(project, {checks: project.fabric_color === '#1d1d20' ? [dark] : []})));
+  });
+  const project = {...newProject(), items: [newItem('text', {name: 'Mia', settings: {text: 'Mia', font: 'script', height: 20}})]};
+  const editor = (app.editor = new Editor(project, nothing));
+  app.screen = 'hoop';
+  const answer = async () => {
+    await until(() => ready.length);
+    ready.shift()();
+    await until(() => editor.current);
+  };
+  editor.stitch();
+  await answer();
+  assert.match(textOf(Panel()), /Everything looks good/);
+
+  click(Panel(), 'Cotton (woven)');
+  const chooser = () => app.popover.content();
+  click(chooser(), 'Black');
+  assert.equal(sent('POST /api/stitch').at(-1).body.fabric_color, '#1d1d20');
+  assert.doesNotMatch(textOf(Panel()), /Everything looks good/, 'nobody knows that yet');
+  await answer();
+  assert.match(textOf(Panel()), /can hardly be seen/);
+
+  // back to white: the old warning can't be used any more
+  click(chooser(), 'White');
+  assert.ok(button(Panel(), 'Use White').props.disabled);
+  await answer();
+  assert.match(textOf(Panel()), /Everything looks good/);
+  editor.undo();
+  await answer();
+  assert.match(textOf(Panel()), /can hardly be seen/);
+  assert.ok(!button(Panel(), 'Use White').props.disabled);
+  editor.redo();
+  await answer();
+  assert.match(textOf(Panel()), /Everything looks good/);
+
+  // in the color field only the last one of many colors is asked for
+  const before = sent('POST /api/stitch').length;
+  for (const value of ['#111111', '#181818', '#1d1d20']) all(chooser(), ({props}) => props.type === 'color')[0].props.onInput({target: {value}});
+  await answer();
+  assert.deepEqual(sent('POST /api/stitch').slice(before).map(({body}) => body.fabric_color), ['#1d1d20']);
+  assert.match(textOf(Panel()), /can hardly be seen/);
 });
 
 test('the hoop has the same rules as the checks', () => {
@@ -844,6 +891,29 @@ test('what lies on top of something else can be moved to a free place', () => {
   assert.deepEqual(app.editor.project.items.map(({x, y}) => [x, y]), [[0, 0], [0, 0]]);
 });
 
+test('what lies below makes room if nothing is free beside it', () => {
+  const editor = openWithPicture(85);
+  const [first] = editor.project.items;
+  const small = {...first, id: 'second', name: 'star', width: 80};
+  const check = {id: 'covered', level: 'warning', title: '“star” lies on top of “cat”', detail: '', item: 'second', fix: null};
+  const place = () => app.editor.project.items.map(({x, y, width}) => [x, y, width]);
+  open({items: [first, small]}, {bounds: [-42.5, -42.5, 42.5, 42.5], checks: [check]});
+  click(Panel(), 'Find a free place');
+  assertSideBySide(app.editor.project.items, app.editor.project.hoop);
+  assert.deepEqual(place().map(([, , width]) => width), [85, 80], 'nothing gets smaller');
+  const {top, bottom} = app.editor.scene.around(app.editor.project.items);
+  assert.ok(Math.abs(top + bottom) < 0.2, 'and both together are in the middle, where the machine stitches them');
+  app.editor.undo();
+  assert.deepEqual(place(), [[0, 0, 85], [0, 0, 80]]);
+
+  // really no room: it says so, and nothing moves
+  const large = {...small, width: 120};
+  open({items: [{...first, width: 125}, large]}, {bounds: [-62.5, -62.5, 62.5, 62.5], checks: [check]});
+  click(Panel(), 'Find a free place');
+  assert.match(app.toasts.at(-1).text, /There is not enough room beside it/);
+  assert.deepEqual(place(), [[0, 0, 125], [0, 0, 120]]);
+});
+
 test('a name is never put on top of a picture, and gets smaller if there is only a little room', async () => {
   for (const [side, height] of [[100, 20], [128, 20]]) {
     const editor = openWithPicture(side);
@@ -966,7 +1036,39 @@ test('a picture which was only tried out is no deleted project, but it can come 
   assert.match(textOf(StartScreen()), /deleted/i);
 });
 
+test('Undo for a picture which was tried out is gone as soon as another one is opened', async () => {
+  await add(picture());
+  await cancelSetup();
+  assert.match(app.toasts.at(-1).text, /was not kept/);
+  await add(picture());
+  assert.ok(app.setup);
+  assert.deepEqual(app.toasts, []);
+});
+
 // --------------------------------------------------------------------------------------------------------------- files
+
+test('files which are dropped while a picture is set up are not ignored', async () => {
+  await add(picture());
+  const before = sent('POST /api/files').length;
+  await openFiles([{name: 'rose.pes'}]);
+  assert.equal(sent('POST /api/files').length, before);
+  assert.match(app.toasts.at(-1).text, /Finish this picture first, then add the next one\./);
+});
+
+test('a damaged project is not kept secret', async () => {
+  let problem = 'One project could not be read any more.';
+  answers['GET /api/projects'] = () => ({projects: [], problem});
+  answers['GET /api/projects?trash=1'] = () => ({projects: []});
+  await loadProjects();
+  assert.deepEqual(app.toasts.map(({text, kind}) => [text, kind]), [[problem, 'problem']]);
+  // the server says it once, so it stays when something is opened
+  answers['POST /api/files'] = () => ({files: [], errors: []});
+  await openFiles([{name: 'rose.pes'}]);
+  assert.equal(app.toasts.length, 1);
+  problem = '';
+  await loadProjects();
+  assert.equal(app.toasts.length, 1);
+});
 
 test('a folder is opened like a zip file', async () => {
   Object.assign(app.info, {picture_extensions: ['jpg', 'png'], design_extensions: ['dst', 'pes']});
@@ -1046,11 +1148,13 @@ test('a thread can be left out while the stitches are made', () => {
 });
 
 test('a thread is called what it looks like, not what the machine calls it', () => {
-  openWithThreads(['#84583a', 'Amber Red', {looks: 'brown'}], ['#4a4a4a', 'Dark Gray', {looks: ''}], ['#6a6a6a', 'Dark Gray', {shade: 'lighter'}]);
+  openWithThreads(['#84583a', 'Amber Red', {looks: 'brown'}], ['#4a4a4a', 'Dark Gray', {looks: ''}], ['#6a6a6a', 'Dark Gray', {shade: 'the lighter one of two'}],
+    ['#5a3a28', 'Dark Gray', {looks: 'dark brown', shade: 'the darker one of two'}]);
   const rows = byClass(Panel(), 'thread').map((row) => textOf(row));
   assert.match(rows[0], /Brown “Amber Red” on the machine/);
   assert.match(rows[1], /Dark Gray 100 stitches/);
   assert.match(rows[2], /Dark Gray The lighter one of two/);
+  assert.match(rows[3], /Dark brown “Dark Gray” on the machine, the darker one of two/);
 });
 
 test('the steps at the machine have the same words', async () => {

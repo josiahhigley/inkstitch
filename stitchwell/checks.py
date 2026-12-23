@@ -123,12 +123,16 @@ HARD_TO_SEE, EASY_TO_SEE = 14.0, 35.0
 HIDDEN_SHARE = 0.6
 # Two things are in each other's way if they share this much of the smaller one, unless that is much smaller: it can be meant to be there
 COVERED, MUCH_SMALLER = 0.5, 0.25
+# The same if the larger one has stitches on less than this share of itself.  In a sketch something small can hide an eye.
+ONLY_LINES, LINES_COVERED, MUCH_SMALLER_THAN_LINES = 0.6, 0.3, 0.1
 # Nobody sees something any more which is covered so much
 BURIED = 0.8
 # What is narrower than this disappears between the loops of a towel (mm), unless so much of a design is wider
 THIN_MM, WIDE_SHARE = 1.2, 0.3
 # Gaps between stitches which are smaller than this belong to a thing (mm)
-GAP_MM = 5
+GAP_MM = 8
+# Two things only cover each other if both have stitches near this share of what they have in common.  A wreath around a picture has not.
+TOUCHING = 0.4
 # so many pairs of threads which look the same are tried out
 MAX_TRIED_PAIRS = 4
 # A beginner doesn't expect that a picture needs more than the first one.  The second one is worse than colors which aren't quite right.
@@ -185,6 +189,9 @@ def verdict(stitched: Stitched, stats: Stats, checks: Sequence[Check]) -> Option
     for name in ABOUT_THE_PICTURE:
         if name in found:
             return Verdict("poor", f"{found[name].title}. {found[name].detail}")
+    if "hard-to-see" in found:
+        return Verdict("fair", "Its thread looks nearly like the fabric, so it can hardly be seen. "
+                               "You can choose another thread or fabric in the next step.")
     if stats.minutes > (LONG_MINUTES if grade == "good" else VERY_LONG_MINUTES):
         return Verdict("fair", f"About {duration(stats.minutes)} at the machine.", slow=True)
     return Verdict("fair" if trims else grade, " ".join(filter(None, (advice, trims))))
@@ -373,13 +380,20 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
         return []
     # a piece of fabric is there to be covered
     wanted = {item.id for item in items if not any(unit.applique for unit in stitched.items[item.id].units)}
-    areas = {owner: cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM)) > 0 for owner, canvas in _drawn(blocks, wanted, 1).items()}
+    drawn = _drawn(blocks, wanted, 1)
+    shapes = {owner: _without_holes(cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, _disk(GAP_MM))) for owner, canvas in drawn.items()}
+    near = {owner: cv2.dilate(canvas, _disk(GAP_MM)) > 0 for owner, canvas in drawn.items()}
     found = []
-    for lower, upper in combinations([item for item in items if item.id in areas], 2):
-        below, above = int(areas[lower.id].sum()), int(areas[upper.id].sum())
-        shared = int((areas[lower.id] & areas[upper.id]).sum())
-        smaller = min(below, above)
-        in_the_way = "text" not in (lower.type, upper.type) and shared > COVERED * smaller and smaller > MUCH_SMALLER * max(below, above)
+    for lower, upper in combinations([item for item in items if item.id in shapes], 2):
+        below, above = int(shapes[lower.id].sum()), int(shapes[upper.id].sum())
+        common = shapes[lower.id] & shapes[upper.id]
+        shared, smaller = int(common.sum()), min(below, above)
+        if any((near[item.id] & common).sum() <= TOUCHING * shared for item in (lower, upper)):
+            continue
+        larger = lower if below >= above else upper
+        only_lines = (drawn[larger.id] > 0).sum() < ONLY_LINES * max(below, above)
+        covered, much_smaller = (LINES_COVERED, MUCH_SMALLER_THAN_LINES) if only_lines else (COVERED, MUCH_SMALLER)
+        in_the_way = "text" not in (lower.type, upper.type) and shared > covered * smaller and smaller > much_smaller * max(below, above)
         if in_the_way or shared > BURIED * below:
             found.append((lower, upper))
     if not found:
@@ -388,7 +402,7 @@ def _covered_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[
     others = [item for item in items if any(item in pair for pair in found[1:]) and item not in found[0]]
     more = f" The same happens to {_listed([_name_of(item) for item in others])}." if others else ""
     return [Check("covered", "warning", f"“{_name_of(upper)}” lies on top of “{_name_of(lower)}”",
-                  "The machine stitches both, one over the other: it gets thick and stiff, and what is below can't be seen. "
+                  "The machine stitches both, one over the other: it gets thick and stiff, and what is below is hidden or hard to recognize. "
                   f"Move one of them, or put it into a project of its own.{more}", upper.id)]
 
 
@@ -406,6 +420,12 @@ def _drawn(blocks: Sequence[MachineBlock], wanted: Set[str], pixels_per_mm: floa
         canvas = result.setdefault(owner, np.zeros((height, width), dtype=np.uint8))
         cv2.polylines(canvas, [(piece - start).astype(np.int32)], False, 1)
     return result
+
+
+def _without_holes(canvas: np.ndarray) -> np.ndarray:
+    """The whole face for a sketch which only has its lines"""
+    outlines, _tree = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    return cv2.drawContours(np.zeros_like(canvas), outlines, -1, 1, cv2.FILLED) > 0
 
 
 def _disk(size: float) -> np.ndarray:
@@ -604,10 +624,12 @@ def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Ch
     """Two threads which look the same, or have the same name on the machine, are one thread change too many."""
     amounts: Dict[str, int] = {}
     names: Dict[str, str] = {}
-    for block, thread in zip(blocks, machine.block_threads(blocks)):
+    words = {}
+    for block, thread, about in zip(blocks, machine.block_threads(blocks), thread_words(blocks)):
         if not block.applique:
             amounts[block.color] = amounts.get(block.color, 0) + block.stitches
             names[block.color] = thread.name
+            words[block.color] = about.looks or thread.name.lower()
     chosen = {unit.color for unit in stitched.units if unit.chosen}
     pairs: List[Tuple[float, str, str]] = []
     for first, second in combinations(amounts, 2):
@@ -621,11 +643,10 @@ def _color_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Ch
         colors = _with_one_thread(stitched, {first, second}, keep)
         saved = count_thread_changes(stitched.units) - _thread_changes_with(stitched, colors)
         if saved > 0:
-            name = names[keep]
             less_work = "a thread change" if saved == 1 else f"{saved} thread changes"
             changes = [_change(item, "colors", colors[item.id]) for item in stitched.project.items if item.id in colors]
-            title = "Two threads look almost the same" if distance < CLOSE_COLORS else f"The machine calls two threads “{name}”"
-            return [Check("similar-colors", "tip", title, f"Use one {name.lower()} for both and save {less_work}.",
+            title = "Two threads look almost the same" if distance < CLOSE_COLORS else f"The machine calls two threads “{names[keep]}”"
+            return [Check("similar-colors", "tip", title, f"Use one {words[keep]} for both and save {less_work}.",
                           fix=Fix("Use one thread", changes))]
     return []
 
@@ -634,8 +655,10 @@ def _name_checks(stitched: Stitched, blocks: Sequence[MachineBlock]) -> List[Che
     """Skin can be "Amber Red" for the machine, and nobody should put that on the needle."""
     # who has chosen a thread knows it
     chosen = {unit.color for unit in stitched.units if unit.chosen}
+    # the list of the threads has the others, too
     misleading = dict.fromkeys((words.looks, thread.name) for block, thread, words in zip(blocks, machine.block_threads(blocks), thread_words(blocks))
-                               if words.looks and block.color not in chosen)
+                               if words.looks and block.color not in chosen
+                               and color_distance(machine.rgb(block.color), thread.rgb) > OTHER_THREAD)
     if not misleading:
         return []
     texts = [f"The {looks} thread is “{name}” there." for looks, name in misleading]

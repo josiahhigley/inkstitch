@@ -287,9 +287,10 @@ export function openMessages(title, messages) {
 
 let toastId = 0;
 
-export function toast(text, {action = null, kind = '', seconds = 6, id = ++toastId} = {}) {
+// stays: it is still true when something else is opened
+export function toast(text, {action = null, kind = '', seconds = 6, id = ++toastId, stays = false} = {}) {
   dismiss(id);
-  const entry = {id, text, action, kind};
+  const entry = {id, text, action, kind, stays};
   entry.timer = setTimeout(() => dismiss(id), seconds * 1000);
   app.toasts = [...app.toasts, entry].slice(-3);
   app.update();
@@ -304,7 +305,7 @@ export function dismiss(id) {
 
 // What was wrong with something which is over now
 export function dismissProblems() {
-  for (const entry of app.toasts.filter((other) => other.kind === 'problem')) dismiss(entry.id);
+  for (const entry of app.toasts.filter((other) => other.kind === 'problem' && !other.stays)) dismiss(entry.id);
 }
 
 export function ToastHost() {

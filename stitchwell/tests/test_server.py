@@ -298,8 +298,9 @@ class ContractTest(ServerTest):
         with patch.object(native, "reveal") as reveal:
             self.ok("POST", "/api/reveal", {})
         reveal.assert_called_once_with(str(self.folder / "Downloads" / "Emmas-bib.pes"))
-        with patch.object(native, "share", return_value=False):
-            self.assert_error(self.call("POST", "/api/share", {}), 400)
+        for mac, text in ((True, "The share menu did not open."), (False, "Sharing only works in the Mac app.")):
+            with patch.object(native, "share", return_value=False), patch.object(native, "MAC", mac):
+                self.assert_error(self.call("POST", "/api/share", {}), 400, f"{text} The file is in your Downloads folder.")
 
         self.assert_error(self.call("POST", "/api/export", {**order, "drive": "/etc"}), 400, "isn't plugged in")
         self.assert_error(self.call("POST", "/api/export", {**order, "to": "moon"}), 400)

@@ -19,7 +19,7 @@ import {app, fabricOf, said, setSetting, stabilizerOf, toppingOf, unit} from './
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, isThread, stiffness, threadSteps, usesOf} from './threads.js';
 import {Button, closePopover, dismiss, Field, IconButton, openMenu, openPopover, Segmented, Slider, Swatch, Switch, toast} from './ui.js';
-import {debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plural, sizeText} from './util.js';
+import {capital, debounce, duration, inUnit, MM_PER_INCH, number, parseLength, plural, sizeText} from './util.js';
 
 const FABRIC_COLORS = [
   ['#ffffff', 'White'], ['#e6e2d9', 'Natural'], ['#c9ccd1', 'Gray'], ['#4a4d52', 'Charcoal'], ['#1d1d20', 'Black'], ['#22304d', 'Navy'], ['#5b708d', 'Denim blue'],
@@ -65,7 +65,7 @@ function FabricChooser() {
   const {fabrics} = app.info;
   const own = fabrics.some((fabric) => fabric.color === project.fabric_color);
   const change = (values, label) => {
-    editor.change(label, (next) => Object.assign(next, values), {when: 'fabric' in values ? 'now' : 'no'});
+    editor.change(label, (next) => Object.assign(next, values));
     remember();
   };
   return [
@@ -78,7 +78,7 @@ function FabricChooser() {
     h('div', {class: 'fabric-colors'}, FABRIC_COLORS.map(([color, name]) => h('button', {
       type: 'button', key: color, title: name, 'aria-label': name, 'aria-pressed': String(color === project.fabric_color), style: {'--color': color}, onClick: () => change({fabric_color: color}, 'Change fabric color'),
     })), h('label', {class: 'any-color', title: 'Any color'}, h('input', {
-      type: 'color', value: project.fabric_color, 'aria-label': 'Any color', onInput: (event) => editor.change('Change fabric color', (next) => { next.fabric_color = event.target.value; }, {series: 'fabric color', when: 'no'}),
+      type: 'color', value: project.fabric_color, 'aria-label': 'Any color', onInput: (event) => editor.change('Change fabric color', (next) => { next.fabric_color = event.target.value; }, {series: 'fabric color', when: 'later'}),
       onChange: remember,
     }))),
     h('p', {class: 'hint fabric-tip'}, icon('hoop', 18), said(fabricOf(project).tip || fabricOf(project).hooping)),
@@ -285,6 +285,8 @@ function ThreadRow(steps, step, position, selected) {
   const again = step.sameAs !== undefined && steps.findIndex((other) => other.index === step.sameAs) + 1;
   const dim = selected && !step.uses.some((use) => selected.has(use.item));
   const target = threadDrag?.moved && threadDrag.over === step.index;
+  // what tells it apart from the others with the same words
+  const about = capital([step.looks && `“${step.name}” on the machine`, step.shade].filter(Boolean).join(', '));
   const pick = (anchor) => {
     light(-1);
     openThread(anchor, steps, step);
@@ -297,7 +299,7 @@ function ThreadRow(steps, step, position, selected) {
     }))] : []),
   ], name);
   return h('li', {
-    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', step.hint && 'has-hint', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
+    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', (step.hint || step.looks) && 'has-hint', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
     onPointerenter: () => !threadDrag && light(step.index),
     onPointerdown: (event) => {
       if (event.button || event.target.closest('.thread-more')) return;
@@ -310,7 +312,7 @@ function ThreadRow(steps, step, position, selected) {
     type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
     onFocus: () => light(step.index), onBlur: () => light(-1),
   }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
-  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : step.looks ? `“${step.name}” on the machine` : step.shade ? `The ${step.shade} one of two` : `${number(step.stitches)} stitches`))),
+  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : about || `${number(step.stitches)} stitches`))),
   h('span', {class: 'thread-time'}, duration(step.minutes))),
   IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
 }
@@ -382,18 +384,20 @@ function Direction(uses) {
 
 // ------------------------------------------------------------------------------------------------- checks and summary
 
+// Until the newest stitches are checked nobody knows whether something is still true, so it can't be used
 export function CheckList(checks, onFix = null) {
   const {editor} = app;
+  const old = !editor.current;
   const covering = ({id, item}) => id === 'covered' && editor.item(item);
-  return h('ul', {class: 'checks'}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
+  return h('ul', {class: classes('checks', old && 'old')}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
     h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, said(check.title)), check.detail && h('p', null, said(check.detail)),
-      check.fix ? Button({label: said(check.fix.label), small: true, onClick: () => { editor.fix(check); onFix?.(); }}) :
-        covering(check) && Button({label: 'Find a free place', small: true, onClick: () => { placeFreely(covering(check)); onFix?.(); }})))));
+      check.fix ? Button({label: said(check.fix.label), small: true, disabled: old, onClick: () => { editor.fix(check); onFix?.(); }}) :
+        covering(check) && Button({label: 'Find a free place', small: true, disabled: old, onClick: () => { placeFreely(covering(check)); onFix?.(); }})))));
 }
 
 function CheckSection() {
-  const {preview, problem} = app.editor;
+  const {preview, problem, current} = app.editor;
   const checks = preview?.checks || [];
   if (problem) {
     return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
@@ -401,7 +405,8 @@ function CheckSection() {
   }
   return h('section', {class: 'panel-section', id: 'checks', 'aria-label': 'Checks'}, h('h2', null, 'Checks'),
     !preview && h('p', {class: 'hint'}, 'Looked at as soon as the stitches are there'),
-    checks.length ? CheckList(checks) : preview && h('div', {class: 'all-good'}, icon('checkCircle', 18), h('span', null, preview.blocks.length ? 'Everything looks good' : 'Nothing to check yet')));
+    checks.length ? CheckList(checks) : preview && h('div', {class: classes('all-good', !current && 'old')}, icon(current ? 'checkCircle' : 'more', 18),
+      h('span', null, !current ? 'Looking at it again' : preview.blocks.length ? 'Everything looks good' : 'Nothing to check yet')));
 }
 
 function Summary(steps) {
@@ -413,7 +418,7 @@ function Summary(steps) {
   const problems = preview.checks.filter((check) => check.level === 'error').length;
   const warnings = preview.checks.filter((check) => check.level === 'warning').length;
   const changes = Math.max(0, steps.length - 1);
-  return h('div', {class: classes('summary', editor.busy && 'waiting')},
+  return h('div', {class: classes('summary', !editor.current && 'waiting')},
     h('div', {class: 'summary-main'}, h('b', null, number(changes)), h('span', null, changes === 1 ? 'thread change' : 'thread changes'),
       (problems || warnings) > 0 && h('button', {
         type: 'button', class: classes('summary-checks', problems ? 'error' : 'warning'), onClick: () => document.getElementById('checks').scrollIntoView({behavior: 'smooth', block: 'start'}),

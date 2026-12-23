@@ -16,6 +16,7 @@ from shapely.ops import unary_union
 
 from stitchwell.artwork import Artwork
 from stitchwell.digitize import convert, digitize, faces, grade, photo, subject
+from stitchwell.digitize.background import add_margin
 from stitchwell.digitize.memory import Memory
 from stitchwell.digitize.picture import HIGHEST, LARGEST_AREA, ColorCounts, Picture, find_kind, read_picture
 from stitchwell.fabrics import get_fabric
@@ -125,7 +126,7 @@ class PhotoTest(TestCase):
         # the same picture everywhere: there is nothing special to look at
         picture.lab = np.tile(picture.lab[:80, :80], (12, 12, 1))[:picture.size[0], :picture.size[1]]
         picture.rgb = np.tile(picture.rgb[:80, :80], (12, 12, 1))[:picture.size[0], :picture.size[1]]
-        picture.glance = None
+        picture.glance = picture.look = None
         found = subject.find(picture, self.path("pet"), PictureSettings())
         self.assertEqual("frame", found.kind)
         self.assertGreater(found.mask.mean(), 0.3)
@@ -259,9 +260,34 @@ class PhotoTest(TestCase):
         for exact, kind in ((0.26, "photo"), (0.6, "flat")):
             self.assertEqual(kind, find_kind(picture, ColorCounts(0.06, exact, 0.62), rgba))
 
-    def test_glance_is_the_same_in_every_size(self) -> None:
-        first, second = (read_picture(self.path("pet"), width, None).glance for width in (30.0, 160.0))
-        np.testing.assert_array_equal(first, second)
+    def test_copies_are_the_same_in_every_size(self) -> None:
+        first, second = (read_picture(self.path("pet"), width, None) for width in (30.0, 160.0))
+        np.testing.assert_array_equal(first.glance, second.glance)
+        np.testing.assert_array_equal(first.look, second.look)
+
+    def test_eyes_are_at_the_same_place_in_every_size(self) -> None:
+        places = []
+        for width in (60.0, 85.0, 100.0, 130.0):
+            picture = read_picture(self.path("pet"), width, None)
+            photo.pets_of(picture, photo.look_at(picture, self.path("pet"), PictureSettings(), Artwork(width, width, [])))
+            assert picture.pets
+            left, top, right, bottom = picture.region
+            share = np.array([right - left, bottom - top]) / picture.size[::-1]
+            places.append([(left, top) + (spot.middle + 0.5) * share for spot in (*picture.pets[0].eyes, picture.pets[0].nose) if spot])
+        self.assertEqual(3, len(places[0]))
+        for other in places[1:]:
+            np.testing.assert_allclose(places[0], other, atol=1e-3)
+        # where pet_photo() has them
+        np.testing.assert_allclose(places[0], np.array([(255, 185), (345, 185), (300, 235)]) / (600, 450), atol=0.012)
+
+    def test_margin_is_around_every_copy(self) -> None:
+        image = np.zeros((300, 400, 4), dtype=np.uint8)
+        cv2.circle(image, (200, 150), 140, (40, 80, 160, 255), -1)
+        cv2.imwrite(self.path("ball"), image)
+        picture = read_picture(self.path("ball"), WIDTH, None)
+        before = np.array(picture.close_look.shape[:2]) / picture.size
+        add_margin(picture, None)
+        np.testing.assert_allclose(before, np.array(picture.close_look.shape[:2]) / picture.size, rtol=0.003)
 
     def test_nothing_to_stitch(self) -> None:
         artwork = Artwork(50, 50, [])

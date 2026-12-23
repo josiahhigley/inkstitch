@@ -45,6 +45,13 @@ class SheetTest(FolderTest):
         self.assertIn("The machine calls it Amber Red.", sheet)
         self.assertNotRegex(sheet, r"Amber Red \d")
         self.assertRegex(sheet, r"<b>Red \d+</b>")
+        self.assertIn("Where there is none, take the closest color you have.", sheet)
+        # here the spool with this name is the right one
+        sheet = self.sheet(60, 60, ["#d15c00", "#ed171f"])
+        self.assertIn("<b>Orange</b>", sheet)
+        self.assertIn("The machine calls it Reddish Brown 337.", sheet)
+        self.assertNotIn("closest color", sheet)
+        self.assertIn("The lighter one of two.", self.sheet(60, 60, ["#000000", "#141414"]))
 
     def test_film_only_for_small_letters(self) -> None:
         self.assertNotIn("film", self.sheet(60, 60, fabric="tshirt"))

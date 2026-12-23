@@ -62,6 +62,10 @@ class Face:
         return Face((self.left - left) * factor, (self.top - top) * factor, self.width * factor, self.height * factor,
                     (self.points - (left, top)) * factor, self.score)
 
+    def is_at(self, other: "Face") -> bool:
+        """The same face in another size of the picture is hardly anywhere else."""
+        return bool(np.hypot(*np.subtract(other.center, self.center)) < 0.4 * self.height)
+
     def oval(self, size: Tuple[int, int], sideways: float = 1.0, up: float = 1.0, down: float = 1.0) -> np.ndarray:
         """A mask of the face.  The factors make it bigger, seen from the middle of the face."""
         x, y = self.center
@@ -137,7 +141,7 @@ def _both_ways(rgb: np.ndarray, look_at: int, lowest: float) -> Iterator[List[Fa
 
 def _score_of(face: Face, found: List[Face]) -> float:
     """The score of the same face in another size of the picture."""
-    return max((other.score for other in found if np.hypot(*np.subtract(other.center, face.center)) < 0.4 * face.height), default=0.0)
+    return max((other.score for other in found if face.is_at(other)), default=0.0)
 
 
 def maybe_animals(rgb: np.ndarray, mask: np.ndarray) -> List[Face]:

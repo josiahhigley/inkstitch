@@ -7,7 +7,7 @@
 // the result will be.
 
 import {app, threadOf} from './state.js';
-import {colorDistance} from './util.js';
+import {capital, colorDistance} from './util.js';
 
 // The steps of an applique from Brother's software have names of their own, even if something else has the same color,
 // and nobody can look for a thread with such a name
@@ -34,7 +34,7 @@ export function threadSteps(session) {
       name: (color !== block.color && threadOf(color)?.name) || block.machine_name,
       // the machine has no name for every color: skin can be “Amber Red” for it, but nobody should look for a red thread
       shade: color === block.color ? block.shade || '' : '',
-      looks: color === block.color && block.looks ? block.looks[0].toUpperCase() + block.looks.slice(1) : '',
+      looks: color === block.color ? capital(block.looks || '') : '',
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
   });

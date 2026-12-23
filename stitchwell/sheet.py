@@ -17,6 +17,7 @@ from .fabrics import Fabric, get_fabric
 from .library import picture_of
 from .machine import file_name
 from .service import Result, blocks_to_json
+from .thread_words import thread_words
 from .units import MM_PER_INCH, duration, in_unit
 
 METERS_PER_YARD = 0.9144
@@ -60,6 +61,7 @@ h2 { font-size: 10.5pt; font-weight: 650; margin: 0 0 1.5mm; }
 .threads .number { width: 5mm; text-align: right; font-variant-numeric: tabular-nums; color: #57534c; }
 .threads .swatch { width: 7mm; height: 7mm; border-radius: 1mm; border: 0.2mm solid #0005; flex: none; }
 .threads b { display: block; font-weight: 600; line-height: 1.2; }
+.note { margin: 0 0 1mm; color: #57534c; font-size: 8pt; line-height: 1.25; }
 .threads small { color: #57534c; font-size: 8pt; line-height: 1.25; display: block; }
 .compact .threads li { padding: 0.5mm 0; }
 .compact .threads .swatch { height: 4.5mm; }
@@ -79,11 +81,11 @@ def color_sheet(result: Result, unit: str = "in") -> str:
     project, stats = result.stitched.project, result.stats
     fabric = get_fabric(project.fabric)
     blocks = blocks_to_json(result.blocks)
-    rows = len(blocks) + sum(1 for hint in result.hints if hint)
+    rows = len(blocks) + sum(1 for block, hint in zip(blocks, result.hints) if hint or block["looks"] or block["shade"])
     wide = stats.width + 2 * PICTURE_MARGIN_MM > NARROW_MM
     layout = ("wide" if wide else "") + (" compact" if rows > (MAX_ROWS_WIDE if wide else MAX_ROWS) else "")
     title = escape(project.name)
-    threads = f"<h2>Threads in order</h2><ol class=\"threads\">{''.join(_threads(blocks, result.hints, unit))}</ol>"
+    threads = f"<h2>Threads in order</h2>{_about_numbers(result)}<ol class=\"threads\">{''.join(_threads(blocks, result.hints, unit))}</ol>"
     recipe = f"<h2>For {escape(_lower(fabric.name))}</h2><dl class=\"fabric\">{_recipe(fabric, stats, unit)}</dl>"
     left, side = ("", threads + recipe) if wide or rows <= MAX_ROWS_AND_RECIPE else (recipe, threads)
     turned = "<br>stitched sideways: its top points to the right side of the hoop" if must_be_turned(project.hoop, stats) else ""
@@ -123,17 +125,27 @@ def _threads(blocks: List[Dict[str, Any]], hints: List[str], unit: str) -> List[
         if previous.get("stop"):
             detail = "<span>Same thread. </span>" + detail
         # the name of the machine is no help if it means another color
-        title, remark = f"{name} {block['number']}".strip(), ""
+        title = f"{name} {block['number']}".strip()
+        remark = f"The machine calls it {title}." if block["looks"] else ""
         if block["looks"]:
-            title, remark = block["looks"].capitalize(), f"The machine calls it {name}."
+            title = block["looks"].capitalize()
         if block["shade"]:
-            remark = f"The {block['shade']} one of two."
+            remark = f"{remark} {_upper(block['shade'])}.".strip()
         rows.append(f'<li><span class="number">{index + 1}</span><span class="swatch" style="background:{block["color"]}"></span>'
                     f'<div><b>{escape(title)}</b><small>{detail}</small>'
                     + (f'<small class="remark">{remark}</small>' if remark else "")
                     + (f'<small class="hint">{hint}</small>' if hint else "") + '</div></li>')
         previous = block
     return rows
+
+
+def _about_numbers(result: Result) -> str:
+    numbers = [words.number for block, words in zip(result.blocks, thread_words(result.blocks)) if not block.applique]
+    if all(numbers):
+        return ""
+    advice = "The numbers are for thread from Brother. Where there is none, take the closest color you have." if any(numbers) else (
+        "Take the closest colors you have.")
+    return f'<p class="note">{advice}</p>'
 
 
 def _recipe(fabric: Fabric, stats: Stats, unit: str) -> str:
@@ -161,6 +173,10 @@ def _bobbin(bobbins: float) -> str:
     if bobbins > 0.9:
         return f"{bobbins:.1f} full ones"
     return "less than 10% of a full one" if bobbins < 0.1 else f"about {round(bobbins * 20) * 5}% of a full one"
+
+
+def _upper(text: str) -> str:
+    return text[0].upper() + text[1:]
 
 
 def _lower(name: str) -> str:

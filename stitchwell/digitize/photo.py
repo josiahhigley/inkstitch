@@ -15,7 +15,7 @@ from ..artwork import Artwork
 from ..fabrics import Fabric
 from ..model import PictureSettings
 from . import areas, chains, features, flow, strokes, subject
-from .color import difference, norm, to_hex
+from .color import difference, norm, to_hex, to_lab
 from .faces import Face, hair_of, important, maybe_animals, skin_color
 from .flat import merge_colors
 from .masks import NOTHING, closed, components, distance_inside, fill_from_neighbours, grow, opened, parts_of
@@ -29,6 +29,9 @@ LINE_STRENGTH, SHADE_STRENGTH, DARK = 9.0, 5.0, 25.0
 
 ROUND_FRAME = "The outline of the subject is not clear, so the picture got a round frame."
 
+# Empty edge around a subject without its background, as a share of the width: every size has to show the same part of the photo, or its
+# animals get other faces.  Only in tiny designs a line needs more room than that (mm).
+NARROW_MARGIN, ROOM_FOR_A_LINE = 0.01, 0.5
 
 # from this difference on two people have their own skin threads
 OTHER_SKIN = 10.0
@@ -108,33 +111,44 @@ def look_at(picture: Picture, path: str, settings: PictureSettings, result: Artw
     if found.kind == "cut":
         found = _enlarged(picture, path, found)
         result.width, result.height = picture.width_mm, picture.height_mm
+    picture.heads = found.faces
     return found
 
 
 def _enlarged(picture: Picture, path: str, found: subject.Subject) -> subject.Subject:
     """The picture again, but only the subject with a narrow margin, and as large that the subject is as wide as the whole picture was."""
-    height, width = picture.size
-    rows, columns = np.flatnonzero(found.mask.any(axis=1)), np.flatnonzero(found.mask.any(axis=0))
-    margin = picture.pixels(1.0)
+    mask = found.close if found.close is not None else found.mask
+    height, width = mask.shape
+    rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    margin = max(NARROW_MARGIN, ROOM_FOR_A_LINE / picture.width_mm) * width
     # the picture can have an empty edge around it which isn't in the file
     x, y = picture.region[:2]
     across, down = picture.region[2] - x, picture.region[3] - y
     top, bottom = max((rows[0] - margin) / height, 0, -y / down), min((rows[-1] + 1 + margin) / height, 1, (1 - y) / down)
     left, right = max((columns[0] - margin) / width, 0, -x / across), min((columns[-1] + 1 + margin) / width, 1, (1 - x) / across)
-    factor = min(width / (columns[-1] + 1 - columns[0]), picture.pixels(HIGHEST) / (rows[-1] + 1 - rows[0]))
+    factor = min(width / (columns[-1] + 1 - columns[0]), HIGHEST / picture.height_mm * height / (rows[-1] + 1 - rows[0]))
     if factor < 1.02 and bottom - top > 0.98:
         return found
     closer = read_picture(path, picture.width_mm * (right - left) * factor,
                           [x + left * across, y + top * down, x + right * across, y + bottom * down], picture)
-    for name in ("rgb", "lab", "opaque", "pixels_per_mm", "width_mm", "height_mm", "original_size", "region"):
+
+    def part_of(image: np.ndarray, size: Tuple[int, ...], way: int = cv2.INTER_CUBIC) -> np.ndarray:
+        """The same part of a mask, as large as the new picture."""
+        rows, columns = image.shape
+        box = np.s_[round(top * rows):round(bottom * rows), round(left * columns):round(right * columns)]
+        return cv2.resize(image[box].astype(np.float32), (size[1], size[0]), interpolation=way)
+
+    def without_stairs(image: np.ndarray) -> np.ndarray:
+        return cv2.GaussianBlur(image.astype(np.float32), (0, 0), 0.002 * image.shape[1])
+
+    bigger = closer.size[1] / ((right - left) * picture.size[1])
+    interest = part_of(found.interest, closer.size, cv2.INTER_LINEAR)
+    result = subject.Subject(part_of(without_stairs(found.mask), closer.size) > 0.5, found.kind, interest,
+                             [face.moved(left * picture.size[1], top * picture.size[0], bigger) for face in found.faces],
+                             part_of(without_stairs(mask), closer.close_look.shape[:2]) > 0.5)
+    for name in ("rgb", "lab", "opaque", "pixels_per_mm", "width_mm", "height_mm", "original_size", "region", "look"):
         setattr(picture, name, getattr(closer, name))
-    part = np.s_[round(top * height):round(bottom * height), round(left * width):round(right * width)]
-    size = (closer.size[1], closer.size[0])
-    soft = cv2.GaussianBlur(found.mask[part].astype(np.float32), (0, 0), 0.002 * width)
-    bigger = size[0] / (part[1].stop - part[1].start)
-    return subject.Subject(cv2.resize(soft, size, interpolation=cv2.INTER_CUBIC) > 0.5, found.kind,
-                           cv2.resize(found.interest[part], size, interpolation=cv2.INTER_LINEAR),
-                           [face.moved(part[1].start, part[0].start, bigger) for face in found.faces])
+    return result
 
 
 def study(picture: Picture, found: subject.Subject) -> Study:
@@ -143,12 +157,7 @@ def study(picture: Picture, found: subject.Subject) -> Study:
     size = (round(picture.size[1] * scale), round(picture.size[0] * scale))
     lab = cv2.resize(picture.lab, size, interpolation=cv2.INTER_AREA)
     seen = cv2.resize(found.mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
-    if not seen.all() and seen.any():
-        # the color of the background must not leak into the subject
-        inner = seen & (distance_inside(seen) > 0.8 * ppm)
-        index = np.arange(seen.size, dtype=np.int32).reshape(seen.shape)
-        lab = lab.reshape(-1, 3)[fill_from_neighbours(index, ~(inner if inner.any() else seen))]
-    lab = brightened(lab, seen)
+    lab = brightened(_without_background(lab, seen, 0.8 * ppm), seen)
     light = full_range(lab, seen)
     along = flow.directions(cv2.GaussianBlur(lab, (0, 0), 0.2 * ppm), 0.6 * ppm)
     focus = _focus(found, size, ppm)
@@ -159,6 +168,27 @@ def study(picture: Picture, found: subject.Subject) -> Study:
         calm += far * (cv2.GaussianBlur(calm, (0, 0), 1.5 * ppm) - calm)
     ink = _ink(light, along, seen, ppm, focus)
     return Study(ppm, seen, calm, focus, light, along, ink, found.kind == "frame")
+
+
+def _without_background(lab: np.ndarray, seen: np.ndarray, edge: float) -> np.ndarray:
+    """Its color must not leak into the subject.  edge: how many pixels inside of it are mixed with it"""
+    if seen.all() or not seen.any():
+        return lab
+    inner = seen & (distance_inside(seen) > edge)
+    index = np.arange(seen.size, dtype=np.int32).reshape(seen.shape)
+    return np.asarray(lab.reshape(-1, 3)[fill_from_neighbours(index, ~(inner if inner.any() else seen))])
+
+
+def pets_of(picture: Picture, found: subject.Subject) -> features.Features:
+    """Eyes and noses of animals.  Every size of the design looks at the same pixels, or a larger one gets another face."""
+    rgb, scale = picture.close_look, picture.close_scale
+    mask = found.close if found.close is not None else np.ones(rgb.shape[:2], dtype=bool)
+    light = full_range(brightened(_without_background(to_lab(rgb), mask, 0.008 * max(mask.shape)), mask), mask)
+    more = maybe_animals(rgb, mask)
+    animals = more + [face.moved(0, 0, scale) for face in found.faces if not face.person]
+    result = features.draw_pet(light, mask, animals, picture.pixels_per_mm * scale).enlarged(1 / scale)
+    picture.heads, picture.pets = found.faces + [face.moved(0, 0, 1 / scale) for face in more], result.pets
+    return result
 
 
 def full_range(lab: np.ndarray, seen: np.ndarray) -> np.ndarray:
@@ -248,7 +278,7 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     visible = found.mask
     seen = study(picture, found)
     people = people_of(picture, seen, found.faces)
-    portraits = _portraits(picture, seen, found)
+    portraits = _portraits(picture, found)
     white = settings.color_count > 4 and _needs_white(picture, portraits)
     colors, labels = find_colors(picture, seen, visible, settings.color_count, people, white, bool(portraits))
     if seen.framed:
@@ -282,13 +312,8 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
         result.shapes.append(drawing)
 
 
-def _portraits(picture: Picture, seen: Study, found: subject.Subject) -> List[features.Features]:
-    people = important(found.faces, picture.size)
-    result = [features.draw(picture, face) for face in people]
-    if not people:
-        light = cv2.resize(seen.light, (picture.size[1], picture.size[0]), interpolation=cv2.INTER_LINEAR)
-        animals = maybe_animals(picture.rgb, found.mask) + [face for face in found.faces if not face.person]
-        result = [features.draw_pet(light, found.mask, animals, picture.pixels_per_mm)]
+def _portraits(picture: Picture, found: subject.Subject) -> List[features.Features]:
+    result = [features.draw(picture, face) for face in important(found.faces, picture.size)] or [pets_of(picture, found)]
     return [portrait for portrait in result if portrait.lines or portrait.spots]
 
 

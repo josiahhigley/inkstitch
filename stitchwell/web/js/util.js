@@ -117,6 +117,8 @@ export function colorDistance(first, second) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
+export const capital = (text) => text.slice(0, 1).toUpperCase() + text.slice(1);
+
 export const isLight = (hex) => lab(hex)[0] > 62;
 
 // The way threads lie in a drawer: grays first, then around the color wheel, light to dark

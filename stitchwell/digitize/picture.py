@@ -6,7 +6,7 @@
 """Read a picture and find out what kind of picture it is."""
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -18,6 +18,9 @@ from .color import norm, to_lab
 from .masks import convex_hull, distance_inside, fill_from_neighbours, grow, opened
 from .memory import Memory
 from .svg import draw_svg
+
+if TYPE_CHECKING:
+    from .features import PetFace
 
 try:
     from pillow_heif import register_heif_opener
@@ -74,6 +77,11 @@ class Picture:
     plain: Optional[np.ndarray] = None
     # A small copy for questions which don't depend on the size of the design, so nobody has to ask twice.  None: take rgb
     glance: Optional[np.ndarray] = None
+    # The same with more pixels, faces are found in it: nobody's eyes are somewhere else in a larger design.  Ask for close_look
+    look: Optional[np.ndarray] = None
+    # The faces of people and animals, and the animals whose eyes were drawn, all in pixels of rgb.  None: nobody has looked for them
+    heads: Optional[List[faces.Face]] = None
+    pets: Optional[List["PetFace"]] = None
     # left, top, right and bottom of what this shows of the file (0...1), outside of it if there is an empty margin around
     region: List[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])
     # The light on the paper below crayons: a small copy (RGB) with the same region as the picture which was looked at first
@@ -86,6 +94,15 @@ class Picture:
 
     def pixels(self, millimeters: float) -> float:
         return millimeters * self.pixels_per_mm
+
+    @property
+    def close_look(self) -> np.ndarray:
+        return self.look if self.look is not None else _at_most(self.rgb, faces.LOOK_AT)
+
+    @property
+    def close_scale(self) -> float:
+        """Pixels of close_look for each one of rgb."""
+        return max(self.close_look.shape) / max(self.size)
 
     @property
     def grain(self) -> float:
@@ -132,13 +149,13 @@ def read_picture(path: str, width: float, crop: Optional[List[float]], whole: Op
     rgb = _resize(rgba[..., :3], (max(8, round(width * pixels_per_mm)), max(8, round(height * pixels_per_mm))))
     # the same pixels for every width
     usual = [max(8, round(side * best_size / original_size)) for side in (rgba.shape[1], rgba.shape[0])]
-    glance = smaller_copy(rgb if max(rgb.shape[:2]) == max(usual) else _resize(rgba[..., :3], (usual[0], usual[1])), GLANCE)
+    same = rgb if max(rgb.shape[:2]) == max(usual) else _resize(rgba[..., :3], (usual[0], usual[1]))
     if opaque is not None:
         opaque = cv2.resize(opaque, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_AREA if rgb.shape[0] < opaque.shape[0]
                             else cv2.INTER_CUBIC) > 0.5
     counts = _count_colors(rgba)
     picture = Picture(rgb, to_lab(rgb), opaque, rgb.shape[1] / width, width, height, original_size=original_size, notes=notes,
-                      region=region, glance=glance)
+                      region=region, glance=smaller_copy(same, GLANCE), look=_at_most(same, faces.LOOK_AT))
     picture.vector = path.lower().endswith((".svg", ".svgz"))
     picture.exact = picture.vector or counts.exact > MANY_EXACT_COLORS
     # some PNG files have been JPEG files before
@@ -205,6 +222,10 @@ def smaller_copy(rgb: np.ndarray, size: int) -> np.ndarray:
     """size: of the longer side"""
     scale = size / max(rgb.shape[:2])
     return cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
+def _at_most(rgb: np.ndarray, size: int) -> np.ndarray:
+    return smaller_copy(rgb, size) if max(rgb.shape[:2]) > size else rgb
 
 
 def _resize(rgb: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
@@ -281,10 +302,10 @@ def find_kind(picture: Picture, counts: ColorCounts, rgba: np.ndarray) -> str:
     few_colors = counts.similar > 0.6 and (counts.plain or counts.exact > 0.4)
     if is_flat or few_colors or (counts.plain and counts.similar > 0.22):
         # in front of a smooth wall
-        return "photo" if counts.similar < 0.35 and strong < 0.2 and faces.find(picture.rgb) else "flat"
+        return "photo" if counts.similar < 0.35 and strong < 0.2 and faces.find(picture.close_look) else "flat"
     if _is_painted_in(rgba):
         return "flat"
-    picture.soft = _is_rendered(rgba) and not any(face.person for face in faces.find(picture.rgb))
+    picture.soft = _is_rendered(rgba) and not any(face.person for face in faces.find(picture.close_look))
     return "flat" if picture.soft else "photo"
 
 
@@ -427,9 +448,9 @@ def _kind_on_paper(picture: Picture, counts: ColorCounts, is_flat: bool) -> Opti
         return None
     share = (pale & (paper - lightness < 8))[sheet].mean()
     if share > 0.72:
-        return None if _is_soft(lab, empty) and faces.find(picture.rgb) else "drawing"
+        return None if _is_soft(lab, empty) and faces.find(picture.close_look) else "drawing"
     # The wall behind a person is never that even
-    return "flat" if share > 0.5 and uneven < 6 and not faces.find(picture.rgb) else None
+    return "flat" if share > 0.5 and uneven < 6 and not faces.find(picture.close_look) else None
 
 
 def _is_soft(lab: np.ndarray, empty: np.ndarray) -> bool:

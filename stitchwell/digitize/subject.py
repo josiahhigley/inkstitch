@@ -51,12 +51,14 @@ class Subject:
     interest: np.ndarray
     # of people and pets, in pixels of the mask, the biggest one first
     faces: List[Face] = field(default_factory=list)
+    # the mask for Picture.close_look
+    close: Optional[np.ndarray] = None
 
 
 def find(picture: Picture, path: str, settings: PictureSettings) -> Subject:
     view = _View(picture)
     if picture.opaque is not None:
-        return Subject(picture.opaque, "cut", view.full(view.interest(None)), view.faces)
+        return Subject(picture.opaque, "cut", view.full(view.interest(None)), view.faces, _smaller_mask(picture.opaque, picture))
     if settings.background == "keep":
         return Subject(np.ones(picture.size, dtype=bool), "all", view.full(view.interest(None)), view.faces)
     likely = None
@@ -70,9 +72,16 @@ def find(picture: Picture, path: str, settings: PictureSettings) -> Subject:
             continue
         mask = _cut_out(view, likely)
         if SMALLEST < mask.mean() < LARGEST and (view.has_heads(likely) or look is _look):
-            return Subject(view.smooth(mask), "cut", view.full(view.interest(likely)), view.faces)
+            return Subject(view.smooth(mask, view.size), "cut", view.full(view.interest(likely)), view.faces,
+                           view.smooth(mask, picture.close_look.shape[:2]))
     interest = view.interest(likely)
-    return Subject(_frame(view, interest), "frame", view.full(interest), view.faces)
+    mask = _frame(view, interest)
+    return Subject(mask, "frame", view.full(interest), view.faces, _smaller_mask(mask, picture))
+
+
+def _smaller_mask(mask: np.ndarray, picture: Picture) -> np.ndarray:
+    height, width = picture.close_look.shape[:2]
+    return np.asarray(cv2.resize(mask.astype(np.float32), (width, height), interpolation=cv2.INTER_AREA) > 0.5)
 
 
 class _View:
@@ -80,7 +89,7 @@ class _View:
 
     def __init__(self, picture: Picture) -> None:
         self.size = picture.size
-        self.faces = face_finder.find(picture.rgb)
+        self.faces = [face.moved(0, 0, 1 / picture.close_scale) for face in face_finder.find(picture.close_look)]
         scale = MEDIUM / max(picture.size)
         self.rgb = picture.glance if picture.glance is not None else smaller_copy(picture.rgb, MEDIUM)
         self.shape = self.rgb.shape[0], self.rgb.shape[1]
@@ -90,10 +99,11 @@ class _View:
     def full(self, image: np.ndarray) -> np.ndarray:
         return cv2.resize(image.astype(np.float32), (self.size[1], self.size[0]), interpolation=cv2.INTER_CUBIC)
 
-    def smooth(self, mask: np.ndarray) -> np.ndarray:
-        """A mask with the size of the picture and without stairs."""
+    def smooth(self, mask: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
+        """A larger mask without stairs.  size: height, width"""
         padded = cv2.copyMakeBorder(mask.astype(np.float32), 8, 8, 8, 8, cv2.BORDER_REPLICATE)
-        return self.full(cv2.GaussianBlur(padded, (0, 0), 1.6)[8:-8, 8:-8]) > 0.5
+        soft = cv2.GaussianBlur(padded, (0, 0), 1.6)[8:-8, 8:-8]
+        return np.asarray(cv2.resize(soft, (size[1], size[0]), interpolation=cv2.INTER_CUBIC) > 0.5)
 
     def union(self, zones: Iterator[np.ndarray]) -> np.ndarray:
         result = np.zeros(self.shape, dtype=bool)

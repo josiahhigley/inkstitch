@@ -121,6 +121,24 @@ class ChecksTest(FolderTest):
         name = Item(type="text", settings={"text": "Emma", "height": 12})
         self.assertNotIn("covered", self.ids(self.design(100, 100), name))
 
+    def test_covered_sketch(self) -> None:
+        # only a few lines, but whatever lies on them hides an eye or the mouth
+        sketch, star = self.design(80, 80, spacing=6), self.design(35, 35, name="Star")
+        self.assertEqual(self.check("covered", sketch, star)["item"], star.id)
+        self.assertIn("covered", self.ids(star, sketch))
+        star.x, star.y = 45, 45
+        self.assertNotIn("covered", self.ids(sketch, star))
+        # a bow in the hair, and a star on something filled
+        self.assertNotIn("covered", self.ids(sketch, self.design(20, 20)))
+        self.assertNotIn("covered", self.ids(self.design(80, 80), self.design(35, 35)))
+
+    def test_wreath_around_something(self) -> None:
+        wreath = Item(type="design", name="Wreath", file="wreath.pes")
+        (self.folder / wreath.file).write_bytes(steps_bytes([("#66ba49", [satin_circle(43, width=6)])]))
+        rose, sketch = self.design(50, 50), self.design(50, 50, spacing=6)
+        for items in ((wreath, rose), (rose, wreath), (wreath, sketch), (sketch, wreath)):
+            self.assertNotIn("covered", self.ids(*items))
+
     def test_thread_with_the_color_of_the_fabric(self) -> None:
         name = Item(type="text", settings={"text": "Emma", "height": 25})
         self.assertNotIn("hard-to-see", self.ids(name))
@@ -345,6 +363,12 @@ class ChecksTest(FolderTest):
         item.colors = {"#8d5a4a": "#8d5a4a"}
         self.assertEqual(self.ids(item), [])
 
+    def test_words_for_one_thread_instead_of_two(self) -> None:
+        # nobody should take something red for two browns
+        (self.folder / "bear.pes").write_bytes(steps_bytes([("#8d5a4a", [satin_circle(25)]), ("#8f5d4d", [satin_circle(10)])]))
+        check = self.check("similar-colors", Item(type="design", name="Bear", file="bear.pes"))
+        self.assertIn("Use one brown for both", check["detail"])
+
     def test_one_thread_saves_as_much_as_promised(self) -> None:
         # The second green of the flower shares the thread of the leaf, but it can't as soon as the first one does
         leaf = self.design(20, 20, ["#3a9e3d"], item={"x": -40})
@@ -439,6 +463,13 @@ class VerdictTest(FolderTest):
     def test_lines_with_another_thread_are_not_pale(self) -> None:
         self.assertEqual(self.verdict("fair", PALE_LINES), Verdict("fair", PALE_LINES))
         self.assertEqual(self.verdict("fair", PALE_LINES, colors={"#ed171f": "#0e1f7c"}), Verdict("good", ""))
+
+    def test_nobody_can_see_it(self) -> None:
+        result = self.verdict(found=["hard-to-see"], minutes=105)
+        assert result
+        self.assertEqual((result.grade, result.slow), ("fair", False))
+        self.assertIn("next step", result.advice)
+        self.assertEqual(self.verdict("poor", "Crop it.", found=["hard-to-see"]), Verdict("poor", "Crop it."))
 
     def test_other_checks_say_nothing_about_the_picture(self) -> None:
         self.assertEqual(self.verdict(found=["position", "too-large"]), Verdict("good", ""))

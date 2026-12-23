@@ -47,17 +47,22 @@ PROFILE = 0.6
 # radius of the eyes and noses of animals in a picture of 300 pixels
 SPOT_SIZES = (2.5, 3.5, 5.0, 7.0, 10.0, 14.0)
 # what a pair of eyes needs, and how much darker (0...100) a single one is than what is around it
-SURE_PET, CLEAR_EYE = 92.0, 35.0
+SURE_PET, CLEAR_EYE = 100.0, 35.0
+# Two dark patches of a fur can look like eyes, but there is no nose below them, so without one the eyes have to be much clearer.
+# The nose isn't further away from the middle than this (distances between the eyes).
+NO_NOSE, ASIDE = 15.0, 0.5
 # What is closer to the outline than this (in sizes of the spot) is the nose of an animal seen from the side and not its second eye
 AT_THE_EDGE = 1.7
 # such a spot is an eye if it is hardly lower or higher than the other one (share of the distance)
 LEVEL = 0.2
 # how much darker the eye and the nose of such an animal have to be than what is around them
 SURE_SIDE = 20.0
+# an animal whose eyes are closer together than this (% of the picture) can't be recognized
+TINY_FACE = 3.0
 # radius of the eyes in distances between them
 EYE_SIZES = (0.06, 0.08, 0.1, 0.12, 0.14, 0.17, 0.2)
 # mm
-LARGEST_PUPIL, LARGEST_EYE = 3.0, 5.5
+LARGEST_PUPIL, LARGEST_EYE = 3.0, 4.0
 # where the edge of a bright eye can be, in sizes of its pupil
 IRIS = (1.2, 1.4, 1.6, 1.8, 2.0, 2.3, 2.6)
 
@@ -69,6 +74,9 @@ class Spot:
     radius: float
     # how much darker it is than what is around it, 0...100
     contrast: float
+
+    def enlarged(self, factor: float) -> "Spot":
+        return Spot((self.middle + 0.5) * factor - 0.5, self.radius * factor, self.contrast)
 
 
 @dataclass
@@ -89,6 +97,9 @@ class PetFace:
         other = self.eyes[-1] if len(self.eyes) > 1 else self.nose
         return float(np.hypot(*(other.middle - self.eyes[0].middle))) if other is not None else 0.0
 
+    def enlarged(self, factor: float) -> "PetFace":
+        return PetFace([eye.enlarged(factor) for eye in self.eyes], self.nose.enlarged(factor) if self.nose else None, self.score)
+
 
 @dataclass
 class Features:
@@ -103,6 +114,17 @@ class Features:
     # tufts of a gray or white beard, which have the color of the hair
     beard: List[Stroke] = field(default_factory=list)
     pets: List[PetFace] = field(default_factory=list)
+
+    def enlarged(self, factor: float) -> "Features":
+        """For a picture with so many times the pixels."""
+        def places(points: np.ndarray) -> np.ndarray:
+            return (points + 0.5) * factor - 0.5
+
+        def strokes(lines: List[Stroke]) -> List[Stroke]:
+            return [Stroke(places(line.points), line.widths * factor) for line in lines]
+
+        return Features(strokes(self.lines), [places(spot) for spot in self.spots], strokes(self.chin), [places(area) for area in self.white],
+                        strokes(self.beard), [pet.enlarged(factor) for pet in self.pets])
 
 
 class _Portrait:
@@ -480,36 +502,43 @@ def _around(image: np.ndarray, distance: float, sigma: float) -> np.ndarray:
 def draw_pet(light: np.ndarray, mask: np.ndarray, faces: List[Face], ppm: float) -> Features:
     """Two round eyes of the same size, a dark nose and the mouth below it, for every animal.  Nothing where no dark pair can be a face."""
     result = Features()
+    pets, alone = find_pets(light, mask, faces)
+    if alone is not None:
+        result.spots.append(alone.middle + with_light(max(alone.radius, 0.8 * ppm), ppm))
+    result.pets = [pet for pet in pets if pet.size > SMALL * ppm]
+    for pet in result.pets:
+        if len(pet.eyes) == 1:
+            _draw_side(pet, ppm, result)
+        else:
+            _draw_front(pet, light, mask, ppm, result)
+    return result
+
+
+def find_pets(light: np.ndarray, mask: np.ndarray, faces: List[Face]) -> Tuple[List[PetFace], Optional[Spot]]:
+    """The faces of animals, or else the only eye of a bird.  The size of the design must not matter here, so nothing is measured in mm."""
+    share = max(mask.shape) / 100
     inside = distance_inside(mask)
     spots = dark_spots(light, mask)
     # how far they are from the outline, in sizes of the spot
     edges = [float(inside[tuple(np.clip(spot.middle[::-1].astype(int), 0, np.array(mask.shape) - 1))]) / spot.radius for spot in spots]
     inner = [spot for spot, edge in zip(spots, edges) if edge > AT_THE_EDGE]
     outer = [spot for spot, edge in zip(spots, edges) if edge <= AT_THE_EDGE]
-    found = [_best_pet_face(inner, spots, face, ppm) or _from_the_side(inner, outer, face, ppm) or _half_turned(spots, face, ppm) for face in faces]
+    found = [_best_pet_face(inner, spots, face, share) or _from_the_side(inner, outer, face, share) or _half_turned(spots, face, share)
+             for face in faces]
     pets: List[PetFace] = []
     for pet in sorted((pet for pet in found if pet is not None), key=lambda pet: (-len(pet.eyes), -pet.score)):
         # the finder looks several times, and an ear can look like another small face
         if all(np.hypot(*(pet.middle - other.middle)) > 1.5 * max(pet.size, other.size) for other in pets):
             pets.append(pet)
-    if not pets:
-        # Something can only be an eye if there is hardly anything like it.  There are many dark places between the petals of a flower.
-        clear = [spot for spot in spots if spot.contrast > CLEAR_EYE]
-        if not 0 < len(clear) < 5:
-            return result
-        alone = _best_pet_face(clear, clear, None, ppm)
-        if alone is None or alone.nose is None:
-            if len(clear) == 1 and all(spot.contrast < 0.62 * clear[0].contrast for spot in spots[1:]) and _is_aside(clear[0], mask):
-                result.spots.append(clear[0].middle + with_light(max(clear[0].radius, 0.8 * ppm), ppm))
-            return result
-        pets = [alone]
-    result.pets = pets
-    for pet in pets:
-        if len(pet.eyes) == 1:
-            _draw_side(pet, ppm, result)
-        else:
-            _draw_front(pet, light, mask, ppm, result)
-    return result
+    # Something can only be an eye if there is hardly anything like it.  There are many dark places between the petals of a flower.
+    clear = [spot for spot in spots if spot.contrast > max(CLEAR_EYE, 0.5 * spots[0].contrast)]
+    if pets or not 0 < len(clear) < 5:
+        return pets, None
+    unseen = _best_pet_face(clear, clear, None, share)
+    if unseen is not None and unseen.nose is not None:
+        return [unseen], None
+    single = len(clear) == 1 and all(spot.contrast < 0.62 * clear[0].contrast for spot in spots[1:]) and _is_aside(clear[0], mask)
+    return [], clear[0] if single else None
 
 
 def _draw_front(pet: PetFace, light: np.ndarray, mask: np.ndarray, ppm: float, result: Features) -> None:
@@ -553,15 +582,17 @@ def _is_aside(spot: Spot, mask: np.ndarray) -> bool:
     return float(np.hypot(columns.mean() - spot.middle[0], rows.mean() - spot.middle[1])) > 0.15 * float(np.sqrt(len(rows)))
 
 
-def _best_pet_face(eyes: List[Spot], noses: List[Spot], face: Optional[Face], ppm: float) -> Optional[PetFace]:
-    """The finder is made for people, so it doesn't know exactly where the eyes of an animal are.  None: it hasn't seen anything."""
+def _best_pet_face(eyes: List[Spot], noses: List[Spot], face: Optional[Face], share: float) -> Optional[PetFace]:
+    """The finder is made for people, so it doesn't know exactly where the eyes of an animal are.  None: it hasn't seen anything.
+
+    share: 1 % of the picture"""
     best: Optional[PetFace] = None
     for left in eyes:
         for right in eyes:
             across = right.middle - left.middle
             apart = float(np.hypot(*across))
             sizes = left.radius / right.radius
-            if across[0] < 0.8 * apart or apart < SMALL * ppm or not 0.45 < sizes < 2.2 \
+            if across[0] < 0.8 * apart or apart < TINY_FACE * share or not 0.45 < sizes < 2.2 \
                     or not 0.06 < (left.radius + right.radius) / 2 / apart < 0.3:
                 continue
             middle = (left.middle + right.middle) / 2
@@ -577,32 +608,32 @@ def _best_pet_face(eyes: List[Spot], noses: List[Spot], face: Optional[Face], pp
             unlike = abs(np.log(sizes)) + abs(np.log(left.contrast / right.contrast))
             score = sure + 1.5 * min(left.contrast, right.contrast, 60) - 12 * unlike
             axes = np.stack([across, [-across[1], across[0]]]) / apart ** 2
-            # without a clear nose
-            nose, extra = None, 0.0
+            nose, extra = None, -NO_NOSE
             for spot in noses:
                 aside, below = axes @ (spot.middle - middle)
-                if spot is left or spot is right or abs(aside) > 0.75 or not 0.45 < below < 1.8 or not 0.08 < spot.radius / apart < 0.6:
+                if spot is left or spot is right or abs(aside) > ASIDE or not 0.45 < below < 1.8 or not 0.08 < spot.radius / apart < 0.6:
                     continue
-                value = 8 + 0.7 * min(spot.contrast, 40) - 14 * abs(aside) - 12 * abs(below - 0.95) + 20 * min(spot.radius / apart, 0.3)
+                # of two dark places below each other the lower one is the mouth
+                value = 8 + 0.7 * min(spot.contrast, 40) - 14 * abs(aside) - 12 * abs(below - 0.8) + 20 * min(spot.radius / apart, 0.3)
                 if value > extra:
                     nose, extra = spot, value
             # a mouth looks like a small face
-            score += extra + 15 * float(np.log(apart / ppm / 10))
+            score += extra + 15 * float(np.log(apart / share / 10))
             if best is None or score > best.score:
                 best = PetFace([left, right], nose, score)
     return best if best is not None and best.score > SURE_PET else None
 
 
-def _half_turned(spots: List[Spot], face: Face, ppm: float) -> Optional[PetFace]:
+def _half_turned(spots: List[Spot], face: Face, share: float) -> Optional[PetFace]:
     """The second eye is close to the outline, but the nose would be lower than the first one, and here it is somewhere else."""
-    pet = _best_pet_face(spots, spots, face, ppm)
+    pet = _best_pet_face(spots, spots, face, share)
     if pet is None or pet.nose is None:
         return None
     across, down = np.abs(pet.eyes[1].middle - pet.eyes[0].middle)
     return pet if down < LEVEL * across else None
 
 
-def _from_the_side(eyes: List[Spot], noses: List[Spot], face: Face, ppm: float) -> Optional[PetFace]:
+def _from_the_side(eyes: List[Spot], noses: List[Spot], face: Face, share: float) -> Optional[PetFace]:
     """One eye, and a nose which is a part of the outline."""
     best: Optional[PetFace] = None
     for eye in eyes:
@@ -611,7 +642,7 @@ def _from_the_side(eyes: List[Spot], noses: List[Spot], face: Face, ppm: float) 
             apart = float(np.hypot(across, down))
             off = float(np.hypot(*((eye.middle + nose.middle) / 2 - face.center))) / face.width
             if min(eye.contrast, nose.contrast) < SURE_SIDE or not 0.2 < apart < 0.8 or not 0 < down < 1.2 * abs(across) or off > 0.5 \
-                    or apart * face.width < SMALL * ppm or not 0.4 < nose.radius / eye.radius < 3.5:
+                    or apart * face.width < TINY_FACE * share or not 0.4 < nose.radius / eye.radius < 3.5:
                 continue
             score = min(eye.contrast, 45) + min(nose.contrast, 45) - 30 * off
             if best is None or score > best.score:

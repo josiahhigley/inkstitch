@@ -12,7 +12,7 @@ import {bestArea, factorFor, freeAreas, overlap, placeIn, placesFor, split} from
 import {copyName, Editor, itemName, newItem, newProject, pictureSettings, Session} from './session.js';
 import {app, said, say, setSetting} from './state.js';
 import {StylePictures} from './styles.js';
-import {ask, closeDialog, closePopover, dismissProblems, openMessages, toast} from './ui.js';
+import {ask, closeDialog, closePopover, dismiss, dismissProblems, openMessages, toast} from './ui.js';
 import {copy, newId, plural, round} from './util.js';
 
 // ------------------------------------------------------------------------------------------------------- projects
@@ -28,6 +28,7 @@ function onChange(kind) {
 }
 
 function useEditor(project) {
+  dismiss(NOT_KEPT);
   app.editor?.close();
   app.player.active && app.player.close();
   app.editor = new Editor(project, onChange);
@@ -67,8 +68,10 @@ export function startProject(name = 'Untitled') {
 
 export async function loadProjects() {
   try {
-    const [{projects}, {projects: deleted}] = await Promise.all([api.projects(), api.deletedProjects()]);
+    const [{projects, problem}, {projects: deleted}] = await Promise.all([api.projects(), api.deletedProjects()]);
     Object.assign(app, {projects, deleted});
+    // the server says it only once
+    if (problem) toast(problem, {kind: 'problem', seconds: 60, stays: true});
   } catch (error) {
     app.projects = app.projects || [];
     toast(error.message, {kind: 'problem'});
@@ -175,12 +178,15 @@ export async function openFiles(files, at = null) {
   }
   const unfinished = app.setup ? 'Finish this picture first, then add the next one.' : app.dialog?.stays ? 'Finish the name first, then add the file.' : '';
   if (unfinished) {
-    toast(unfinished);
+    toast(unfinished, {id: UNFINISHED});
     return;
   }
   closeDialog();
   app.opening = {files: files.map((file) => file.name)};
   dismissProblems();
+  // “Undo” would put another project over what is opened now
+  dismiss(NOT_KEPT);
+  dismiss(UNFINISHED);
   app.update();
   try {
     const readable = await Promise.all(files.map(isReadable));
@@ -456,23 +462,43 @@ function settle(editor, id) {
   return {x: round(item.x + x - box.center[0], 1), y: round(item.y + y - box.center[1], 1)};
 }
 
-// To where nothing else is, for something which lies on top of other things
+// To where nothing else is, for something which lies on top of other things.  If those are in the way there, they make room.
 export function placeFreely(item) {
   const {editor} = app;
-  const box = editor.scene.around([item]);
-  const room = bestArea(freeAreas(editor.project.hoop, editor.scene.around(others(editor, [item.id]))), box);
-  const factor = room ? factorFor(box, room) : 0;
+  const {hoop} = editor.project;
+  const rest = others(editor, [item.id]);
+  const [box, around] = [editor.scene.around([item]), editor.scene.around(rest)];
+  const [left, top] = around.center;
+  const [whole] = freeAreas(hoop, null);
+  let [room, factor, across, down] = [null, 0, 0, 0];
+  for (const [x, y] of [[left, top], [left, -hoop.height], [left, hoop.height], [-hoop.width, top], [hoop.width, top]]) {
+    const place = placeIn(whole, around, [x, y]);
+    const [dx, dy] = x === left && y === top ? [0, 0] : [place.x - left, place.y - top];
+    const best = bestArea(freeAreas(hoop, moved(around, dx, dy)), box);
+    // rather a little smaller than everything somewhere else
+    if (best && factorFor(box, best) > factor + 0.1) [room, factor, across, down] = [best, factorFor(box, best), dx, dy];
+  }
   if (factor < Math.max(0.5, app.stage.resizeLimits([item]).low)) {
     toast('There is not enough room beside it. Make something smaller first, or use a new project.');
     return;
   }
-  const [from, {x, y}] = [box.center, placeIn(room, {width: box.width * factor, height: box.height * factor}, box.center)];
-  editor.edit('Move to a free place', [item], (target) => {
-    if (factor < 1) editor.scale(target, factor, ...from);
-    target.x = round(target.x + x - from[0]);
-    target.y = round(target.y + y - from[1]);
+  const size = {width: box.width * factor, height: box.height * factor};
+  const [from, to] = [box.center, placeIn(room, size, box.center)];
+  // what has moved anyway can be in the middle together: the machine stitches it there
+  const isMoved = across || down;
+  const [x, y] = isMoved ? middleOf(bothOf(moved(around, across, down), {
+    left: to.x - size.width / 2, right: to.x + size.width / 2, top: to.y - size.height / 2, bottom: to.y + size.height / 2})) : [0, 0];
+  editor.edit('Move to a free place', isMoved ? [item, ...rest] : [item], (target) => {
+    const isIt = target.id === item.id;
+    if (isIt && factor < 1) editor.scale(target, factor, ...from);
+    target.x = round(target.x - x + (isIt ? to.x - from[0] : across));
+    target.y = round(target.y - y + (isIt ? to.y - from[1] : down));
   });
 }
+
+const moved = ({left, top, right, bottom}, x, y) => ({left: left + x, top: top + y, right: right + x, bottom: bottom + y});
+const bothOf = (one, two) => ({
+  left: Math.min(one.left, two.left), top: Math.min(one.top, two.top), right: Math.max(one.right, two.right), bottom: Math.max(one.bottom, two.bottom)});
 
 export function adjustPicture(item) {
   const {width, height} = motifOf(fileOf(item.file) || {width: 1, height: 1}, pictureSettings(item));
@@ -494,6 +520,7 @@ export function changePicture(change, options = {}) {
 
 // Pictures she only tried out: she has not deleted anything, so they are not shown as deleted projects
 const MOST_NOT_USED = 500;
+const [NOT_KEPT, UNFINISHED] = ['not-kept', 'unfinished'];
 export const isNotUsed = ({id}) => Boolean(app.settings.not_used?.includes(id));
 
 async function useAgain(id) {
@@ -516,7 +543,7 @@ export async function cancelSetup() {
     setSetting('not_used', [...(app.settings.not_used || []), project].slice(-MOST_NOT_USED));
     await api.deleteProject(project).catch(() => {});
     showStart();
-    toast(`“${name}” was not kept`, {seconds: 10, action: {label: 'Undo', run: () => useAgain(project)}});
+    toast(`“${name}” was not kept`, {id: NOT_KEPT, seconds: 10, action: {label: 'Undo', run: () => useAgain(project)}});
     return;
   }
   closeSetup();

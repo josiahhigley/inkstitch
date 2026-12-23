@@ -303,6 +303,16 @@ class PhotoGradeTest(GradeTest):
         self.assert_grade("poor", grade.PET_LOOKS_AWAY, self.judge_pet(eyes=False, style="sketch"))
         self.assert_grade("poor", grade.FILLED_THING, self.judge_pet(eyes=False))
 
+    def test_lines_which_look_like_a_face(self) -> None:
+        """Nobody knows where the eyes are in this photo, so what looks like some in the design is wrong."""
+        apart = 24.0
+        head = [(FUR, Point(0, 0).buffer(1.4 * apart))]
+        details = [(BLACK, Point(x, y).buffer(3.2)) for x, y in ((-0.5 * apart, -7), (0.5 * apart, -7), (0, 12))]
+        picture = picture_of(head, "photo", ground="#507040")
+        face = face_at(0, 0, 60, picture, score=0.8)
+        with patch.object(grade.face_finder, "find", lambda *_args: [face]):
+            self.assert_grade("poor", grade.PET_LOOKS_AWAY, self.judge(picture, [*lines_of(head, BLACK), *details], style="sketch"))
+
     def test_second_pet_without_eyes(self) -> None:
         places = [(-25.0, 0.0), (25.0, 0.0)]
         heads = [(FUR, Point(place).buffer(20)) for place in places]

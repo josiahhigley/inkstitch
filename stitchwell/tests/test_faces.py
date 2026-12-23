@@ -160,7 +160,7 @@ class AnimalTest(TestCase):
     PPM = 6.0
 
     def draw(self, eyes: List[Tuple[int, int]], noses: List[Tuple[int, int]], heads: List[Tuple[int, int]],
-             lightness: float = 12.0) -> features.Features:
+             lightness: float = 12.0, ppm: float = PPM) -> features.Features:
         """Heads of 200 pixels with dark spots.  lightness: of these, the fur has 80"""
         light, mask = np.full((400, 900), 80, dtype=np.float32), np.zeros((400, 900), dtype=np.uint8)
         for head in heads:
@@ -169,7 +169,7 @@ class AnimalTest(TestCase):
             for place in places:
                 cv2.circle(light, place, radius, lightness, -1, cv2.LINE_AA)
         found = [face_at(x, y - 25, 0.7, 70) for x, y in heads]
-        return features.draw_pet(light, mask > 0, found, self.PPM)
+        return features.draw_pet(light, mask > 0, found, ppm)
 
     def test_two_dogs_have_two_faces(self) -> None:
         found = self.draw([(165, 175), (235, 175), (665, 175), (735, 175)], [(200, 240), (700, 240)], [(200, 200), (700, 200)])
@@ -182,6 +182,21 @@ class AnimalTest(TestCase):
         found = self.draw([(212, 175), (284, 175)], [(250, 235)], [(200, 200)], 42.0)
         self.assertEqual([2], [len(pet.eyes) for pet in found.pets])
         self.assertEqual(3, len(found.spots))
+
+    def test_size_of_the_design_changes_no_face(self) -> None:
+        """From 60 to 300 mm: the same eyes, or none.  Dark patches of a fur must not become a face only because they get larger."""
+        eyes, heads = [(165, 175), (235, 175)], [(200, 200)]
+        for noses, lightness, count in (([(200, 240)], 30.0, 1), ([], 44.0, 0)):
+            found = [self.draw(eyes, noses, heads, lightness, ppm) for ppm in (15.0, 9.0, 6.0, 3.0)]
+            self.assertEqual([count] * 4, [len(drawn.pets) for drawn in found])
+            for drawn in found[1:]:
+                for pet, same in zip(found[0].pets, drawn.pets):
+                    np.testing.assert_array_equal([eye.middle for eye in pet.eyes], [eye.middle for eye in same.eyes])
+
+    def test_of_two_noses_the_lower_one_is_a_mouth(self) -> None:
+        nose = self.draw([(165, 175), (235, 175)], [(200, 218), (200, 255)], [(200, 200)]).pets[0].nose
+        assert nose is not None
+        self.assertAlmostEqual(218, nose.middle[1], delta=3)
 
     def test_dog_from_the_side_has_one_eye(self) -> None:
         found = self.draw([(225, 180)], [(290, 215)], [(200, 200)])

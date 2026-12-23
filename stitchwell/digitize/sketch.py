@@ -21,10 +21,11 @@ from . import features, flow, strokes, subject
 from .chains import Line, Step, bent, connected, to_shape, value_of
 from .color import difference, norm, to_hex
 from .curves import lengths, resample, smooth_open_line
-from .faces import Face, important, maybe_animals
+from .faces import Face, important
 from .features import Features
 from .masks import closed, components, distance_inside, grow, opened, parts_of
-from .photo import PREFERRED, People, Study, Tone, chosen_tones, find_colors, find_palette, ink_color, look_at, near_subject, people_of, study
+from .photo import (PREFERRED, People, Study, Tone, chosen_tones, find_colors, find_palette, ink_color, look_at, near_subject, people_of,
+                    pets_of, study)
 from .picture import Picture
 from .shapes import Maker
 
@@ -101,9 +102,7 @@ def convert(picture: Picture, path: str, settings: PictureSettings, fabric: Fabr
     for portrait in portraits:
         portrait.chin = _away_from(outline, portrait.chin, picture)
     if not people:
-        light = cv2.resize(seen.light, (picture.size[1], picture.size[0]), interpolation=cv2.INTER_LINEAR)
-        faces = maybe_animals(picture.rgb, found.mask) + [face for face in found.faces if not face.person]
-        portraits = [features.draw_pet(light, found.mask, faces, ppm)]
+        portraits = [pets_of(picture, found)]
     plan = _plan(picture, found, seen, portraits, outline)
 
     ink = Layer(ink_color(seen))

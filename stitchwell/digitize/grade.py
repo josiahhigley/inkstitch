@@ -25,6 +25,7 @@ from .color import norm, to_lab
 from .faces import Face
 from .masks import closed, convex_hull, distance_to, opened
 from .picture import Picture
+from .subject import Subject
 from .words import is_rough
 
 PIXELS_PER_MM = 6.0
@@ -49,21 +50,19 @@ CLEAR_FACE, SMALL_FACE = 34.0, 17.0
 DRAWN_FACE = 0.88
 # from one eye of an animal to the other one (mm)
 EYES_APART = 10.0
-# Two eyes and a nose which were drawn have much more than that, dark places which only look like a face by chance less
-DRAWN_PET = 135.0
 # Eyes and mouth have to be this much darker than the skin around them, or nobody sees them (lightness)
 VISIBLE = 15.0
 # Dark patches of this size (squares with the distance of the eyes) hide the face of an animal.  In the photo these places are brighter than its
 # eyes and its nose by at least this much (lightness).
 PATCHES, NOT_AS_DARK = 0.08, 12.0
 # The silhouette of an animal is enough if its face is smaller than this share of the design
-ONLY_A_HEAD = 0.2
+ONLY_A_HEAD = 0.23
 # How much skin can differ from the photo (Lab).  Everybody is very exact about faces.
 SKIN = 13.0
 # In a darker photo there is hardly anything to see (lightness of its brightest places)
 DARK = 45.0
-# A thing which touches the edge of the photo on so much of a side is only partly there
-CUT = 0.3
+# A thing which touches the edge of the photo on so much of a side is only partly there.  How far away stitches still touch it (share of the size)
+CUT, TOUCHING = 0.3, 0.025
 
 NOTHING_LEFT = "There is nothing to stitch in this picture. Another picture with clear shapes will work better."
 MISSING = "Some parts of the picture get no stitches. Choose more detail or more colors, or make the picture bigger."
@@ -302,11 +301,14 @@ def _pieces_on_a_centimeter(view: View, result: Artwork) -> float:
 def _of_photo(picture: Picture, view: View, result: Artwork, settings: PictureSettings, fabric: Fabric) -> List[Problem]:
     """Thread can show a face and not much more, so the face decides."""
     filled = settings.style == "filled"
-    people = face_finder.important(face_finder.find(picture.rgb), picture.size)
+    if picture.heads is None:
+        picture.heads = [face.moved(0, 0, 1 / picture.close_scale) for face in face_finder.find(picture.close_look)]
+    people = face_finder.important(picture.heads, picture.size)
     problems = _of_people(picture, view, people, filled) if people else _of_pet_or_thing(picture, view, result, filled)
     if is_rough(fabric) and not filled:
         problems.append((1, THIN_LINES))
-    worst = max((level for level, _advice in problems), default=0)
+    # the eyes of an animal are only the darkest places of its fur, so in a dark photo nobody can be sure about them
+    worst = max((level for level, _advice in problems), default=0 if people else 1)
     if worst and float(np.percentile(picture.lab[..., 0].astype(float), 98)) < DARK:
         return [(worst, TOO_DARK)]
     return problems
@@ -362,7 +364,7 @@ def _difference_of(view: View, face: Face) -> float:
 
 def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool) -> List[Problem]:
     pets, seen = _faces_of_pets(picture, view)
-    clear = [pet for pet in pets if len(pet.eyes) == 2 and pet.nose is not None and pet.score > DRAWN_PET]
+    clear = [pet for pet in pets if len(pet.eyes) == 2 and pet.nose is not None]
     unclear = [face for face in seen if all(np.hypot(*(pet.middle - face.center)) > 0.8 * face.height for pet in clear)]
     problems: List[Problem] = [(1, FUR_HAS_PATCHES)] if filled else []
     if filled and any(_dark_patches(view, pet) > PATCHES for pet in clear):
@@ -386,6 +388,11 @@ def _of_pet_or_thing(picture: Picture, view: View, result: Artwork, filled: bool
     return [(2, FILLED_THING) if filled else (1, NO_FACE)]
 
 
+def _is_visible(view: View, pet: features.PetFace) -> bool:
+    spots = [*pet.eyes, *([pet.nose] if pet.nose else [])]
+    return all(_darker(view.drawn[..., 0], spot.middle, 0.12 * pet.size, 0.6 * pet.size) > VISIBLE for spot in spots)
+
+
 def _dark_patches(view: View, pet: features.PetFace) -> float:
     """How much of the face has the thread of the eyes and the nose, although it is brighter in the photo."""
     spots = [*pet.eyes, *([pet.nose] if pet.nose else [])]
@@ -401,18 +408,24 @@ def _dark_patches(view: View, pet: features.PetFace) -> float:
 
 
 def _faces_of_pets(picture: Picture, view: View) -> Tuple[List[features.PetFace], List[Face]]:
-    """The ones somebody can find in the design, and the ones in the photo."""
-    whole = convex_hull(view.thread)
-    mask = cv2.resize(whole.astype(np.uint8), (picture.size[1], picture.size[0]), interpolation=cv2.INTER_NEAREST) > 0
-    likely = face_finder.maybe_animals(picture.rgb, mask) + [face for face in face_finder.find(picture.rgb) if not face.person]
-    faces = [face.moved(0, 0, PIXELS_PER_MM / picture.pixels_per_mm) for face in likely]
-    return features.draw_pet(view.drawn[..., 0], whole, faces, PIXELS_PER_MM).pets, [face for face in faces if face.score >= face_finder.ANIMAL]
+    """The ones which can be seen in the design, and the ones in the photo.  Other lines can look like a face too, but only by chance."""
+    if picture.pets is None:
+        size = picture.close_look.shape[1], picture.close_look.shape[0]
+        whole = convex_hull(view.thread)
+        close = cv2.resize(whole.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+        photo.pets_of(picture, Subject(whole, "cut", whole, picture.heads or [], close))
+    scale = PIXELS_PER_MM / picture.pixels_per_mm
+    heads = [face.moved(0, 0, scale) for face in picture.heads or [] if not face.person]
+    # a whole horse can look like a face too, but not in several sizes of the photo
+    seen = [face for face in heads if face.score >= face_finder.ANIMAL and any(face.is_at(other) for other in heads if other is not face)]
+    drawn = [pet.enlarged(scale) for pet in picture.pets or []]
+    return [pet for pet in drawn if _is_visible(view, pet)], seen
 
 
 def _is_cut_off(picture: Picture, view: View) -> bool:
     """The thing goes on where the photo ends.  Below it there is often a table, and that is no problem."""
     whole = convex_hull(view.thread)
-    edge = round(2.5 * PIXELS_PER_MM)
+    edge = max(1, round(TOUCHING * max(view.size)))
     left, top, right, _bottom = picture.region
     sides = (left < 0.003, whole[:, :edge], 1), (right > 0.997, whole[:, -edge:], 1), (top < 0.003, whole[:edge], 0)
     return any(is_end and strip.any(axis=axis).mean() > CUT for is_end, strip, axis in sides)

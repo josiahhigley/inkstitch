@@ -4,6 +4,18 @@ A Mac app for people with an embroidery machine: drop in a picture, a purchased 
 the machine. It uses the stitch engine of Ink/Stitch (`lib`), but needs neither Inkscape nor wxPython.
 The machine it is made for is the Brother PE900 (one needle, 130 × 180 mm, PES files).
 
+## Installing
+
+Paste this line into Terminal on the Mac. It also updates the app, and the projects stay as they are:
+
+```
+curl -fsSL https://raw.githubusercontent.com/josiahhigley/inkstitch/main/stitchwell/mac/install.sh | bash
+```
+
+As long as this part of the program isn't merged, write `claude/level-up` instead of `main`.
+
+If Terminal says "Possible malware, Paste blocked", click Paste Anyway. macOS 26.4 and newer can say this to people who rarely use Terminal.
+
 ## Parts
 
 | file | does |
@@ -76,7 +88,7 @@ SVG files stay SVG for both, without scripts.
 {"blocks": [{"color": "#rrggbb", "machine_name": "Moss Green", "machine_color": "#…", "stop": false, "trims": 2, "stitches": 337,
              "minutes": 1.2, "thread_length": meters,
              "looks": "brown" | "",                            if the name of the machine means another color ("Amber Red")
-             "shade": "lighter" | "darker" | "",               than the thread before it which has the same name on the machine
+             "shade": "the lighter one of two" | "",           if another thread has the same words ("looks", or the name without it)
              "number": "800" | "",                             on the spool from Brother, only if it has this color
              "hint": "Lay the fabric over this line" | "",      what to do when the machine stops after it, for appliques
              "runs": [{"item": "<item id>", "points": [x, y, x, y, ...]}]}],     mm, center of the hoop = 0, y points down
@@ -96,6 +108,12 @@ SVG files stay SVG for both, without scripts.
                          "notes": [...], "errors": [...], "grade": "good" | "fair" | "poor" | "", "advice", "background_removed",
                          "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null}}}
 ```
+
+A name means another color if the plain words for the thread and for the machine's color are of different kinds, for example brown and red
+(`thread_words.py`). `fix` is null for the check "covered" (one thing lies on top of another one): only the page knows where there is room, so it
+adds the button "Find a free place" itself. This check compares whole shapes: a sketch counts with everything between its lines, but not
+a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
+"hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
 
 `machine_name` and `machine_color` are what the machine shows, also for the steps of an applique from Brother's software ("Applique position").
 The page, the printed sheet and the machine have to say the same: use these texts, don't work them out again.
@@ -151,8 +169,6 @@ python -m stitchwell --self-test         # what the installer runs before it rep
 bash stitchwell/mac/try_without_mac.sh /tmp/apps    # build and check both Mac apps on Linux
 bash stitchwell/mac/check_on_mac.sh      # on a real Mac: writes a report about what can't be tested elsewhere
 ```
-
-If Terminal says "Possible malware, Paste blocked", click "Paste Anyway". macOS 26.4 and newer can say this to people who rarely use Terminal.
 
 The report also has a list of what still has to be tried by hand, for example dragging, printing and a real USB stick. When an
 installation fails, `install.sh` keeps the new app as `failed.app` in its folder in `~/Library/Caches`, and the check looks at that one.

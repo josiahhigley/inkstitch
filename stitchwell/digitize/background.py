@@ -120,6 +120,9 @@ def add_margin(picture: Picture, plain: Optional[np.ndarray]) -> None:
                                     for values, color in ((picture.rgb, to_rgb(plain).astype(float)), (picture.lab, plain.astype(float))))
     else:
         return
+    if picture.look is not None:
+        side = round(margin * picture.look.shape[1] / width)
+        picture.look = cv2.copyMakeBorder(picture.look, side, side, side, side, cv2.BORDER_REPLICATE)
     # the grain stays the same
     picture.original_size = round(picture.original_size * (1 + 2 * margin / (max(picture.size) - 2 * margin)))
     picture.width_mm += 2 * margin / picture.pixels_per_mm

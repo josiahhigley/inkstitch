@@ -236,7 +236,8 @@
 .thread-hidden { display: grid; gap: 6px; padding: 4px 0; }
 .thread-dot.hidden { opacity: 0.5; background-image: linear-gradient(to top right, transparent 45%, var(--paper) 45% 55%, transparent 55%); }
 
-.checks { display: grid; gap: 10px; }
+.checks { display: grid; gap: 10px; transition: opacity 0.2s; }
+.checks.old { opacity: 0.45; }
 .check { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 9px; overflow-wrap: anywhere; }
 .check .icon { margin-top: 0; color: var(--text-3); }
 .check b { display: block; font-weight: 550; }
@@ -247,6 +248,7 @@
 .check.tip b { font-weight: 400; }
 .all-good { display: flex; align-items: center; gap: 9px; }
 .all-good .icon { color: var(--good); }
+.all-good.old, .all-good.old .icon { color: var(--text-3); }
 
 .summary { display: grid; gap: 8px; transition: opacity 0.2s; }
 .summary.waiting { opacity: 0.55; }

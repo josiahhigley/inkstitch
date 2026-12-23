@@ -388,7 +388,8 @@ def _add_machine(app: Flask, server: Backend) -> None:
     @app.post("/api/share")
     def share() -> Response:
         if not native.share(str(_last_file(server))):
-            raise LibraryError("The share menu did not open. The file is in your Downloads folder.")
+            reason = "The share menu did not open." if native.MAC else "Sharing only works in the Mac app."
+            raise LibraryError(f"{reason} The file is in your Downloads folder.")
         return jsonify({})
 
     @app.post("/api/sheet")

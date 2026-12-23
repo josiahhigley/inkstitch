@@ -17,8 +17,8 @@ const PATIENCE = 40;
 // Seconds until the next try when a project could not be saved
 const RETRY = 3;
 
-// What decides about the stitches.  Names are part of it, because they are used in the checks.
-const stitchKey = ({fabric, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, hoop, sort, share, items]);
+// What decides about the stitches and the checks: names are used in their sentences, and thread can hide on a fabric of the same color
+const stitchKey = ({fabric, fabric_color: color, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, color, hoop, sort, share, items]);
 const conversionKey = (item, fabric) => JSON.stringify([item.file, item.rotation, item.mirrored, item.width, item.settings, fabric]);
 
 export function newProject(settings = {}) {
