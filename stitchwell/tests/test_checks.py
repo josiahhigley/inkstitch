@@ -551,6 +551,28 @@ class ChecksTest(FolderTest):
         for step in (3, 9):
             self.assertNotIn("over-edge", self.ids(tag, name(before_step=step), fabric="film"))
 
+    def test_nothing_gets_too_large_for_its_tag(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+
+        def name(text: str, y: float = 0) -> Item:
+            return Item(type="text", name=text, settings={"text": text, "font": "chopin", "height": 16}, y=y)
+
+        # with a button these letters would be larger than the tag, and then nothing helps
+        check = self.check("small-text", tag, name("Leonora"), fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no room for that", check["detail"])
+        self.assertIsNotNone(self.check("small-text", name("Leonora"), fabric="film")["fix"])
+        self.assertEqual(self.fixed("small-text", tag, name("Leo"), fabric="film"), [])
+        # there is room for them in the middle of the tag, and the next button moves them there
+        low = name("Leo", y=15)
+        self.assertEqual(self.fixed("small-text", tag, low, fabric="film"), ["over-edge"])
+        self.assertEqual(self.fixed("over-edge", tag, low, fabric="film"), [])
+        self.assertEqual(low.settings["height"], 20)
+        # the same for a bought design which is much smaller than the original
+        self.assertIsNone(self.check("resized", tag, self.design(60, 60, item={"width": 30}), fabric="film")["fix"])
+        self.assertIsNotNone(self.check("resized", tag, self.design(20, 20, item={"width": 14}), fabric="film")["fix"])
+
     def test_a_motif_goes_back_onto_its_tag(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
         tag = Item(type="design", file="tag.pes", name="Tag")

@@ -18,7 +18,7 @@ import numpy as np
 import shapely
 from lib.svg import PIXELS_PER_MM
 from lib.threads.similar import CLOSE_COLORS, color_distance
-from shapely.affinity import affine_transform
+from shapely.affinity import affine_transform, translate
 from shapely.geometry.base import BaseGeometry
 
 from . import machine
@@ -343,7 +343,23 @@ def _has_room(stitched: Stitched, bounds: Dict[str, np.ndarray], item: Item, fac
         return False
     width, height = np.max([box[1] for box in resized.values()], axis=0) - np.min([box[0] for box in resized.values()], axis=0)
     fits = _fits(width, height, project.hoop) or _fits(height, width, project.hoop)
+    fits = fits and all(_has_room_on_tag(stitched, copy, size / _size_of(stitched, copy)[1]) for copy in copies)
     return fits and _height_on_cap(project, width, height) <= CAP_HEIGHT_MM + SIZE_TOLERANCE_MM
+
+
+def _has_room_on_tag(stitched: Stitched, item: Item, factor: float) -> bool:
+    """Whether something can get larger by this factor and still doesn't reach over the edge of the tag it lies on"""
+    place = stitched.on_applique.get(item.id)
+    if place is None or place.chosen or not is_tag(stitched.items[place.applique].pieces, stitched.project.fabric == "film"):
+        return True
+    tag = next(other for other in stitched.project.items if other.id == place.applique)
+    center = np.array([item.x, item.y]) * PIXELS_PER_MM
+    larger = affine_transform(_area_of(stitched, item).convex_hull, [factor, 0, 0, factor, *(center - factor * center)])
+    if _area_of(stitched, tag).convex_hull.contains(larger):
+        return True
+    # if there is only room in the middle, the button of the check "over-edge" moves it there
+    fabric = _fabric_inside(stitched, tag)
+    return bool(fabric.contains(translate(larger, *(_middle_of(fabric) - _middle_of(larger)))))
 
 
 def _about(item: Item, project: Project) -> Tuple[str, str, str, float]:
@@ -720,7 +736,7 @@ def _over_edge(stitched: Stitched) -> Dict[str, str]:
 
 def _onto_the_fabric(stitched: Stitched, item: Item, tag: Item) -> Optional[Fix]:
     """As large as possible, and then as close as possible to where it is.  None: it would get too small."""
-    shape, fabric = _area_of(stitched, item).convex_hull, fabric_of(stitched.items[tag.id], tag).buffer(-INSIDE_MM * PIXELS_PER_MM)
+    shape, fabric = _area_of(stitched, item).convex_hull, _fabric_inside(stitched, tag)
     neighbors = shapely.union_all([_area_of(stitched, other).convex_hull for other in stitched.project.items if other is not item
                                    and other.id in stitched.on_applique and stitched.on_applique[other.id].applique == tag.id])
     lowest = _smallest_factor(stitched, item)
@@ -742,6 +758,11 @@ def _onto_the_fabric(stitched: Stitched, item: Item, tag: Item) -> Optional[Fix]
     key, value = _size_of(stitched, item)
     changes = [_change(item, key, round(float(value * factor), 1))] if factor < 1 else []
     return Fix("Make it fit", changes + _moved_to(item, place / PIXELS_PER_MM))
+
+
+def _fabric_inside(stitched: Stitched, tag: Item) -> BaseGeometry:
+    """Where something can lie on a tag, not too close to the edge"""
+    return fabric_of(stitched.items[tag.id], tag).buffer(-INSIDE_MM * PIXELS_PER_MM)
 
 
 def _moved_to(item: Item, place: np.ndarray) -> List[Dict[str, Any]]:
