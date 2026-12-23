@@ -7,7 +7,7 @@
 // the result will be.
 
 import {app, threadOf} from './state.js';
-import {capital, colorDistance} from './util.js';
+import {capital, colorDistance, noteOf} from './util.js';
 
 // The steps of an applique from Brother's software have names of their own, even if something else has the same color,
 // and nobody can look for a thread with such a name
@@ -19,7 +19,7 @@ const sameThread = (block, other) => block.color === other.color && block.machin
 export function threadSteps(session) {
   const {preview, scene, project} = session;
   if (!preview) return [];
-  const present = new Set(project.items.filter((item) => !item.hidden).map((item) => item.id));
+  const present = new Map(project.items.filter((item) => !item.hidden).map((item) => [item.id, item]));
   const steps = preview.blocks.flatMap((block, index) => {
     const uses = [];
     let applique = false;
@@ -44,6 +44,8 @@ export function threadSteps(session) {
       // looks: what it is called instead, see threadName
       shade: color === block.color ? block.shade || '' : '',
       looks: color === block.color ? capital(block.looks || '') : '',
+      // in the words of the user, each note once.  service.notes_of does the same for the sheet
+      notes: [...new Set(uses.map(({item, source}) => noteOf(present.get(item), source)).filter(Boolean))],
       stitches: block.stitches, minutes: block.minutes, length: block.thread_length,
     };
   });

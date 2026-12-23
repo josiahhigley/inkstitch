@@ -225,10 +225,13 @@
 .thread-text { flex: 1; display: grid; min-width: 0; line-height: 1.3; }
 .thread-text b { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .thread-text span { overflow: hidden; color: var(--text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.thread-text .own-note { margin-top: 1px; color: var(--accent-text); }
+.thread-text .own-note span { color: inherit; }
+.thread-text .own-note:hover span { text-decoration: underline; text-underline-offset: 2px; }
 .thread-time { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .thread-more { position: absolute; right: 5px; opacity: 0; background: var(--paper); }
 .thread:hover .thread-more, .thread-more:focus-visible { opacity: 1; }
-.thread:hover .thread-time { visibility: hidden; }
+.thread:hover .thread-time, .thread:has(.thread-more:focus-visible) .thread-time { visibility: hidden; }
 .thread-list.dragging .thread { cursor: grabbing; }
 .thread.lifted { opacity: 0.35; }
 .thread.target { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); }

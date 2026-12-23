@@ -138,3 +138,6 @@ export const plainColor = (source) => source.slice(0, 7);
 
 // The thread somebody has chosen for a color of an item.  null: it isn't stitched, undefined: nobody has chosen one
 export const chosenThread = ({colors = {}}, source) => (source in colors ? colors[source] : colors[plainColor(source)]);
+
+// What somebody has written about a color of an item.  model.py has the same rule.
+export const noteOf = ({notes = {}}, source) => notes[source] ?? notes[plainColor(source)] ?? '';

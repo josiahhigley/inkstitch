@@ -9,10 +9,11 @@ import {api} from './api.js';
 import {bobbinText, finishTime} from './details.js';
 import {classes, h} from './dom.js';
 import {icon} from './icons.js';
+import {Note} from './notes.js';
 import {CheckList} from './panel.js';
 import {sessionCanvas} from './snapshot.js';
 import {app, fabricOf, said, stabilizerOf, toppingOf, unit} from './state.js';
-import {isThread} from './threads.js';
+import {isThread, threadSteps} from './threads.js';
 import {Button, closeDialog, openDialog, SewingLine, toast} from './ui.js';
 import {duration, plural, sizeText} from './util.js';
 
@@ -226,22 +227,27 @@ function AtTheMachine(where) {
   const {machine_name: start, looks} = blocks[0];
   const first = looks ? `Start with the ${looks} thread, the machine calls it “${start}”. ` : isThread(start) ? `Start with ${start}. ` : `The machine calls the first step “${start}”. `;
   const others = !looks && blocks.some((block) => block.looks) && 'Some colors have other names on the machine: choose the thread by its color. ';
-  const next = blocks.some((block) => block.hint) ? 'step' : 'thread';
+  const hasHints = blocks.some((block) => block.hint);
+  const stops = threadSteps(editor).filter(({hint, notes}) => hint || notes.length);
   return h('ol', {class: 'steps'},
     h('li', null, h('p', null, h('b', null, `Hoop ${fabric.id === 'film' ? 'only' : 'it with'} ${words(stabilizerOf(editor))}. `),
-      fabric.id === 'film' && blocks.some((block) => block.hint) ? 'Pieces of fabric go on top when the machine stops. ' : '', topping ? `Put ${words(topping)} on top. ` : '', `Needle: ${fabric.needle}.`)),
+      fabric.id === 'film' && hasHints ? 'Pieces of fabric go on top when the machine stops. ' : '', topping ? `Put ${words(topping)} on top. ` : '', `Needle: ${fabric.needle}.`)),
     h('li', null, h('p', null, where)),
     position && h('li', null, h('p', null, h('b', null, `${IN_THE_MIDDLE}. `), position)),
-    h('li', null, h('p', null, h('b', null, first), others, changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${next}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),
-    blocks.some((block) => block.hint) && h('li', null, h('div', null, h('p', null, h('b', null, 'Watch out for these stops:')), StopHints(blocks))));
+    h('li', null, h('p', null, h('b', null, first), others, changes ? `The machine stops ${changes === 1 ? 'once' : `${changes} times`} for the next ${hasHints ? 'step' : 'thread'}.` : 'It needs only this one thread.', ` Bobbin: ${bobbinText(bobbins)}.`)),
+    stops.length > 0 && h('li', null, h('div', null, h('p', null, h('b', null, hasHints ? 'Watch out for these stops:' : 'Your notes:')), StopHints(stops))));
 }
 
-// The stops at which there is something to do with the fabric
-function StopHints(blocks) {
-  const numbers = new Map();
-  blocks.forEach(({hint}, index) => hint && numbers.set(hint, [...(numbers.get(hint) || []), index + 1]));
+// The stops at which there is something to do with the fabric, or to remember
+function StopHints(steps) {
+  const lines = new Map();
+  for (const {index, hint, notes} of steps) {
+    const key = JSON.stringify([hint, notes]);
+    lines.set(key, {hint, notes, threads: [...(lines.get(key)?.threads || []), index + 1]});
+  }
   const list = (values) => (values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0]);
-  return h('ul', {class: 'stops'}, [...numbers].map(([hint, threads]) => h('li', {key: hint}, h('span', null, `Thread ${list(threads)}`), h('span', null, hint))));
+  return h('ul', {class: 'stops'}, [...lines].map(([key, {hint, notes, threads}]) => h('li', {key}, h('span', null, `Thread ${list(threads)}`),
+    h('div', null, hint && h('span', null, hint), notes.map((note) => Note(note))))));
 }
 
 function DoneView() {

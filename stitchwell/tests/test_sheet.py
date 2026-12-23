@@ -130,6 +130,26 @@ class SheetTest(FolderTest):
                 self.assertIn(text, row)
         self.assertEqual(sheet.count('class="hint"'), 2)
 
+    def notes(self, **project: Any) -> List[List[str]]:
+        sheet = color_sheet(Service(str(self.folder)).result(Project(**project)))
+        return [re.findall('class="own"><svg.*?</svg>(.*?)</small>', row) for row in re.findall("<li>(.*?)</li>", sheet)]
+
+    def test_notes(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        first, second = [Item(type="design", file="tag.pes", name="Tag", y=y, notes={"#0a55a3": note, "#ffd911": "Mom's <gold> & 3 mm felt"})
+                         for note, y in (("gingham", -40), ("cream", 40))]
+        # both copies are made at the same time
+        gold = "Mom&#x27;s &lt;gold&gt; &amp; 3 mm felt"
+        self.assertEqual(self.notes(items=[first, second]), [["gingham", "cream"], [], [], [], [gold], []])
+        self.assertEqual(self.notes(items=[replace(second, hidden=True), first]), [["gingham"], [], [], [], [gold], []])
+        # the note belongs to the color of the design, also with another thread
+        self.assertEqual(self.notes(items=[replace(first, colors={"#0a55a3": "#ed171f", "#878787": None})]), [["gingham"], [], [], [gold], []])
+
+    def test_notes_about_steps_with_the_same_color(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes([("#ffffff", lines) for _color, lines in TAG]))
+        tag = Item(type="design", file="tag.pes", notes={"#ffffff": "white", "#ffffff/2": "gingham", "#ffffff/3": ""})
+        self.assertEqual(self.notes(items=[tag]), [["white"], ["white"], ["gingham"], [], ["white"], ["white"]])
+
     def test_names_in_hints(self) -> None:
         (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
         tags = [Item(type="design", file="tag.pes", name=name, y=y) for name, y in (("Mia <s>old", -40), ("Tom & <br>x", 40))]

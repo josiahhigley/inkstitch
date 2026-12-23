@@ -41,7 +41,8 @@ export function itemThreads(item, info, used) {
   const threads = new Map();
   for (const source of info?.colors || []) {
     const chosen = chosenThread(item, source);
-    const own = plainColor(source);
+    // the engine knows it, but only for what is stitched
+    const own = info.threads?.[source] || plainColor(source);
     if (chosen === null) threads.set(source, null);
     else if (chosen) threads.set(source, chosen.toLowerCase());
     else if (used.has(own) || !used.size) threads.set(source, own);

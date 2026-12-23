@@ -131,6 +131,8 @@ let opener = null;
 // anchor: an element or {x, y}
 export function openPopover(popover) {
   if (!app.popover) opener = document.activeElement;
+  // something may have been typed into the one before
+  app.popover?.onClose?.();
   app.popover = {side: 'bottom', opened: performance.now(), ...popover};
   app.update();
 }

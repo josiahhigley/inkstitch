@@ -162,6 +162,20 @@ class ResultTest(ServiceTest):
         self.assertIs(second.blocks, first.blocks)
         self.assertEqual((first.stitched.project.name, second.stitched.project), ("Untitled", project))
 
+    def test_notes_change_nothing_about_the_stitches(self) -> None:
+        first = self.service.result(self.project())
+        project = self.project()
+        project.items[0].notes = {"#ed171f": "Rose's red"}
+        second = self.service.result(project)
+        self.assertIs(second.blocks, first.blocks)
+        self.assertEqual(second.stitched.project.items[0].notes, {"#ed171f": "Rose's red"})
+
+    def test_which_thread_each_color_has(self) -> None:
+        rose = Item(id="rose", type="design", file="rose.pes")
+        [color, *others] = self.service.preview(Project(items=[rose]))["items"]["rose"]["threads"].items()
+        other = replace(rose, id="other", colors={color[0]: "#008777", **{source: None for source, _thread in others}})
+        self.assertEqual(self.service.preview(Project(items=[other]))["items"]["other"]["threads"], {color[0]: "#008777"})
+
     def test_impossible_sizes(self) -> None:
         text = Item(id="emma", type="text", settings={"text": "Emma", "height": 1300.0})
         for item, words in ((self.project(width=5317).items[0], "too big"), (self.project(width=0.5).items[0], "too small"),

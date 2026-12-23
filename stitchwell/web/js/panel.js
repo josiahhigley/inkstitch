@@ -13,8 +13,9 @@ import {adjustPicture, placeFreely} from './flow.js';
 import {resizeHint} from './hoop.js';
 import {icon} from './icons.js';
 import {openLettering} from './lettering.js';
+import {Note, noteEntries, openNote} from './notes.js';
 import {openSend} from './send.js';
-import {itemName, pictureSettings} from './session.js';
+import {itemName, pictureSettings, withoutNotes} from './session.js';
 import {app, fabricOf, said, setSetting, stabilizerOf, toppingOf, unit} from './state.js';
 import {resetPicker, ThreadPicker} from './threadpicker.js';
 import {hiddenColors, isThread, nearestThread, ownUses, stepBlocks, stiffness, threadName, threadSteps, usesOf} from './threads.js';
@@ -234,7 +235,7 @@ let threadDrag = null;
 const leftOut = new Map();
 
 // How many thread changes a project has.  sort: another setting of the switch
-const comparisonKey = ({items, share_threads: share, fabric, sort_colors: now}, sort = now) => JSON.stringify([items.filter((item) => !item.hidden), sort, share, fabric]);
+const comparisonKey = ({items, share_threads: share, fabric, sort_colors: now}, sort = now) => JSON.stringify([withoutNotes(items.filter((item) => !item.hidden)), sort, share, fabric]);
 
 const askForComparison = debounce(async (editor, key) => {
   const {project} = editor;
@@ -360,15 +361,21 @@ function ThreadRow(steps, step, position, selected) {
     light(-1);
     openThread(anchor, steps, step);
   };
+  const write = (anchor, note) => {
+    light(-1);
+    openNote(anchor, step, position + 1, note);
+  };
+  const row = (anchor) => (anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`));
   const menu = (anchor) => openMenu(anchor, [
-    {label: 'Change thread…', action: () => pick(anchor instanceof Element ? anchor.closest('.thread') : document.querySelector(`[data-step="${step.index}"]`))},
+    {label: 'Change thread…', action: () => pick(row(anchor))},
+    ...noteEntries(step, (note) => write(row(anchor), note)),
     ...leaveOut(step, ownUses(steps, step)),
     ...(others.length ? ['-', {heading: 'Use the same thread as'}, ...others.map((other) => ({
       label: other.looks || other.name, color: other.color, action: () => recolor(ownUses(steps, step), other.color),
     }))] : []),
   ], name);
   return h('li', {
-    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', (step.hint || step.looks) && 'has-hint', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
+    key: `${step.index} ${step.block.color}`, 'data-step': step.index, class: classes('thread', (step.hint || step.looks || step.notes.length > 0) && 'has-hint', dim && 'dim', target && 'target', threadDrag?.moved && threadDrag.index === step.index && 'lifted'),
     onPointerenter: () => !threadDrag && light(step.index),
     onPointerdown: (event) => {
       if (event.button || event.target.closest('.thread-more')) return;
@@ -378,10 +385,15 @@ function ThreadRow(steps, step, position, selected) {
     onContextmenu: (event) => { event.preventDefault(); menu({x: event.clientX, y: event.clientY}); },
   },
   h('button', {
-    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
+    type: 'button', class: 'thread-main', 'aria-label': `Thread ${position + 1}, ${name}, ${duration(step.minutes)}. ${step.hint ? `${step.hint}. ` : ''}${step.notes.map((note) => `Your note: ${note}. `).join('')}Change thread`, onClick: (event) => !threadDrag?.moved && pick(event.currentTarget),
     onFocus: () => light(step.index), onBlur: () => light(-1),
   }, h('span', {class: 'thread-number'}, position + 1), Swatch({color: step.color, size: 26}),
-  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : about || `${number(step.stitches)} stitches`))),
+  h('span', {class: 'thread-text'}, h('b', null, name), h('span', null, target ? 'Use one thread for both' : step.hint || (again ? `Same thread as ${again}` : about || `${number(step.stitches)} stitches`)),
+    step.notes.map((note) => Note(note, {title: 'Change the note', onClick: (event) => {
+      // the button around it changes the thread
+      event.stopPropagation();
+      if (!threadDrag?.moved) write(event.currentTarget.closest('.thread'), note);
+    }}))),
   h('span', {class: 'thread-time'}, duration(step.minutes))),
   IconButton({label: `More for ${name}`, icon: 'more', size: 18, class: 'thread-more', onClick: (event) => menu(event.currentTarget)}));
 }

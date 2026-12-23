@@ -15,7 +15,7 @@ from math import exp
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
-from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Tuple, TypeVar
 
 from lib.utils.threading import ExitThread, check_stop_flag
 
@@ -172,7 +172,7 @@ class Service:
             "items": {item_id: {
                 "width": round(item.size[0], 2), "height": round(item.size[1], 2),
                 "natural_width": round(item.natural_size[0], 2), "natural_height": round(item.natural_size[1], 2),
-                "colors": item.colors, "notes": item.notes, "errors": item.errors,
+                "colors": item.colors, "threads": _threads_of(result.stitched, item_id), "notes": item.notes, "errors": item.errors,
                 "grade": item.grade, "advice": item.advice, "background_removed": item.background_removed, "part": parts.get(item_id),
                 "steps": [{"step": unit.step, "color": unit.source_color} for unit in _applique_units(result.stitched, item_id)],
                 "on_applique": asdict(result.stitched.on_applique[item_id]) if item_id in result.stitched.on_applique else None,
@@ -545,6 +545,8 @@ def _content(project: Project) -> str:
     data = project.to_dict()
     for name in ("name", "id", "fabric_color"):
         del data[name]
+    for item in data["items"]:
+        del item["notes"]
     return json.dumps(data, sort_keys=True)
 
 
@@ -596,6 +598,30 @@ def _applique_units(stitched: Stitched, item_id: str) -> List[Unit]:
     # a color which is left out has an entry without a thread
     return [unit for unit in stitched.items[item_id].units
             if unit.covered is not None and item.colors.get(item.key_of(unit.source_color) or "", unit.color) is not None]
+
+
+def _threads_of(stitched: Stitched, item_id: str) -> Dict[str, str]:
+    """The thread for each original color of an item which is stitched"""
+    return {unit.source_color: unit.color for unit in stitched.units if unit.item.id == item_id}
+
+
+def notes_of(result: Result) -> List[List[str]]:
+    """What somebody has written about the colors and steps in each block, every note once.  threads.js does the same for the page."""
+    stitched = result.stitched
+    items = {item.id: item for item in stitched.project.items}
+    steps = {item_id: [unit.source_color for unit in _applique_units(stitched, item_id)] for item_id in stitched.items}
+    threads = {item_id: _threads_of(stitched, item_id) for item_id in stitched.items}
+    notes = []
+    for block in result.blocks:
+        sources: List[Tuple[str, str]] = []
+        for item_id in dict.fromkeys(owner for run in block.runs for owner, _points in run.pieces() if owner):
+            if steps[item_id]:
+                # the machine stops between the steps of an applique, so each block has only one of them
+                sources.append((item_id, steps[item_id].pop(0)))
+            else:
+                sources += [(item_id, source) for source in stitched.items[item_id].colors if threads[item_id].get(source) == block.color]
+        notes.append(list(dict.fromkeys(note for item_id, source in sources if (note := items[item_id].note_of(source)))))
+    return notes
 
 
 def _stats(blocks: List[MachineBlock], project: Project) -> checks.Stats:

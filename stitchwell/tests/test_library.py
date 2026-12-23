@@ -121,6 +121,18 @@ class ProjectsTest(LibraryTest):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(LibraryError, "damaged"):
                 self.save("p2", items=[{"id": "a", "type": "design", "file": f"{'0' * 32}.pes", **wrong}])
 
+    def test_notes(self) -> None:
+        values = {"id": "a", "type": "design", "file": f"{'0' * 32}.pes"}
+        notes = {"#ffffff": "gingham, not the cream", "#ffffff/2": "Rose’s <red> & “gold”"}
+        self.save("p1", items=[{**values, "notes": notes}])
+        self.assertEqual(self.library.load("p1")["items"][0]["notes"], notes)
+        # from before there were notes
+        self.save("p2", items=[values])
+        self.assertEqual(Project.from_dict(self.library.load("p2")).items[0].notes, {})
+        for wrong in ({"#ffffff": 3}, {"#ffffff": None}, {"white": "cream"}, {"#ffffff/x": "cream"}, {"#ffffff": "x" * 501}, ["cream"], "cream"):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(LibraryError, "damaged"):
+                self.save("p3", items=[{**values, "notes": wrong}])
+
     def test_ids_from_outside(self) -> None:
         outside = self.folder / "secret.json"
         outside.write_text("{}")

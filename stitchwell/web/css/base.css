@@ -358,6 +358,10 @@ button.thread-dot:hover { transform: scale(1.12); }
 button.thread-dot[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 2px; }
 button.thread-dot:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 1px; }
 
+/* What somebody has written herself looks different from what the app says */
+.own-note { display: flex; gap: 4px; color: var(--accent-text); font-style: italic; overflow-wrap: anywhere; }
+.own-note .icon { margin-top: 1px; }
+
 /* ---- a line which is sewn while something is done ---- */
 
 .sewing-line { display: block; width: 110px; height: 8px; overflow: hidden; }

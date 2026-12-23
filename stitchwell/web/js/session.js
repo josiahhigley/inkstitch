@@ -17,8 +17,10 @@ const PATIENCE = 40;
 // Seconds until the next try when a project could not be saved
 const RETRY = 3;
 
+// Notes are only for whoever stands at the machine
+export const withoutNotes = (items) => items.map(({notes, ...item}) => item);
 // What decides about the stitches and the checks: names are used in their sentences, and thread can hide on a fabric of the same color
-const stitchKey = ({fabric, fabric_color: color, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, color, hoop, sort, share, items]);
+const stitchKey = ({fabric, fabric_color: color, hoop, sort_colors: sort, share_threads: share, items}) => JSON.stringify([fabric, color, hoop, sort, share, withoutNotes(items)]);
 const conversionKey = (item, fabric) => JSON.stringify([item.file, item.rotation, item.mirrored, item.width, item.settings, fabric]);
 
 export function newProject(settings = {}) {
@@ -30,7 +32,7 @@ export function newProject(settings = {}) {
 }
 
 export function newItem(type, values = {}) {
-  return {type, id: newId(), name: '', file: '', x: 0, y: 0, rotation: 0, mirrored: false, width: 0, hidden: false, colors: {}, settings: {}, ...values};
+  return {type, id: newId(), name: '', file: '', x: 0, y: 0, rotation: 0, mirrored: false, width: 0, hidden: false, colors: {}, notes: {}, settings: {}, ...values};
 }
 
 // The style is always saved: the page starts photos in another one, see setUpPictures

@@ -97,6 +97,10 @@
 .thread-name > span:last-child { color: var(--text-2); }
 .thread-extra { display: grid; justify-items: start; gap: 6px; padding-top: 10px; border-top: 0.5px solid var(--line); }
 .thread-extra .button { margin-left: -8px; }
+.note-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.note-form .segmented { justify-self: start; max-width: 100%; }
+.note-form .segmented button { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.note-foot { display: flex; align-items: end; justify-content: space-between; gap: 14px; }
 .direction { display: grid; grid-template-columns: 40px 1fr; gap: 12px; align-items: center; width: 100%; }
 .direction-dial { position: relative; width: 40px; height: 40px; border-radius: 50%; background: var(--sunken); overflow: hidden; }
 .direction-dial i { position: absolute; inset: 0; background: repeating-linear-gradient(0deg, transparent 0 3px, var(--accent-text) 3px 4.5px); transform: rotate(var(--angle)); }
@@ -253,7 +257,8 @@
 .steps p { padding-top: 3px; line-height: 1.45; }
 .stops { display: grid; gap: 3px; margin-top: 3px; }
 .stops li { display: grid; grid-template-columns: minmax(60px, max-content) 1fr; gap: 10px; line-height: 1.45; }
-.stops span:first-child { color: var(--text-2); }
+.stops li > span { color: var(--text-2); }
+.stops div { display: grid; }
 
 /* ---- short messages ---- */
 
