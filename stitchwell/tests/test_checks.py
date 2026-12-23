@@ -5,7 +5,7 @@
 
 import hashlib
 from dataclasses import replace
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import numpy as np
@@ -102,6 +102,40 @@ class ChecksTest(FolderTest):
         self.assertEqual(self.check("too-large", left, right)["fix"]["label"], "Move everything into the hoop")
         self.assertFalse({"too-large", "outside"} & set(self.fixed("too-large", left, right)))
         self.assertEqual((left.width, right.width), (0, 0))
+
+    def tags_with_names(self, *places: Tuple[float, float], size: float = 0.6) -> List[Item]:
+        file = f"tag{size}.pes"
+        (self.folder / file).write_bytes(steps_bytes([(color, [line * size for line in lines]) for color, lines in TAG]))
+        return [item for number, (x, y) in enumerate(places) for item in
+                (Item(type="design", file=file, name="Tag", x=x, y=y),
+                 Item(type="text", name=f"Leo {number}", settings={"text": "Leo", "font": "venezia", "height": 7}, x=x + 2, y=y - 1))]
+
+    def test_a_tag_moves_into_the_hoop_with_what_is_on_it(self) -> None:
+        items = [*self.tags_with_names((-38, -70), (38, 70)), Item(type="text", settings={"text": "Emma"}, hidden=True, x=38, y=70)]
+        self.assertNotIn("too-large", self.fixed("too-large", *items, hoop=HOOPS[1], fabric="film"))
+        upper, first, lower, second, hidden = items
+        self.assertNotEqual((upper.x, upper.y), (-38, -70))
+        for tag, name in ((upper, first), (lower, second)):
+            self.assertAlmostEqual(name.x - tag.x, 2, delta=0.02)
+            self.assertAlmostEqual(name.y - tag.y, -1, delta=0.02)
+        self.assertEqual((hidden.x, hidden.y), (lower.x, lower.y))
+        # a tag which is too large itself takes its name along
+        tag, name = self.tags_with_names((0, 0), size=1.3)
+        self.assertEqual(self.check("too-large", tag, name, hoop=HOOPS[1])["fix"]["label"], "Make “Tag” fit")
+        self.assertNotIn("too-large", self.fixed("too-large", tag, name, hoop=HOOPS[1]))
+        self.assertLess(name.settings["height"], 7)
+
+    def test_nothing_is_moved_on_top_of_something_else(self) -> None:
+        # rows which are too close to the middle: the inner ones have to move, too
+        places = [(0.0, y) for y in (-75, -14, 14, 75)]
+        items = self.tags_with_names(*places, size=0.35)
+        self.assertFalse({"too-large", "outside", "touching", "covered"} & set(self.fixed("too-large", *items, hoop=HOOPS[1], fabric="film")))
+        ys = sorted(item.y for item in items[::2])
+        self.assertTrue(all(lower - upper > 20 for upper, lower in zip(ys, ys[1:])) or len({item.x for item in items[::2]}) > 1, ys)
+        # really no room
+        check = self.check("too-large", *self.tags_with_names(*places, size=0.8), hoop=HOOPS[1], fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("There is no room for all of it side by side: take something out, or choose a larger hoop.", check["detail"])
 
     def test_what_helps_against_too_many_stitches(self) -> None:
         # a bought design has as many stitches in every size, so smaller and less detail would be bad advice
@@ -484,6 +518,60 @@ class ChecksTest(FolderTest):
         self.assertIn("The instructions of “Tag” say which step holds the back", check["detail"])
         name.before_step = 3
         self.assertNotIn("through-back", self.ids(tag, name, fabric="film"))
+
+    def test_what_is_too_large_for_a_tag(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+
+        def name(text: str = "Leonora", height: float = 24, **item: Any) -> Item:
+            return Item(type="text", name=text, settings={"text": text, "font": "venezia", "height": height}, **item)
+
+        for settings in ({"fabric": "film"}, {}):
+            large = name()
+            check = self.check("over-edge", tag, large, **settings)
+            self.assertEqual((check["level"], check["title"], check["item"]), ("warning", "“Leonora” reaches over the edge of “Tag”", large.id))
+            self.assertIn("through the back", check["detail"])
+            self.assertEqual(set(self.fixed("over-edge", tag, large, **settings)) - {"film"}, set())
+            self.assertTrue(10 < large.settings["height"] < 16)
+        # it is also seen if the tag came later, and the tag doesn't hide it: it is stitched on top
+        self.assertEqual(self.ids(name(), tag, fabric="film"), ["over-edge"])
+        self.assertEqual(self.ids(name(height=12), tag, fabric="film"), [])
+        # copies have one check, and its button is for all of them
+        both = [replace(tag, id="upper", y=-45), replace(tag, id="lower", y=45), name(y=-45), name(y=45)]
+        self.assertEqual(self.fixed("over-edge", *both, fabric="film"), [])
+        # letters have to be readable
+        check = self.check("over-edge", tag, name("Leonora Alexandra"), fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("too small to read", check["detail"])
+        # somebody has decided about it
+        for step in (3, 9):
+            self.assertNotIn("over-edge", self.ids(tag, name(before_step=step), fabric="film"))
+
+    def test_a_motif_goes_back_onto_its_tag(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes(TAG))
+        tag = Item(type="design", file="tag.pes", name="Tag")
+        motif = self.design(16, 16, item={"x": 32, "y": 4})
+        name = Item(type="text", name="Leo", settings={"text": "Leo", "font": "venezia", "height": 10}, x=-1)
+        self.assertEqual(self.fixed("over-edge", tag, motif, fabric="film"), [])
+        # it keeps its size, and moves only as far as it has to
+        self.assertEqual(motif.width, 0)
+        self.assertTrue(15 < motif.x < 25)
+        # it gets a little smaller if there is something else in the middle, but not too small for its stitches
+        motif = self.design(18, 18, item={"x": 34})
+        self.assertEqual(self.fixed("over-edge", tag, name, motif, fabric="film"), [])
+        self.assertTrue(0.9 * 18 - 0.1 <= motif.width < 18, motif.width)
+        check = self.check("over-edge", tag, self.design(70, 40), fabric="film")
+        self.assertIsNone(check["fix"])
+        self.assertIn("smaller version", check["detail"])
+
+    def test_what_is_beside_or_around_a_tag_is_fine(self) -> None:
+        (self.folder / "tag.pes").write_bytes(steps_bytes([(color, [line * 0.8 for line in lines]) for color, lines in TAG]))
+        tag, other = (Item(type="design", file="tag.pes", name="Tag", y=y) for y in (0, 48))
+        (self.folder / "frame.pes").write_bytes(steps_bytes([("#ed171f", [satin_circle(45)])]))
+        frame = Item(type="design", file="frame.pes", name="Frame")
+        for items in ((tag, self.design(20, 20, item={"x": 43})), (tag, frame), (frame, tag), (self.design(100, 100), tag),
+                      (tag, other, self.design(20, 40, item={"y": 24})), (tag, replace(other, y=40)), (tag, replace(other, y=6))):
+            self.assertNotIn("over-edge", self.ids(*items, fabric="film"))
 
     def test_tags_need_a_gap(self) -> None:
         content = steps_bytes([(color, [line * 0.8 for line in lines]) for color, lines in TAG])

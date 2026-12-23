@@ -113,12 +113,13 @@ SVG files stay SVG for both, without scripts.
                          "part": [left, top, right, bottom] of the picture which the design covers, 0...1 (a border can reach out of it) | null,
                          "steps": [{"step": 0, "color": original color}],     the steps of an applique which are stitched, [] for others
                          "on_applique": null | {"applique": "<item id>", "before_step": 3 | null, "chosen": bool, "first_step": 2,
-                                                "back_step": 3 | null, "is_unclear": bool}}}}
+                                                "back_step": 3 | null, "is_unclear": bool, "over_edge": bool}}}}
 ```
 
 A name means another color if the plain words for the thread and for the machine's color are of different kinds, for example brown and red
 (`thread_words.py`). `fix` is null for the checks "covered" (one thing lies on top of another one) and "touching" (tags without a gap): only
-the page knows where there is room, so it adds the button "Find a free place" itself. "covered" compares whole shapes: a sketch counts with
+the page knows where there is room, so it adds the button "Find a free place" itself, also for a picture or design which can't get small enough
+for its tag ("over-edge"). "covered" compares whole shapes: a sketch counts with
 everything between its lines, but not a wreath with something in it, and a name on a picture is meant like that. The colors of the thread and the fabric decide about
 "hard-to-see", so the page also asks again when only `fabric_color` has changed. Until the answer is there the old checks are pale and can't be used.
 What is the same for several copies of a thing is one check with the first of them as its `item`, and its fix changes all of them.
@@ -130,10 +131,12 @@ under the hoop, and the next step holds it. What lies on such a design has to be
 is stitched (null: after the last one), and whether somebody has chosen this with `before_step` of the item (more than the last step: at the
 end). Before `first_step` there is no fabric which is held, and `back_step` would hold a back. If it isn't clear whether there is one, the item
 comes last, and the check "through-back" offers to stitch it before the back. With `is_unclear` several steps could hold it, for example if there
-is batting below the fabric: then the check only says where to look. If somebody has chosen a step, the hint about the back is there. Between the front and the step with the back the machine always stops. Copies
-of an applique are made at the same time, step by step, and all fronts are finished before the first back. This needs a gap between them, see the
-check "touching", so the page puts the copy of such a design beside it. If the backs come one after another, the hints name the designs, with their
-place in the hoop if the names are the same. This is the place at the machine, also if the design is stitched sideways.
+is batting below the fabric: then the check only says where to look. With `over_edge` it is a little too large for its tag, or was dragged over the
+edge: then it comes last, and the check "over-edge" makes it fit on the fabric. If somebody has chosen a step, the hint about the back is there.
+Between the front and the step with the back the machine always stops. Copies of an applique are made at the same time, step by step, and all
+fronts are finished before the first back. This needs a gap between them, see the check "touching", so the page puts the copy of such a design
+beside it. If the backs come one after another, the hints name the designs, with their place in the hoop if the names are the same. This is
+the place at the machine, also if the design is stitched sideways.
 
 `colors` of an item in the project has a thread for each original color. If several steps of an applique have the same color in the file, each
 has a name of its own, for example "#ffffff/2" for the third step. An entry for "#ffffff" is for all of them.

@@ -226,7 +226,8 @@ function WhenStitched(item) {
   return h('div', {class: 'when-stitched'},
     h('button', {type: 'button', class: 'link', 'aria-label': `When it is stitched: ${next ? `before thread ${next.number}` : 'last'}`, onClick: open},
       next ? `Stitched before thread ${next.number}` : 'Stitched after the design below it', icon('chevronDown', 14)),
-    h('p', {class: 'hint'}, place.chosen ? null : next ? 'So it doesn’t go through the back, if the design gets one.' : forBack ? `If the design gets a back, choose “Before ${forBack.number}”.` : place.is_unclear ? 'If the design gets a back, choose the step which holds it.' : null));
+    // over the edge of a tag no step is right, and the checks say what helps
+    h('p', {class: 'hint'}, place.chosen || place.over_edge ? null : next ? 'So it doesn’t go through the back, if the design gets one.' : forBack ? `If the design gets a back, choose “Before ${forBack.number}”.` : place.is_unclear ? 'If the design gets a back, choose the step which holds it.' : null));
 }
 
 // ----------------------------------------------------------------------------------------------------------- threads
@@ -479,7 +480,11 @@ function Direction(uses) {
 export function CheckList(checks, onFix = null) {
   const {editor} = app;
   const old = !editor.current;
-  const covering = ({id, item}) => ['covered', 'touching'].includes(id) && editor.item(item);
+  const covering = ({id, item: itemId}) => {
+    const item = editor.item(itemId);
+    // letters beside a tag would only have film below them
+    return ['covered', 'touching'].includes(id) || (id === 'over-edge' && item?.type !== 'text') ? item : null;
+  };
   return h('ul', {class: classes('checks', old && 'old')}, checks.map((check, index) => h('li', {key: `${check.id} ${check.item} ${index}`, class: classes('check', check.level)},
     icon({error: 'error', warning: 'warning', tip: 'tip'}[check.level], 18),
     h('div', null, h('b', check.item ? {onClick: () => { editor.select([check.item]); app.stage.draw(); }} : null, said(check.title)), check.detail && h('p', null, said(check.detail)),

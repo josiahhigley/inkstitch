@@ -610,9 +610,12 @@ export function whatBelongsTo(editor, below) {
 export function placeFreely(item) {
   const {editor} = app;
   const isTag = isMadeInSteps(editor, item);
+  const beside = (items) => others(editor, items.map(({id}) => id));
   // a tag takes along what is stitched on it, and its size is right for the fabric
-  const items = [item, ...(isTag ? whatBelongsTo(editor, item) : [])];
-  const rest = others(editor, items.map(({id}) => id));
+  const group = [item, ...(isTag ? whatBelongsTo(editor, item) : [])];
+  // if there is nothing else in the hoop, these are the things it lies on
+  const items = beside(group).length ? group : [item];
+  const rest = beside(items);
   // rather a little smaller than everything somewhere else
   const {factor, isMoved, move} = besideTheRest(editor, items, rest, isTag ? 0 : 0.1);
   if (factor < (isTag ? 1 : Math.max(0.5, app.stage.resizeLimits(items).low))) {
