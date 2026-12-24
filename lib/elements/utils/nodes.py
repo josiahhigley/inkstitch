@@ -42,11 +42,8 @@ def node_to_elements(node, clone_to_element=False) -> List[EmbroideryElement]:  
     elif node.tag in EMBROIDERABLE_TAGS or is_clone(node):
         elements: List[EmbroideryElement] = []
 
-        from ...sew_stack import SewStack
-        sew_stack = SewStack(node)
-
-        if not sew_stack.sew_stack_only:
-            element = EmbroideryElement(node)
+        element = EmbroideryElement(node)
+        if not element.get_boolean_param("sew_stack_only", False):
             if element.fill_color is not None and not element.get_style('fill-opacity', 1) == "0":
                 elements.append(FillStitch(node))
             if element.stroke_color is not None:
@@ -58,7 +55,9 @@ def node_to_elements(node, clone_to_element=False) -> List[EmbroideryElement]:  
                 elements.reverse()
 
         if sew_stack_enabled:
-            elements.append(sew_stack)
+            # Only import this when it is used: it needs the GUI toolkit, which the stitch engine has to work without.
+            from ...sew_stack import SewStack
+            elements.append(SewStack(node))
 
         return elements
 

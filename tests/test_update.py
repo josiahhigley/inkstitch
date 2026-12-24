@@ -8,7 +8,7 @@ from inkex import BaseElement, Layer, PathElement, SvgDocumentElement, load_svg
 from inkex.tester import TestCase
 from inkex.tester.svg import svg
 
-from lib import update
+from lib.gui import request_update_svg_version
 from lib.extensions.input import Input
 from lib.svg.tags import (INKSCAPE_GROUPMODE, INKSTITCH_ATTRIBS, SVG_PATH_TAG,
                           SVG_USE_TAG)
@@ -81,7 +81,7 @@ class UnversionedDocumentTest(TestCase):
                 questions.append(self)
                 self.cancelled = answer_cancel
 
-        with patch.object(update, "RequestUpdate", Answer):
+        with patch.object(request_update_svg_version, "RequestUpdate", Answer):
             update_inkstitch_document(document.getroottree())
         return len(questions)
 

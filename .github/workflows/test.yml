@@ -49,3 +49,27 @@ jobs:
       - name: Style check
         run: bash -x bin/style-check
 
+  # Stitchwell runs without wxPython, so this gets exactly the packages which are in the Mac app
+  stitchwell:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the packages of the Mac app
+        run: |
+          sed -nE 's|.*/([A-Za-z0-9_.]+)-([0-9][0-9.]*)[-.].*|\1==\2|p' stitchwell/mac/downloads-arm64.txt | grep -Ev '^(cpython|pyobjc.*)==' > packages.txt
+          cat packages.txt
+          python -m pip install --no-deps -r packages.txt
+          python -m pip install pytest
+
+      - name: Run tests
+        run: python -m pytest stitchwell
+
+      - name: Self-test of the installer
+        run: python -m stitchwell --self-test

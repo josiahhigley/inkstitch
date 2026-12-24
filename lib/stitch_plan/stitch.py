@@ -111,17 +111,23 @@ class Stitch(Point):
             assert y is not None, "Bad stitch constructor use: No y component?"
             Point.__init__(self, x, y)
 
-        self._set('color', color, base_stitch)
-        self._set('jump', jump, base_stitch)
-        self._set('trim', trim, base_stitch)
-        self._set('stop', stop, base_stitch)
-        self._set('color_change', color_change, base_stitch)
-        self._set('min_stitch_length', min_stitch_length, base_stitch)
+        self.color = color
+        self.jump = jump
+        self.trim = trim
+        self.stop = stop
+        self.color_change = color_change
+        self.min_stitch_length = min_stitch_length
+        self.tags = set(tags or ())
 
-        self.tags = set()
-        self.add_tags(tags or [])
         if base_stitch is not None:
-            self.add_tags(base_stitch.tags)
+            # everything which hasn't been passed as an argument
+            self.color = color or base_stitch.color
+            self.jump = jump or base_stitch.jump
+            self.trim = trim or base_stitch.trim
+            self.stop = stop or base_stitch.stop
+            self.color_change = color_change or base_stitch.color_change
+            self.min_stitch_length = min_stitch_length or base_stitch.min_stitch_length
+            self.tags |= base_stitch.tags
 
     @classmethod
     def from_coordinates(cls, coords: tuple[float, ...]):
@@ -148,14 +154,6 @@ class Stitch(Point):
             "STOP" if self.stop else " ",
             "COLOR CHANGE" if self.color_change else " "
         )
-
-    def _set(self, attribute: str, value: Optional[Any], base_stitch: Optional[Stitch]) -> None:
-        # Set an attribute.  If the caller passed a Stitch object, use its value, unless
-        # they overrode it with arguments.
-        if base_stitch is not None:
-            setattr(self, attribute, getattr(base_stitch, attribute))
-        if value or base_stitch is None:
-            setattr(self, attribute, value)
 
     @property
     def is_terminator(self) -> bool:
@@ -227,3 +225,7 @@ class Stitch(Point):
         state['tags'].sort()
 
         return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Also for copies, and for stitches from the stitch plan cache.
+        self.__dict__.update(state, tags=set(state['tags']))

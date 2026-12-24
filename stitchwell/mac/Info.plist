@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- assemble.py adds the version and the commit. The identifier must never change: macOS uses it to remember what the
+	     app may do. -->
+	<key>CFBundleIdentifier</key>
+	<string>io.github.josiahhigley.stitchwell</string>
+	<key>CFBundleName</key>
+	<string>Stitchwell</string>
+	<key>CFBundleDisplayName</key>
+	<string>Stitchwell</string>
+	<key>CFBundleExecutable</key>
+	<string>Stitchwell</string>
+	<key>CFBundleIconFile</key>
+	<string>Stitchwell.icns</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.graphics-design</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSRequiresAquaSystemAppearance</key>
+	<false/>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Free software under the GNU GPL. Stitches by Ink/Stitch.</string>
+
+	<!-- The page comes from the app itself, over http from 127.0.0.1 -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>To put your designs on the USB stick for your embroidery machine.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>To open the pictures and designs you choose, and to save designs for your machine.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>To open the pictures and designs you choose, and to save designs for your machine.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>To open the pictures and designs you choose, and to save designs for your machine.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>To open the pictures and designs you choose.</string>
+
+	<!-- Always "Alternate": files keep opening in the program they open in today, Stitchwell is in the "Open With" menu. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Embroidery design</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>pes</string>
+				<string>pec</string>
+				<string>phc</string>
+				<string>phb</string>
+				<string>dst</string>
+				<string>jef</string>
+				<string>exp</string>
+				<string>vp3</string>
+				<string>vip</string>
+				<string>hus</string>
+				<string>xxx</string>
+				<string>sew</string>
+				<string>pcs</string>
+				<string>u01</string>
+				<string>dsz</string>
+				<string>emd</string>
+				<string>shv</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Picture</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.image</string>
+				<string>public.svg-image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Zipped designs</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

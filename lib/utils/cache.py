@@ -7,7 +7,7 @@ import hashlib
 import os
 import pickle
 import sqlite3
-from typing import TypeVar, Callable, Any, cast
+from typing import Any, Callable, List, TypeVar, cast
 
 import diskcache  # type: ignore[import-untyped]
 
@@ -20,9 +20,25 @@ from functools import lru_cache
 F = TypeVar('F', bound=Callable[..., Any])
 
 
+_caches: List[Any] = []
+
+
 # simplify use of lru_cache decorator
 def cache(func: F) -> F:
-    return cast(F, lru_cache(maxsize=None)(func))
+    cached_function = lru_cache(maxsize=None)(func)
+    _caches.append(cached_function)
+    return cast(F, cached_function)
+
+
+def forget_elements() -> None:
+    """Let go of all elements and documents which have been stitched.
+
+    The caches above keep everything they have ever seen.  That doesn't matter for an extension which runs once, but a
+    program which stays open needs more and more memory.  Fonts are kept, it takes a while to load them.
+    """
+    for cached_function in _caches:
+        if not cached_function.__module__.startswith(("lib.lettering", "lib.i18n")):
+            cached_function.cache_clear()
 
 
 __stitch_plan_cache = None

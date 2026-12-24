@@ -10,6 +10,8 @@ from itertools import chain, groupby
 from typing import Iterator
 
 import networkx
+import numpy as np
+import shapely
 from shapely import geometry as shgeo
 from shapely import make_valid, segmentize, set_precision
 from shapely.ops import snap, unary_union
@@ -19,7 +21,7 @@ from ..debug.debug import debug
 from ..stitch_plan import Stitch
 from ..svg import PIXELS_PER_MM
 from ..utils import cache
-from ..utils.clamp_path import clamp_path_to_polygon
+from ..utils.clamp_path import clamp_path_to_polygon, prepare_polygon
 from ..utils.geometry import Point as InkstitchPoint
 from ..utils.geometry import (ensure_multi_line_string, ensure_polygon,
                               line_string_to_point_list, offset_points)
@@ -140,16 +142,17 @@ def adjust_shape_for_pull_compensation(shape, angle, row_spacing, pull_compensat
     segments = [segment for row in rows for segment in row]
     segments = apply_pull_compensation(segments, pull_compensation_px, pull_compensation_percent)
 
-    lines = [shgeo.LineString((start, end)) for start, end in segments]
     buffer_amount = row_spacing/2 + 0.01
-    buffered_lines = [line.buffer(buffer_amount) for line in lines]
+    buffered_lines = shapely.buffer(shapely.linestrings(segments), buffer_amount, quad_segs=2)
 
     polygon = ensure_polygon(unary_union(buffered_lines))
     exterior = smooth_path(polygon.exterior.coords, 0.2)
     min_hole_area = row_spacing ** 2
     interiors = [smooth_path(interior.coords) for interior in polygon.interiors if shgeo.Polygon(interior).area > min_hole_area]
 
-    shape = make_valid(shgeo.Polygon(exterior, interiors))
+    # The outline has many points for each row now.  They slow down everything which follows (routing took minutes for
+    # big shapes), and most of them make no visible difference.
+    shape = make_valid(shgeo.Polygon(exterior, interiors).simplify(0.1))
     shape = ensure_polygon(shape)
 
     return shape
@@ -300,13 +303,20 @@ def insert_node(graph, shape, point):
 
 
 def tag_nodes_with_outline_and_projection(graph, shape, nodes):
-    for node in nodes:
-        outline_index = which_outline(shape, node)
-        outline_projection = project(shape, node, outline_index)
+    nodes = list(nodes)
+    if not nodes:
+        return
 
-        graph.add_node(node, outline=outline_index, projection=outline_projection)
+    # the same as which_outline() and project(), but for all nodes at once
+    points = shapely.points(nodes)
+    outlines = np.array(ensure_multi_line_string(shape.boundary).geoms)
+    outline_indices = np.argmin([shapely.distance(outline, points) for outline in outlines], axis=0)
+    projections = shapely.line_locate_point(outlines[outline_indices], points)
 
-        check_stop_flag()
+    for node, outline_index, projection in zip(nodes, outline_indices.tolist(), projections.tolist()):
+        graph.add_node(node, outline=outline_index, projection=projection)
+
+    check_stop_flag()
 
 
 def add_boundary_travel_nodes(graph, shape):
@@ -489,20 +499,19 @@ def process_travel_edges(graph, fill_stitch_graph, shape, travel_edges, boundary
     # not looking for high precision anyway.
     outline = set_precision(shape.boundary.simplify(0.5 * PIXELS_PER_MM, preserve_topology=False), 0.000001)
 
-    for ls in travel_edges:
+    travel_edges = np.array(list(travel_edges))
+    distances = shapely.distance(travel_edges, outline)
+
+    edges = []
+    for ls, distance in zip(travel_edges, distances.tolist()):
         # In most cases, ls will be a simple line segment.  If we're
         # unlucky, in rare cases we can get a tiny little extra squiggle
         # at the end that can be ignored.
-        points = [InkstitchPoint(*coord) for coord in ls.coords]
-        p1, p2 = points[0], points[-1]
+        coords = shapely.get_coordinates(ls)
+        p1, p2 = InkstitchPoint(*coords[0]), InkstitchPoint(*coords[-1])
 
         edge = (p1.as_tuple(), p2.as_tuple(), 'travel')
-
-        for segment in strtree.query(ls, predicate='crosses'):
-            segment_geom = strtree.geometries.take(segment)
-            start = segment_geom.coords[0]
-            end = segment_geom.coords[-1]
-            fill_stitch_graph[start][end]['segment']['underpath_edges'].append(edge)
+        edges.append(edge)
 
         # The weight of a travel edge is the length of the line segment.
         weight = p1.distance(p2)
@@ -511,11 +520,18 @@ def process_travel_edges(graph, fill_stitch_graph, shape, travel_edges, boundary
         # This includes the outer outline and the outlines of the holes.
         # The result is that travel stitching will tend to hug the center
         # of the shape.
-        weight /= ls.distance(outline) + 0.1
+        weight /= distance + 0.1
 
         graph.add_edge(*edge, weight=weight)
 
         check_stop_flag()
+
+    segment_ends = [(segment.coords[0], segment.coords[-1]) for segment in segments]
+    for edge_index, segment_index in strtree.query(travel_edges, predicate='crosses').T.tolist():
+        start, end = segment_ends[segment_index]
+        fill_stitch_graph[start][end]['segment']['underpath_edges'].append(edges[edge_index])
+
+    check_stop_flag()
 
     # without this, we sometimes get exceptions like this:
     # Exception AttributeError: "'NoneType' object has no attribute 'GEOSSTRtree_destroy'" in
@@ -593,10 +609,10 @@ def build_travel_edges(shape, fill_angle):
 
 
 def nearest_node(nodes, point, attr=None):
-    point = shgeo.Point(*point)
-    nearest = min(nodes, key=lambda node: shgeo.Point(*node).distance(point))
+    nodes = list(nodes)
+    distances = shapely.distance(shapely.points(nodes), shgeo.Point(*point))
 
-    return nearest
+    return nodes[np.argmin(distances)]
 
 
 @debug.time
@@ -622,8 +638,8 @@ def find_stitch_path(graph, travel_graph, starting_point=None, ending_point=None
     the order of most-recently-visited first.
     """
 
+    original_graph = graph
     graph = graph.copy()
-    composed_graph = networkx.compose(graph, travel_graph)
 
     if not starting_point:
         starting_point = list(graph.nodes.keys())[0]
@@ -677,6 +693,7 @@ def find_stitch_path(graph, travel_graph, starting_point=None, ending_point=None
         # The user chose to start and end on different outlines, so there is no way to travel
         # along the edge from start to end. Add an additional path from start to end along existing
         # graph and travel edges (they will be duplicated).
+        composed_graph = networkx.compose(original_graph, travel_graph)
         start_path = networkx.shortest_path(composed_graph, starting_node, ending_node, weight='weight')
         for i, edge in enumerate(list(zip(start_path, start_path[1:]))):
             # add as segment so it won't be collapsed
@@ -883,8 +900,11 @@ def collapse_sequential_outline_edges(path, graph):
     return new_path
 
 
-def travel(shape, travel_graph, edge, running_stitch_length, running_stitch_tolerance, skip_last, underpath, clamp=True):
-    """Create stitches to get from one point on an outline of the shape to another."""
+def travel(shape, travel_graph, edge, running_stitch_length, running_stitch_tolerance, skip_last, underpath, clamp=True, prepared_shape=None):
+    """Create stitches to get from one point on an outline of the shape to another.
+
+    prepared_shape: the result of prepare_polygon(shape), saves time if there are many paths
+    """
 
     start, end = edge
     try:
@@ -898,7 +918,7 @@ def travel(shape, travel_graph, edge, running_stitch_length, running_stitch_tole
     else:
         path = [InkstitchPoint.from_tuple(point) for point in path]
     if len(path) > 1 and clamp:
-        path = clamp_path_to_polygon(path, shape)
+        path = clamp_path_to_polygon(path, shape, prepared_polygon=prepared_shape)
     elif not path:
         # This may happen on very small shapes.
         # Simply return nothing as we do not want to error out
@@ -930,6 +950,7 @@ def travel(shape, travel_graph, edge, running_stitch_length, running_stitch_tole
 def path_to_stitches(shape, path, travel_graph, fill_stitch_graph, angle, row_spacing, max_stitch_length, running_stitch_length,
                      running_stitch_tolerance, staggers, skip_last, underpath, enable_random_stitch_length, random_sigma, random_seed):
     path = collapse_sequential_outline_edges(path, fill_stitch_graph)
+    prepared_shape = prepare_polygon(shape)
 
     stitches = []
 
@@ -946,7 +967,8 @@ def path_to_stitches(shape, path, travel_graph, fill_stitch_graph, angle, row_sp
             if fill_stitch_graph.has_edge(edge[0], edge[1], key='segment'):
                 travel_graph.remove_edges_from(fill_stitch_graph[edge[0]][edge[1]]['segment'].get('underpath_edges', []))
         else:
-            stitches.extend(travel(shape, travel_graph, edge, [running_stitch_length], running_stitch_tolerance, skip_last, underpath))
+            stitches.extend(travel(shape, travel_graph, edge, [running_stitch_length], running_stitch_tolerance, skip_last, underpath,
+                                   prepared_shape=prepared_shape))
 
         check_stop_flag()
 

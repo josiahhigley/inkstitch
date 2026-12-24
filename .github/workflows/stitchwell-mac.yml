@@ -1,0 +1,54 @@
+# Installs Stitchwell on Macs of GitHub with the same line as everybody else, then checks it.  Only when somebody starts it:
+# Macs are often not available.  The report and a small picture of the window are in the log of the job, too.
+name: Stitchwell on a Mac
+on:
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, processor: arm64}
+          - {runner: macos-15-intel, processor: x86_64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      SOURCE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/stitchwell/mac
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Install
+        run: curl -fsSL "$SOURCE/install.sh" | bash -s -- --branch "$BRANCH" --no-open
+
+      # Also after an installation which has failed, then it says why
+      - name: Check
+        if: ${{ !cancelled() }}
+        run: curl -fsSL "$SOURCE/check_on_mac.sh" | bash -s -- --to "$RUNNER_TEMP/results"
+
+      - name: Show the results
+        if: ${{ !cancelled() }}
+        run: |
+          cat "$RUNNER_TEMP/results/stitchwell-report.txt" || cat ~/Library/Logs/Stitchwell/install.log
+          for name in window page screen; do
+            picture="$RUNNER_TEMP/results/stitchwell-$name.jpg"
+            [ -f "$picture" ] || continue
+            sips -Z 900 -s formatOptions 45 "$picture" --out "$RUNNER_TEMP/small.jpg" >/dev/null
+            echo "BEGIN $name.jpg"
+            base64 -i "$RUNNER_TEMP/small.jpg" | fold -w 3000
+            echo "END $name.jpg"
+          done
+
+      - name: Make a disk image
+        run: |
+          mkdir "$RUNNER_TEMP/disk"
+          mv /Applications/Stitchwell.app "$RUNNER_TEMP/disk/"
+          ln -s /Applications "$RUNNER_TEMP/disk/Applications"
+          hdiutil create -volname Stitchwell -srcfolder "$RUNNER_TEMP/disk" -format ULFO "$RUNNER_TEMP/results/Stitchwell-${{ matrix.processor }}.dmg"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: Stitchwell-${{ matrix.processor }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7
