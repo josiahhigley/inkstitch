@@ -128,12 +128,17 @@ class Letter:
     def shape(self) -> BaseGeometry:
         return _transformed(_letter_shape(self), self.full_matrix)
 
+    def bold_width_mm(self) -> float:
+        """Width of a hand-stitched line in mm.  It grows with the letter and never gets thinner than at the size of the font."""
+        height = self.scale * self.info.capital
+        return max(WIDTH_MM, WIDTH_MM * height / max(self.info.size, 1e-6))
+
     @property
     def line_width(self) -> float:
-        """The width of single lines at the size of the font (mm).  Thick ones have the same width in all sizes of the letter."""
+        """The width of single lines at the size of the font (mm)."""
         if self.info.bold:
             # rounded, so the shapes can be used for letters of nearly the same size
-            return round(WIDTH_MM / self.scale, 2)
+            return round(self.bold_width_mm() / self.scale, 2)
         # the letters of a small font are always made larger
         return min(LINE_WIDTH_MM, self.info.capital / 30) if self.info.bold_sizes else LINE_WIDTH_MM
 
@@ -931,7 +936,7 @@ def _thick_lines(strokes: Sequence[Stroke], letter: Letter) -> Dict[int, List[St
             indices += [index] * len(ways)
     result: Dict[int, List[StitchGroup]] = {}
     if lines:
-        for index, parts in zip(indices, hand_stitches(lines, letter.scale * letter.info.capital)):
+        for index, parts in zip(indices, hand_stitches(lines, letter.scale * letter.info.capital, letter.bold_width_mm())):
             result.setdefault(index, []).extend(StitchGroup(stitches=[Stitch(x, y) for x, y in (part * PIXELS_PER_MM).tolist()]) for part in parts)
     return {index: _finished(groups, strokes[index], 0.3) for index, groups in result.items()}
 

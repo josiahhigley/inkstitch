@@ -55,13 +55,17 @@ STAR_SIZE = 0.2
 RING_SIZE = 0.1
 
 
-def hand_stitches(lines: Sequence[Line], height: float) -> List[List[Line]]:
+def hand_stitches(lines: Sequence[Line], height: float, width: float = WIDTH_MM) -> List[List[Line]]:
     """The needle points of each line, sometimes in two parts.
 
-    The lines are the ones of one letter in stitching order.  height: of a capital letter
+    The lines are the ones of one letter in stitching order.  height: of a capital letter.  width: of the line in mm
     """
+    factor = max(width / WIDTH_MM, 1.0)
+    side = max((width - THREAD_MM) / 2, SIDE_MM)
     lines = [_with_steps(line) for line in lines]
-    return [_dots(line, height) or [_stitch(line, *again)] for line, again in zip(lines, _drawn_again(lines))]
+    drawn = _drawn_again(lines, SAME_LINE_MM * factor)
+    stitched = [_dots(line, height, side, factor) or [_stitch(line, *again, side)] for line, again in zip(lines, drawn)]
+    return [[_without_short(part) for part in parts] for parts in stitched]
 
 
 def _lengths(line: Line) -> np.ndarray:
@@ -78,7 +82,7 @@ def _with_steps(line: Line) -> Line:
     return np.stack([np.interp(places, lengths, line[:, axis]) for axis in (0, 1)], axis=1)
 
 
-def _drawn_again(lines: Sequence[Line]) -> List[Tuple[np.ndarray, Line]]:
+def _drawn_again(lines: Sequence[Line], same_line: float = SAME_LINE_MM) -> List[Tuple[np.ndarray, Line]]:
     """For the steps of each line: whether the same line is drawn once more after them, and where that is."""
     steps = np.concatenate([np.diff(line, axis=0) for line in lines])
     middles = np.concatenate([(line[:-1] + line[1:]) / 2 for line in lines])
@@ -87,11 +91,11 @@ def _drawn_again(lines: Sequence[Line]) -> List[Tuple[np.ndarray, Line]]:
     way = np.cumsum(length)
     # only steps which are close to each other: all pairs of a very large letter would need gigabytes
     dots = np.array(shapely_points(middles), dtype=object)
-    first, second = STRtree(dots.tolist()).query(dots, predicate="dwithin", distance=SAME_LINE_MM)
+    first, second = STRtree(dots.tolist()).query(dots, predicate="dwithin", distance=same_line)
     direction = (along[first] * along[second]).sum(axis=1)
     later = way[second] - way[first]
     # what follows directly is the line itself, but not if it goes back
-    same = (direction < -SAME_DIRECTION) & (later > 0) | (direction > SAME_DIRECTION) & (later > 2 * SAME_LINE_MM)
+    same = (direction < -SAME_DIRECTION) & (later > 0) | (direction > SAME_DIRECTION) & (later > 2 * same_line)
     first, second = first[same], second[same]
     order = np.lexsort((second, np.hypot(*(middles[first] - middles[second]).T), first))
     drawn_again, closest = np.unique(first[order], return_index=True)
@@ -103,7 +107,7 @@ def _drawn_again(lines: Sequence[Line]) -> List[Tuple[np.ndarray, Line]]:
     return list(zip(np.split(again, ends), np.split(nearest, ends)))
 
 
-def _dots(line: Line, height: float) -> List[Line]:
+def _dots(line: Line, height: float, side: float = SIDE_MM, factor: float = 1.0) -> List[Line]:
     """The dots which are drawn with this line: a scribble, a star or a ring.  [] if it is something else, which is stitched as a line."""
     left, top = line.min(axis=0)
     right, bottom = line.max(axis=0)
@@ -111,7 +115,7 @@ def _dots(line: Line, height: float) -> List[Line]:
     long, short = np.linalg.svd(line - line.mean(axis=0), compute_uv=False)
     middle = (top + bottom) / 2
     if size < STAR_SIZE * height and length > 5.5 * size and short > 0.6 * long:
-        return [_dot((left + right) / 2, middle, size)]
+        return [_dot((left + right) / 2, middle, size, side, factor)]
     if _distance(line[0], line[-1]) > 0.2 * size:
         return []
     # there and back a few times, a star has more lines
@@ -119,31 +123,31 @@ def _dots(line: Line, height: float) -> List[Line]:
     if is_scribble and TWO_DOTS_SIZE[0] * height < size < TWO_DOTS_SIZE[1] * height and short < 0.66 * long:
         # like the ones of ë
         each = min(bottom - top, size / 2)
-        apart = max(size - each, each + DOTS_APART_MM)
-        return [_dot((left + right + side * apart) / 2, middle, each) for side in (-1, 1)]
+        apart = max(size - each, each + DOTS_APART_MM * factor)
+        return [_dot((left + right + shift * apart) / 2, middle, each, side, factor) for shift in (-1, 1)]
     center = np.array([(left + right) / 2, middle])
     free = np.hypot(*(line - center).T).min() / size
-    if free > 0.4 and RING_SIZE * height < size < DOT_MM[1]:
+    if free > 0.4 and RING_SIZE * height < size < DOT_MM[1] * factor:
         # large enough for a hole
-        return [np.array(_thick(_needle_points(center + (line - center) * DOT_MM[1] / size)))]
+        return [np.array(_thick(_needle_points(center + (line - center) * DOT_MM[1] * factor / size), side))]
     # an accent like the one of â goes there and back too, but not through its middle
     is_accent = is_scribble and free > 0.1
-    if size < (DOT_SIZE * height if is_scribble else DOT_MM[1]) and short > 0.6 * long and not is_accent:
-        return [_dot(*center, size)]
+    if size < (DOT_SIZE * height if is_scribble else DOT_MM[1] * factor) and short > 0.6 * long and not is_accent:
+        return [_dot(*center, size, side, factor)]
     return []
 
 
-def _dot(center_x: float, center_y: float, size: float) -> Line:
+def _dot(center_x: float, center_y: float, size: float, side: float = SIDE_MM, factor: float = 1.0) -> Line:
     """Threads from one side to the other."""
     # what the font has is the middle of a thick line
-    size = min(max(size + SIDE_MM, DOT_MM[0]), DOT_MM[1])
+    size = min(max(size + side, DOT_MM[0] * factor), DOT_MM[1] * factor)
     # the first and the last thread are not at the edge, because they would be too short there
     x = np.linspace(-0.4, 0.4, round(0.8 * size / DOT_SPACING_MM) + 1) * size
     y = np.sqrt(size ** 2 / 4 - x ** 2) * (-1) ** np.arange(len(x))
-    return np.stack([center_x + x, center_y + y], axis=1)
+    return np.array(_split(np.stack([center_x + x, center_y + y], axis=1)))
 
 
-def _stitch(line: Line, again: np.ndarray, nearest: Line) -> Line:
+def _stitch(line: Line, again: np.ndarray, nearest: Line, side: float = SIDE_MM) -> Line:
     points: List[np.ndarray] = [line[0]]
     for hidden, start, end in _parts(again, np.hypot(*np.diff(line, axis=0).T)):
         if hidden:
@@ -151,7 +155,7 @@ def _stitch(line: Line, again: np.ndarray, nearest: Line) -> Line:
             way = np.vstack([points[-1:], nearest[start:end], line[end:end + 1]])
             points += _needle_points(way)[1:]
         else:
-            points[-1:] = _thick(_needle_points(line[start:end + 1]))
+            points[-1:] = _thick(_needle_points(line[start:end + 1]), side)
     return np.array(points)
 
 
@@ -181,9 +185,7 @@ def _needle_points(line: Line) -> List[np.ndarray]:
     for point in [*(point for point in points[1:-1] if _distance(point, points[-1]) >= SHORTEST_MM), points[-1]]:
         if _distance(point, result[-1]) < SHORTEST_MM and point is not points[-1]:
             continue
-        if _distance(point, result[-1]) > LONGEST_MM:
-            result.append((result[-1] + point) / 2)
-        result.append(point)
+        _append(result, point)
     return result
 
 
@@ -195,16 +197,59 @@ def _distance(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.hypot(*(second - first)))
 
 
-def _thick(points: Sequence[np.ndarray]) -> List[np.ndarray]:
-    """Five threads for each stitch."""
+def _thick(points: Sequence[np.ndarray], side_mm: float = SIDE_MM) -> List[np.ndarray]:
+    """Five threads for each stitch.  A wider line gets more threads, so the gaps stay closed."""
     result = [points[0]]
+    offsets = [0.0] if side_mm <= SIDE_MM else list(np.linspace(-side_mm, side_mm, max(3, int(round(2 * side_mm / SIDE_MM)) + 1)))
     for start, end in zip(points, points[1:]):
         step, length = end - start, _distance(start, end)
         if length < SHORTEST_MM / 2:
             # all of the line is only so long
-            result.append(end)
+            _append(result, end)
             continue
         inset = step / length * min(INSET_MM, INSET_PART * length)
-        side = np.array([-step[1], step[0]]) / length * SIDE_MM
-        result += [end - inset - side, start + inset - side, end - inset + side, start + inset + side, end]
+        across = np.array([-step[1], step[0]]) / length
+        if side_mm <= SIDE_MM:
+            side = across * side_mm
+            for point in (end - inset - side, start + inset - side, end - inset + side, start + inset + side, end):
+                _append(result, point)
+            continue
+        # from one side to the other, alternating, so the needle stays near the stitch
+        if len(result) % 2:
+            offsets = offsets[::-1]
+        for offset in offsets:
+            _append(result, start + inset + across * offset)
+            _append(result, end - inset + across * offset)
+        _append(result, end)
     return result
+
+
+def _append(result: List[np.ndarray], point: np.ndarray) -> None:
+    """Add a needle point, with others in between if the stitch would be too long for a thick line."""
+    if result:
+        start, distance = result[-1], _distance(result[-1], point)
+        steps = int(np.ceil(distance / LONGEST_MM)) if distance > LONGEST_MM else 1
+        for step in range(1, steps):
+            result.append(start + (point - start) * (step / steps))
+    result.append(point)
+
+
+def _split(points: Sequence[np.ndarray]) -> List[np.ndarray]:
+    result = [points[0]]
+    for point in points[1:]:
+        _append(result, point)
+    return result
+
+
+def _without_short(points: Sequence[np.ndarray]) -> Line:
+    """Drop needle points which would make a stitch shorter than the machine test allows."""
+    result = [points[0]]
+    for point in points[1:-1]:
+        if _distance(result[-1], point) >= 0.4:
+            result.append(point)
+    if len(points) > 1:
+        if len(result) > 1 and _distance(result[-1], points[-1]) < 0.4:
+            result[-1] = points[-1]
+        elif _distance(result[-1], points[-1]) > 0:
+            result.append(points[-1])
+    return np.array(result)

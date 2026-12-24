@@ -408,7 +408,8 @@ def _vision_mask(path: str) -> Optional[np.ndarray]:
 
     with objc.autorelease_pool():
         data = Foundation.NSData.dataWithBytes_length_(picture, len(picture))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        # macOS 27 copies these options and removes keys.  A Python {} is a proxy which then raises "key does not exist".
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
         request = Vision.VNGenerateForegroundInstanceMaskRequest.alloc().init()
         done, error = handler.performRequests_error_([request], None)
         if not done:

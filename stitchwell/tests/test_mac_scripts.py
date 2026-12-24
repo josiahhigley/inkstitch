@@ -19,7 +19,7 @@ from typing import Dict, List, Tuple
 import pytest
 
 from stitchwell import app
-from stitchwell.mac import assemble, check_on_mac
+from stitchwell.mac import assemble, check_on_mac, join_launcher
 
 MAC = Path(app.__file__).parent / "mac"
 BUNDLE_ID = "io.github.josiahhigley.stitchwell"
@@ -330,6 +330,54 @@ def test_the_app_can_be_put_together_behind_a_link(tmp_path: Path, monkeypatch: 
     app_folder = tmp_path / "other disk/Stitchwell.app/Contents"
     assert (app_folder / "Resources/app/VERSION").read_text() == "Stitchwell 1.2.3\n"
     assert (app_folder / "Resources/python/lib/python3.12/link.py").is_symlink()
+
+
+def test_signing_removes_the_old_signature_of_the_launcher(tmp_path: Path) -> None:
+    """macOS 27 refuses a universal program whose arm64 half is signed and whose Intel half is not."""
+    result = run("install.sh", """
+        mkdir -p "$HOME/Stitchwell.app/Contents/MacOS" "$LOG_FOLDER"
+        touch "$LOG" "$HOME/Stitchwell.app/Contents/MacOS/Stitchwell"
+        codesign() { echo "$*" >>"$HOME/codesign.txt"; }
+        xattr() { :; }
+        sign "$HOME/Stitchwell.app" """, tmp_path)
+    assert result.returncode == 0, result.stderr
+    lines = (tmp_path / "codesign.txt").read_text().splitlines()
+    remove = next(index for index, line in enumerate(lines) if "--remove-signature" in line and line.endswith("Contents/MacOS/Stitchwell"))
+    signed = next(index for index, line in enumerate(lines) if "--sign" in line)
+    assert remove < signed
+
+
+def _signature_commands(program: bytes) -> List[int]:
+    """How many LC_CODE_SIGNATURE commands each slice of a Mach-O file has."""
+    magic = int.from_bytes(program[:4], "big")
+    if magic == join_launcher.FAT_MAGIC:
+        count = int.from_bytes(program[4:8], "big")
+        found = []
+        for index in range(count):
+            _cpu, _sub, offset, size, _align = join_launcher.struct.unpack_from(">IIIII", program, 8 + index * 20)
+            found += _signature_commands(program[offset:offset + size])
+        return found
+    ncmds = int.from_bytes(program[16:20], "little")
+    sizeofcmds = int.from_bytes(program[20:24], "little")
+    offset, signatures = 32, 0
+    for _ in range(ncmds):
+        command, size = join_launcher.struct.unpack_from("<II", program, offset)
+        signatures += command == join_launcher.LC_CODE_SIGNATURE
+        offset += size
+    assert offset == 32 + sizeofcmds
+    return [signatures]
+
+
+def test_the_launcher_slices_are_joined_without_signatures() -> None:
+    launcher = (MAC / "launcher").read_bytes()
+    assert 1 in _signature_commands(launcher)
+    slices = []
+    count = int.from_bytes(launcher[4:8], "big")
+    for index in range(count):
+        _cpu, _sub, offset, size, _align = join_launcher.struct.unpack_from(">IIIII", launcher, 8 + index * 20)
+        slices.append(launcher[offset:offset + size])
+    assert _signature_commands(join_launcher.strip_signature(slices[0])) == [0]
+    assert _signature_commands(join_launcher.join(slices)) == [0, 0]
 
 
 # ---- check_on_mac.sh ----
