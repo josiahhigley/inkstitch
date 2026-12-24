@@ -17,7 +17,7 @@ import subprocess
 import sys
 from collections import namedtuple
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -354,6 +354,63 @@ def test_mask_from_pixels() -> None:
         CVPixelBufferGetBaseAddress = staticmethod(lambda _pixels: Address())
 
     assert native._pixels_of_mask(Quartz, None).tolist() == [[0] * 5, [0, 255, 127, 0, 0], [0] * 5]
+
+
+def test_vision_is_started_without_a_python_dictionary(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """macOS 27 raises NSInvalidArgumentException if Vision is given {} instead of no options."""
+    picture = tmp_path / "photo.jpg"
+    from PIL import Image
+    Image.new("RGB", (40, 30), "white").save(picture)
+    seen: Dict[str, Any] = {}
+
+    class Handler:
+        def initWithData_options_(self, data: Any, options: Any) -> "Handler":
+            seen["options"] = options
+            if options == {}:
+                raise ValueError("NSInvalidArgumentException - key does not exist")
+            return self
+
+        def performRequests_error_(self, _requests: Any, _error: Any) -> Tuple[bool, None]:
+            return False, None
+
+    class Request:
+        def init(self) -> "Request":
+            return self
+
+    class Vision:
+        class VNImageRequestHandler:
+            @staticmethod
+            def alloc() -> Handler:
+                return Handler()
+
+        class VNGenerateForegroundInstanceMaskRequest:
+            @staticmethod
+            def alloc() -> Request:
+                return Request()
+
+    class Foundation:
+        class NSData:
+            @staticmethod
+            def dataWithBytes_length_(data: bytes, length: int) -> bytes:
+                return data[:length]
+
+    class Pool:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_error: Any) -> None:
+            return None
+
+    monkeypatch.setattr(native, "MAC", True)
+    monkeypatch.setitem(sys.modules, "Foundation", Foundation)
+    monkeypatch.setitem(sys.modules, "Vision", Vision)
+    monkeypatch.setitem(sys.modules, "Quartz", object())
+    monkeypatch.setitem(sys.modules, "objc", type("objc", (), {"autorelease_pool": staticmethod(lambda: Pool())}))
+    assert native._vision_mask(str(picture)) is None
+    assert seen["options"] is None
+    source = Path(native.__file__).read_text()
+    assert "initWithData_options_(data, {})" not in source
+    assert "initWithData_options_(data, None)" in source
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="a Mac can do this")

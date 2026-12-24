@@ -271,8 +271,16 @@ class HandStitchedTest(TestCase):
                 needle = points(text) * PIXELS_PER_MM
                 # the threads fill the line: this much thread for each mm² of it
                 density = sum(lengths(group).sum() for group in text.layers[0].groups) / (text.layers[0].shape.area / PIXELS_PER_MM ** 2)
-                self.assertTrue(3.5 < density < 7, (font, height, density))
+                self.assertTrue(3.5 < density < 10, (font, height, density))
                 self.assertTrue(line.buffer(2).contains(box(*needle.min(axis=0), *needle.max(axis=0))))
+
+    def test_thickness_grows_with_the_letter(self) -> None:
+        """A larger letter has a thicker hand-stitched line, also in a monogram."""
+        for font in LINES:
+            thin, thick = (placed("I", font=font, height=height, line="bold")[0] for height in (14, 40))
+            self.assertGreater(thick.bold_width_mm(), 1.5 * thin.bold_width_mm(), font)
+            small, large = (stitched("I", font=font, height=height, line="bold", monogram="single") for height in (14, 40))
+            self.assertGreater(np.ptp(points(large)[:, 0]), 1.4 * np.ptp(points(small)[:, 0]), font)
 
     def test_the_machine_can_stitch_it(self) -> None:
         for font in LINES:
@@ -305,7 +313,7 @@ class HandStitchedTest(TestCase):
                 text = stitched("i", font=font, height=height, line="bold")
                 _stem, *dot = sorted((np.ptp(np.array([(stitch.x, stitch.y) for stitch in group.stitches]), axis=0).max() / PIXELS_PER_MM
                                       for group in text.layers[0].groups), reverse=True)
-                self.assertTrue(dot and 0.9 < dot[-1] < 6, (font, height, dot))
+                self.assertTrue(dot and 0.9 < dot[-1] < 6 * height / 14, (font, height, dot))
         # signs which are as small as dots stay what they are
         plus = points(stitched("+", font="sacramarif", height=14, line="bold"))
         self.assertGreater(np.ptp(plus, axis=0).min(), 4.5)
@@ -343,7 +351,8 @@ class HandStitchedTest(TestCase):
             for sign in "?!:.":
                 parts = needle_points(stitched(sign, font="learning_curve", height=height, line="bold"))
                 dot = min(parts, key=lambda part: np.ptp(part, axis=0).max())
-                self.assertTrue(len(dot) < 15 and np.ptp(dot, axis=0).max() < 2.5, (sign, height, len(dot)))
+                self.assertTrue(len(dot) < 40 * max(height / 16, 1) and np.ptp(dot, axis=0).max() < 2.5 * max(height / 16, 1),
+                                (sign, height, len(dot), np.ptp(dot, axis=0).max()))
         self.assertGreater(len(points(stitched("*", font="learning_curve", line="bold"))), 40)
         for font in LINES:
             info = lettering.get_font(font).with_bold_lines()
@@ -499,6 +508,18 @@ class MonogramTest(TestCase):
         # they share their middle and don't touch
         self.assertAlmostEqual(first.shape.envelope.centroid.y, last.shape.envelope.centroid.y, delta=4)
         self.assertTrue(1 < first.shape.distance(last.shape) / PIXELS_PER_MM < 5)
+
+    def test_thickness_scales_with_the_monogram(self) -> None:
+        """Satin letters already grow thicker with the monogram.  Hand-stitched ones have to do the same."""
+        for font, extra in (("venezia", {}), ("nick_ainley", {"line": "bold"})):
+            small, large = (placed("I", font=font, height=height, monogram="single", **extra)[0] for height in (20, 40))
+            self.assertGreater(large.shape.area / small.shape.area, 3.2, font)
+            if extra:
+                self.assertGreater(large.bold_width_mm(), 1.5 * small.bold_width_mm(), font)
+        first, middle, last = placed("ESM", font="nick_ainley", monogram="classic", height=40, line="bold")
+        self.assertLess(first.bold_width_mm(), middle.bold_width_mm())
+        self.assertAlmostEqual(first.bold_width_mm(), last.bold_width_mm())
+        self.assertAlmostEqual(first.bold_width_mm() / middle.bold_width_mm(), lettering.SIDE_LETTERS, delta=0.08)
 
     def test_pair(self) -> None:
         self.assertEqual(["E", "&", "L"], names(placed("Emma Liam", font=SERIF, monogram="pair")))

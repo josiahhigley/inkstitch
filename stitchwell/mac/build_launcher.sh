@@ -18,5 +18,6 @@ for arch in arm64 x86_64; do
     python3 -m ziglang cc -target "$target-macos.14.0" -O2 -Wall -Wextra -Wno-unused-parameter -s \
         -I "$work/$arch/python/include/python3.12" -o "$work/launcher-$arch" launcher.c
 done
+# The linker signs arm64 and leaves x86_64 unsigned.  codesign on macOS 27 refuses that mixed file.
 python3 join_launcher.py "$work/launcher-arm64" "$work/launcher-x86_64" launcher
 chmod 755 launcher

@@ -381,6 +381,9 @@ quit_app() {
 sign() {
     # Some programs which run a terminal put the mark on every file that is written in it
     quietly xattr -cr "$1" || true
+    # The launcher is one file for arm64 and Intel.  The arm64 half is signed by the linker, the Intel half is not.
+    # macOS 27 refuses to sign that mixed program: "main executable failed strict validation".
+    quietly codesign --remove-signature "$1/Contents/MacOS/Stitchwell" || true
     # No certificate, only the seal which macOS wants to see.  The requirement lets macOS recognize the next version as the
     # same app, so it doesn't ask again for the folders and USB sticks.
     quietly codesign --force --sign - --identifier "$BUNDLE_ID" --requirements "=designated => identifier \"$BUNDLE_ID\"" "$1" ||
